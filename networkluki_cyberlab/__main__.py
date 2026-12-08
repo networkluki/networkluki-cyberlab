@@ -26,6 +26,7 @@ def smoke_test(report_path: Path) -> int:
     from .development import inspect_project, inspect_source
     from .forensic_lab import acquire_evidence, case_report, verify_evidence
     from .intel import pivots
+    from . import dnssec
     from .ui import PAGE_NAMES
 
     report = {"ok": False, "version": __version__}
@@ -100,6 +101,12 @@ def smoke_test(report_path: Path) -> int:
             if not any(edge["ended_at"] for edge in graph["edges"]) or not pivots(graph) \
                     or len(store.intel_changes("Packaging verification")) < 2:
                 raise RuntimeError("Packaged infrastructure graph failed")
+            # RFC 8032 test 1 and a rejected forgery exercise the bundled pure-Python verifier.
+            vector_key = bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+            vector_sig = bytes.fromhex("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+                                       "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")
+            if not dnssec.ed25519_verify(vector_key, vector_sig, b"") or dnssec.ed25519_verify(vector_key, vector_sig, b"x"):
+                raise RuntimeError("Packaged DNSSEC verification failed")
             window.close()
             window.deleteLater()
             QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
@@ -108,7 +115,7 @@ def smoke_test(report_path: Path) -> int:
                            "checks": ["desktop", "footer", "hashing", "sqlite", "json_export",
                                       "tasks", "system_snapshot", "development", "code_review",
                                       "json_formatting", "text_comparison", "evidence_integrity",
-                                      "custody_chain", "case_report", "intel_graph_history"],
+                                      "custody_chain", "case_report", "intel_graph_history", "dnssec_crypto"],
                            "ollama_inference_tested": False})
     except Exception as exc:
         report["error"] = str(exc)

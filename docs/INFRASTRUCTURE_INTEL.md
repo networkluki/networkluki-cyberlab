@@ -10,7 +10,8 @@ Only these sources are contacted. HTTPS sources are restricted to an exact host 
 
 | Checkbox | Source | Data | Notes |
 | --- | --- | --- | --- |
-| DNS | The resolver you enter (default `9.9.9.9`) | A, AAAA, NS, MX, TXT, CAA, SOA, `_dmarc` TXT, PTR | CyberLab's own RFC 1035 client over UDP with EDNS0 (1,232 bytes) and TCP fallback. Random query ID, connected UDP socket and question matching; DNSSEC is not validated (the AD flag is recorded as reported). Use `127.0.0.53` or your own resolver to keep queries local |
+| DNS | The resolver you enter (default `9.9.9.9`) | A, AAAA, NS, MX, TXT, CAA, SOA, `_dmarc` TXT, PTR | CyberLab's own RFC 1035 client over UDP with EDNS0 (1,232 bytes) and TCP fallback. Random query ID, connected UDP socket and question matching; DNSSEC is validated by CyberLab itself when selected (see below). Use `127.0.0.53` or your own resolver to keep queries local |
+| DNSSEC validation | The same resolver, with DO and CD set | DNSKEY and DS from the root down; RRSIG, NSEC and NSEC3 for the collected records | On by default. Validation is CyberLab's own; the resolver's verdict is not trusted. See [DNSSEC validation](#dnssec-validation) |
 | ASN (Team Cymru) | Team Cymru IP-to-ASN DNS zones (`origin.asn.cymru.com`, `origin6.asn.cymru.com`, `asn.cymru.com`) through the same resolver | Origin AS, routed prefix, registry, country, AS name | Routing view of Team Cymru, not a BGP feed of your own |
 | RDAP | `data.iana.org` bootstrap registries (RFC 9224), then the RDAP server they list (RFC 9082/9083) | Domain registrar, status, events, name servers, DNSSEC delegation; IP network, CIDR, holder; AS holder | Bootstrap files are cached for 24 hours per process. Registrar RDAP servers referenced by `related` links are **not** followed because they are not in the IANA allowlist |
 | Certificate Transparency | `crt.sh` JSON search for the exact domain | Certificates (deduplicated pre-certificate/certificate), issuer, validity, subject alternative names | One request per run; at most 200 certificates and 1,000 related names |
@@ -30,6 +31,29 @@ A seed is a domain, a public IP address or an AS number. Private, loopback, docu
 Related names discovered through name servers, mail exchangers, SPF includes, PTR records or certificate SANs become graph entities but are **not** collected recursively. To expand the graph, collect them as new seeds.
 
 RDAP contact data is minimized before storage. Only name/organization, kind, country, roles, registrar IDs and abuse-role e-mail addresses are kept. Postal addresses, telephone numbers and non-abuse e-mail addresses are dropped, and organizations whose names indicate redaction (for example "REDACTED FOR PRIVACY") are not linked.
+
+## DNSSEC validation
+
+When **DNSSEC validation** is selected, every record query for the seed domain is sent with the DO bit (return signatures and denial records) and the CD bit (do not let the resolver withhold data it considers bogus). CyberLab then validates independently of the resolver:
+
+1. **Chain of trust.** The root DNSKEY RRset must be signed by a key that matches a built-in IANA root trust anchor: KSK-2017 (key tag 20326) or KSK-2024 (key tag 38696). The anchors were cross-checked against Ubuntu's `dns-root-data` package. Then, label by label, each delegation's DS RRset is validated with the parent's keys, and the child's DNSKEY RRset must be signed by a DS-matched key (RFC 4035). When both are present, SHA-1 DS digests are ignored in favor of SHA-256/384 (RFC 4509).
+2. **Unsigned or missing DS.** Absence of a DS record is accepted only with a validated NSEC or NSEC3 proof: an unsigned delegation (insecure), NSEC3 opt-out (insecure), a name that is not a zone cut, an empty non-terminal, or wildcard NODATA. Without such a proof the result is **bogus**, because stripping DS records is a downgrade attack.
+3. **Records.** A, AAAA, NS, MX, TXT, CAA, SOA and `_dmarc` TXT are checked against the zone's keys. Absent types and names need NSEC/NSEC3 NODATA or NXDOMAIN proofs, including the wildcard check. Wildcard-expanded answers need proof that the queried name itself does not exist. A CNAME is validated, but its target in another zone is not followed.
+
+| Status | Meaning |
+| --- | --- |
+| secure | Every collected RRset or denial validated through an unbroken chain from the root anchor |
+| insecure | The chain ends at a proven unsigned delegation, an unsupported algorithm or NSEC3 with more than 100 iterations (RFC 9276) |
+| bogus | A signature, chain link or required denial proof failed: data may be forged, expired or misconfigured. The records are still stored and shown, and the run reports a `dnssec` error |
+| indeterminate | Validation could not complete (timeout, server failure, malformed response or a resource limit) |
+
+Supported algorithms are RSASHA256 (8), RSASHA512 (10), ECDSAP256SHA256 (13), ECDSAP384SHA384 (14) and ED25519 (15). RSASHA1 (5, 7), ED448 (16) and others are treated as unsupported, which makes such zones **insecure** rather than secure, in line with RFC 8624's deprecation path. BIND 9.18 still validates RSASHA1. RSA keys must be 1,024 to 4,096 bits.
+
+Signature verification is implemented with the Python standard library: RSA PKCS#1 v1.5 compares the complete expected encoding, ECDSA checks the public point and range of r and s, and Ed25519 follows RFC 8032 and rejects non-canonical S. Only public data is processed. Limits: 8 signature checks per RRset and 200 per validation (KeyTrap, CVE-2023-50387), 40 DNSSEC queries per validation, a depth of 16 labels, 32 keys per DNSKEY set, and NSEC3 hashing only up to 100 iterations (CVE-2023-50868).
+
+The stored result contains the status, the zone, each chain link with its DNSKEY and DS key tags, algorithms and flags, and a status per RRset. Signature validity times are not stored, so routine re-signing does not create change-history noise. Key rollovers and status changes do appear as changes.
+
+The root trust anchors are built into this version. A future root KSK rollover requires an application update. Check `dnssec.ROOT_TRUST_ANCHORS` against [IANA's root anchors](https://data.iana.org/root-anchors/) when you update.
 
 ## Graph model and history
 

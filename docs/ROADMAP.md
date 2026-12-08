@@ -18,7 +18,7 @@ The workspace branch builds Windows x64 and Debian 13 amd64 installers as CI art
 | AI | Optional loopback Ollama API client, explicitly reviewed evidence | External downloaded model with cloud disabled; unverified text only |
 | Background jobs | Worker threads and cooperative cancellation | Core limits remain independent of UI validation |
 | Forensics lab | Standard-library evidence hashing, disk/memory image triage, metadata, MACB timelines, hash-chained custody log, Markdown case reports | Read-only bounded parsers; no file enumeration inside images, process reconstruction, container formats or signatures |
-| Infrastructure intel | Standard-library DNS and HTTPS clients, allow-listed DNS/RDAP/CT/RIPEstat sources, change-based graph history, QGraphicsView graph, watchlist and headless collection | Passive by default, one level deep, rate limited and budgeted; no DNSSEC validation, passive-DNS history or bulk enumeration |
+| Infrastructure intel | Standard-library DNS and HTTPS clients, allow-listed DNS/RDAP/CT/RIPEstat sources, change-based graph history, QGraphicsView graph, watchlist and headless collection | Passive by default, one level deep, rate limited and budgeted; DNSSEC validated for the seed domain only, no passive-DNS history or bulk enumeration |
 | Results | Local SQLite and JSON export; pre-workspace migration backup | Unencrypted observations, not signed reports |
 
 The core and headless snapshot collector use the Python standard library without GUI dependencies. See [WORKSPACE.md](WORKSPACE.md) for implemented limits. Real-model inference has not been tested; AI validation currently uses fixtures.
@@ -38,7 +38,7 @@ The following work is **planned**, not implemented:
 | 7 | Security tool adapters | Start with Nmap XML import, then bounded optional Nmap profiles, YARA analysis, TShark file imports, and Ghidra static-analysis links; no arbitrary shell-command field |
 | 8 | Reviewable reports | Case reports with evidence hashes, custody log and timeline exist in the Forensics lab; add signing of reports and custody head hashes, analyst interpretation fields and comparisons |
 | 9 | Deeper forensic parsing | Optional, version-pinned adapters for E01/qcow2 conversion, file-system enumeration (for example The Sleuth Kit) and Volatility 3, with documented resource limits and no arbitrary command field |
-| 10 | Infrastructure intel depth | Optional DNSSEC validation, configurable source terms acknowledgement, and optional API-key sources (for example passive DNS) through stored credentials with explicit scoping |
+| 10 | Infrastructure intel depth | DNSSEC validation of CNAME targets and related names, updatable root trust anchors (RFC 5011 or signed IANA anchors), configurable source terms acknowledgement, and optional API-key sources (for example passive DNS) through stored credentials with explicit scoping |
 
 Nmap, TShark, YARA, and Ghidra are not bundled or executed. The current binary page displays static signatures, bytes, and strings; it does not disassemble or decompile files.
 

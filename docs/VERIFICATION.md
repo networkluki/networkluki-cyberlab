@@ -1,5 +1,37 @@
 # Verification
 
+## DNSSEC validation
+
+Executed on 2026-12-08 in the Ubuntu 24.04.5 LTS x86_64 container with Python 3.13.18 and PySide6-Essentials 6.12.0:
+
+- `python -m unittest discover -s tests -v`: **226 tests passed**, no skips (23 added for DNSSEC).
+- **Cryptography against OpenSSL 3.0.13.** In a one-off check, 30 random messages per case were signed by OpenSSL for RSA-1024/2048 with SHA-256, RSA-2048/4096 with SHA-512, ECDSA P-256 and P-384, and Ed25519. All 210 valid signatures were accepted and all modified messages, signatures and keys were rejected. The unit tests repeat a smaller version of this when `openssl` is installed. RFC 8032 test vector 1 passes, and a non-canonical S is rejected. The curve generators lie on their curves, and n·G is the point at infinity.
+- **Independent oracle (BIND 9.18.39).** `tests/fixtures/dnssec_bind_hierarchy.sh` builds a private root with zones signed by `dnssec-signzone`, serves them from an authoritative `named`, and runs a validating recursive `named` that trusts only the test root key. Across 18 cases, CyberLab's verdict matched BIND's in 16:
+  - secure zones for all five algorithms
+  - NSEC and NSEC3 NODATA and NXDOMAIN
+  - an empty non-terminal
+  - wildcard answers and wildcard NODATA
+  - unsigned delegations proven by NSEC, by NSEC3 and by NSEC3 opt-out
+  - a DS that matches no DNSKEY
+  - expired signatures
+  - a record changed after signing
+
+  The two remaining cases are deliberate policy differences: RSASHA1 is insecure for CyberLab and secure for BIND, and NSEC3 with 120 iterations is insecure for CyberLab (RFC 9276 limit 100) and secure for BIND (limit 150). The first comparison found a real defect: empty non-terminals and wildcard NODATA were misclassified as bogus. It was fixed before the fixture was recorded.
+- **Recorded fixture.** `tests/fixtures/dnssec_bind.json` holds 174 responses recorded with DO+CD from that resolver, plus BIND's verdicts. The tests replay them at the recording time, and add:
+  - a modified signature
+  - a stripped DS without proof (bogus, not insecure)
+  - stripped record signatures
+  - wrong and real-root trust anchors
+  - validation 90 days later and 30 days earlier
+  - a mismatched response
+  - global signature and query limits
+  - 15 keys sharing one key tag (KeyTrap bound)
+  - forced TCP fallback
+  - checks that queries carry DO and CD
+- `--smoke-test` passed with the added `dnssec_crypto` check.
+
+Not verified: validation of real internet zones. This environment's resolver filtering returns NXDOMAIN without signatures for the root and most names, so the built-in IANA trust anchors were checked against Ubuntu `dns-root-data` 2024071801, not against a live root DNSKEY RRset. Also not verified: IPv6 resolvers, resolvers that strip DNSSEC data (which should yield bogus), and native Windows/macOS performance.
+
 ## Infrastructure intel
 
 Executed on 2026-12-08 in the same Ubuntu 24.04.5 LTS x86_64 container with Python 3.13.18 and PySide6-Essentials 6.12.0 (Qt offscreen):

@@ -73,6 +73,7 @@ class IntelUiTests(unittest.TestCase):
         self.assertEqual(self.window.pages.currentIndex(), ui.INTEL_PAGE)
         self.assertEqual(self.window.intel_tabs.count(), 3)
         self.assertFalse(self.window.intel_sources["tls"].isChecked())
+        self.assertTrue(self.window.intel_sources["dnssec"].isChecked())
 
     def test_invalid_seed_or_no_sources_does_not_start(self):
         with patch.object(ui, "show_message") as message:
@@ -162,6 +163,26 @@ class IntelUiTests(unittest.TestCase):
                 patch.object(ui.QMessageBox, "question", return_value=ui.QMessageBox.StandardButton.No):
             self.window.export_intel_graph()
         self.assertEqual(existing.read_text(encoding="utf-8"), "keep")
+
+    def test_bogus_dnssec_is_flagged_in_summary_and_details(self):
+        def bogus(seed, options, cancel=None):
+            collection = fake_collection(seed, options, cancel)
+            collection["observations"][0]["payload"]["dnssec"] = {
+                "status": "bogus", "zone": seed, "reason": "DS RRset not validated",
+                "rrsets": {"A": {"status": "bogus", "reason": "signature expired"}}}
+            collection["dnssec"] = {"domain": seed, "status": "bogus"}
+            return collection
+        self.window.intel_seed.setText("example.com")
+        with patch.object(intel, "collect", side_effect=bogus):
+            self.window.start_intel_collection()
+            self.wait_idle()
+        self.assertIn("DNSSEC BOGUS for example.com", self.window.result_summaries["intel"].text())
+        self.assertEqual(self.window.last_records["intel"]["result"]["dnssec"]["status"], "bogus")
+        node = next(n for n in self.window.intel_view.nodes.values() if n.node["value"] == "example.com")
+        node.setSelected(True)
+        details = self.window.intel_details.toPlainText()
+        self.assertIn("DNSSEC BOGUS · zone example.com · DS RRset not validated", details)
+        self.assertIn("! A: signature expired", details)
 
     def test_project_switch_clears_graph(self):
         self.collect()

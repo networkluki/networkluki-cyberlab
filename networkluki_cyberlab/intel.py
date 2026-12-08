@@ -32,11 +32,12 @@ from urllib.parse import quote, urlsplit
 import xml.etree.ElementTree as ElementTree
 
 from . import __version__
+from . import dnssec as _dnssec
 
 USER_AGENT = f"NetworkLuki-CyberLab/{__version__} (infrastructure-intel)"
 DEFAULT_RESOLVER = "9.9.9.9"
-SOURCES = ("dns", "cymru", "rdap", "ct", "ripestat", "tls")
-DEFAULT_SOURCES = ("dns", "cymru", "rdap", "ct", "ripestat")
+SOURCES = ("dns", "dnssec", "cymru", "rdap", "ct", "ripestat", "tls")
+DEFAULT_SOURCES = ("dns", "dnssec", "cymru", "rdap", "ct", "ripestat")
 ENTITY_KINDS = ("domain", "ip", "prefix", "netblock", "asn", "organization", "certificate")
 RELATIONS = ("resolves_to", "alias_of", "nameserver", "mail_exchanger", "spf_includes", "reverse_dns",
              "in_prefix", "originated_by", "in_netblock", "allocated_to", "registered_with",
@@ -68,7 +69,8 @@ DEFAULT_HOST_INTERVAL = 1.0
 BOOTSTRAP_TTL = 24 * 3600
 MAX_RETRY_AFTER = 60.0
 
-TYPE_CODES = {"A": 1, "NS": 2, "CNAME": 5, "SOA": 6, "PTR": 12, "MX": 15, "TXT": 16, "AAAA": 28, "CAA": 257}
+TYPE_CODES = {"A": 1, "NS": 2, "CNAME": 5, "SOA": 6, "PTR": 12, "MX": 15, "TXT": 16, "AAAA": 28, "CAA": 257,
+              "DS": 43, "DNSKEY": 48}
 TYPE_NAMES = {code: name for name, code in TYPE_CODES.items()}
 _LABEL = re.compile(r"[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?\Z")
 _HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
@@ -157,6 +159,8 @@ def validate_resolver(value: str) -> str:
 
 def _encode_name(name: str) -> bytes:
     out = bytearray()
+    if name in ("", "."):
+        return b"\x00"
     for label in name.rstrip(".").split("."):
         raw = label.encode("ascii")
         if not 1 <= len(raw) <= 63:
@@ -256,13 +260,18 @@ def _parse_response(message: bytes, query_id: int, name: str, rtype: int) -> dic
 
 
 def dns_query(resolver: str, name: str, rtype: str, cancel: threading.Event | None = None,
-              timeout: float = DNS_TIMEOUT) -> dict:
-    """One RD query over UDP (EDNS0, 1232 bytes) with TCP fallback on truncation."""
+              timeout: float = DNS_TIMEOUT, *, dnssec: bool = False) -> dict:
+    """One RD query over UDP (EDNS0, 1232 bytes) with TCP fallback on truncation.
+
+    With dnssec=True the query sets DO (return RRSIG/NSEC data) and CD (do not let the resolver
+    discard data it considers bogus), and the raw response is returned for CyberLab's own validation.
+    """
     resolver = validate_resolver(resolver)
     code = TYPE_CODES[rtype]
     query_id = secrets.randbits(16)
-    packet = (struct.pack(">HHHHHH", query_id, 0x0100, 1, 0, 0, 1) + _encode_name(name)
-              + struct.pack(">HH", code, 1) + b"\x00" + struct.pack(">HHIH", 41, 1232, 0, 0))
+    flags = 0x0110 if dnssec else 0x0100
+    packet = (struct.pack(">HHHHHH", query_id, flags, 1, 0, 0, 1) + _encode_name(name)
+              + struct.pack(">HH", code, 1) + b"\x00" + struct.pack(">HHIH", 41, 1232, 0x8000 if dnssec else 0, 0))
     family = socket.AF_INET6 if ":" in resolver else socket.AF_INET
     deadline = time.monotonic() + timeout
     with socket.socket(family, socket.SOCK_DGRAM) as udp:
@@ -286,6 +295,8 @@ def dns_query(resolver: str, name: str, rtype: str, cancel: threading.Event | No
                 continue  # ignore unrelated or spoofed datagrams until the deadline
             break
     if not result["truncated"]:
+        if dnssec:
+            result["raw"] = message
         return result
     with socket.create_connection((resolver, DNS_PORT), timeout=max(0.5, deadline - time.monotonic())) as tcp:
         tcp.sendall(struct.pack(">H", len(packet)) + packet)
@@ -301,7 +312,11 @@ def dns_query(resolver: str, name: str, rtype: str, cancel: threading.Event | No
             if len(received) > 65537:
                 raise SourceError("DNS TCP response too large.")
     length = struct.unpack(">H", received[:2])[0]
-    return _parse_response(bytes(received[2:2 + length]), query_id, name, code)
+    message = bytes(received[2:2 + length])
+    result = _parse_response(message, query_id, name, code)
+    if dnssec:
+        result["raw"] = message
+    return result
 
 
 # --------------------------------------------------------------------------- HTTPS JSON
@@ -642,17 +657,38 @@ def _host(value: str) -> str | None:
         return None
 
 
+def _validate_dnssec(domain: str, raw: dict[str, bytes], options: dict, budget: Budget, cancel) -> dict:
+    """Validate the chain of trust and the collected responses; never raises for DNS failures."""
+    def query(name: tuple, code: int) -> bytes:
+        _check_cancel(cancel)
+        budget.take("dns")
+        rtype = TYPE_NAMES[code]
+        try:
+            return dns_query(options["resolver"], _dnssec.name_to_text(name).rstrip("."), rtype, cancel, dnssec=True)["raw"]
+        except OSError as exc:
+            raise SourceError(f"DNSSEC {rtype} query failed: {exc}") from exc
+
+    try:
+        return _dnssec.validate_domain(domain, raw, query, TYPE_CODES, options.get("trust_anchors", _dnssec.ROOT_TRUST_ANCHORS))
+    except SourceError as exc:
+        return {"status": "indeterminate", "reason": _clean(str(exc)), "chain": [], "rrsets": {}}
+
+
 def _collect_dns_domain(state: _Collection, domain: str, options: dict, budget: Budget, cancel) -> list[str]:
     resolver = options["resolver"]
+    validate = "dnssec" in options["sources"]
     records: dict[str, list] = {}
+    raw: dict[str, bytes] = {}
     rcodes = {}
     for rtype in ("A", "AAAA", "NS", "MX", "TXT", "CAA", "SOA"):
         try:
             budget.take("dns")
-            response = dns_query(resolver, domain, rtype, cancel)
+            response = dns_query(resolver, domain, rtype, cancel, dnssec=validate)
         except (SourceError, OSError) as exc:
             state.fail("dns", f"{domain} {rtype}", exc)
             continue
+        if validate:
+            raw[rtype] = response["raw"]
         rcodes[rtype] = response["rcode"]
         records[rtype] = sorted((a["data"] for a in response["answers"] if a["type"] == rtype),
                                 key=lambda item: json.dumps(item, sort_keys=True))
@@ -663,13 +699,20 @@ def _collect_dns_domain(state: _Collection, domain: str, options: dict, budget: 
                     records["CNAME"].append({"owner": answer["name"], "target": answer["data"]})
     try:
         budget.take("dns")
-        dmarc = dns_query(resolver, f"_dmarc.{domain}", "TXT", cancel)
+        dmarc = dns_query(resolver, f"_dmarc.{domain}", "TXT", cancel, dnssec=validate)
         records["DMARC"] = sorted(a["data"] for a in dmarc["answers"] if a["type"] == "TXT")
+        if validate:
+            raw["DMARC"] = dmarc["raw"]
     except (SourceError, OSError) as exc:
         state.fail("dns", f"_dmarc.{domain} TXT", exc)
     if not records:
         return []
-    state.observe("domain", domain, "dns", {"resolver": resolver, "records": records, "rcodes": rcodes})
+    payload = {"resolver": resolver, "records": records, "rcodes": rcodes}
+    if validate:
+        payload["dnssec"] = _validate_dnssec(domain, raw, options, budget, cancel)
+        if payload["dnssec"]["status"] == "bogus":
+            state.fail("dnssec", domain, SourceError(f"DNSSEC validation failed: {payload['dnssec'].get('reason') or 'bogus RRset'}"))
+    state.observe("domain", domain, "dns", payload)
     me = ("domain", domain)
     for item in records.get("CNAME", []):
         owner, target = _host(item["owner"]), _host(item["target"])
@@ -944,7 +987,8 @@ def collect(seed: str, options: dict | None = None, cancel: threading.Event | No
     started = _now()
     asns: list[str] = []
     if kind == "domain":
-        addresses = _collect_dns_domain(state, value, options, budget, cancel) if sources & {"dns", "cymru", "tls"} else []
+        addresses = _collect_dns_domain(state, value, options, budget, cancel) \
+            if sources & {"dns", "dnssec", "cymru", "tls"} else []
         for address in addresses:
             for asn in _collect_ip(state, address, options, budget, cancel):
                 if asn not in asns:
@@ -975,7 +1019,10 @@ def collect(seed: str, options: dict | None = None, cancel: threading.Event | No
         if "rdap" in sources:
             _collect_rdap(state, "asn", asn, budget, cancel, opener)
     _check_cancel(cancel)
-    return {"module": "intel", "seed": state.seed, "started_at": started, "finished_at": _now(),
+    seed_dns = next((o["payload"] for o in state.observations
+                     if o["provenance"] == "dns" and o["kind"] == "domain" and o["value"] == value), {})
+    summary = {"dnssec": {"domain": value, "status": seed_dns["dnssec"]["status"]}} if "dnssec" in seed_dns else {}
+    return {"module": "intel", "seed": state.seed, "started_at": started, "finished_at": _now(), **summary,
             "sources": sorted(sources), "resolver": options["resolver"],
             "observations": state.observations, "edges": state.edges, "coverage": state.coverage,
             "errors": state.errors,
@@ -984,14 +1031,16 @@ def collect(seed: str, options: dict | None = None, cancel: threading.Event | No
             "limitations": ["Observations are claims by DNS, RDAP, CT and routing sources; they do not prove ownership "
                             "or control.",
                             "Related names from certificates and DNS are recorded but not collected recursively.",
-                            "DNSSEC is not validated by CyberLab; the resolver's AD flag is recorded as reported.",
+                            "With DNSSEC validation selected, the seed domain's own records are validated from the "
+                            "root trust anchor; CNAME targets in other zones, PTR names and related names are not.",
                             "Organizations are matched by name; different organizations can share a name."]}
 
 
 def run_summary(collection: dict, graph_update: dict) -> dict:
     """The compact history record for a collection run; full observations live in the graph tables."""
     summary = {key: collection.get(key) for key in ("module", "seed", "started_at", "finished_at", "sources",
-                                                     "resolver", "stats", "errors", "limitations")}
+                                                     "resolver", "dnssec", "stats", "errors", "limitations")
+               if key in collection}
     summary["graph_update"] = graph_update
     return summary
 

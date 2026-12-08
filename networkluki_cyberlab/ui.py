@@ -1171,6 +1171,8 @@ class MainWindow(QMainWindow):
         self.intel_sources: dict[str, QCheckBox] = {}
         for key, title, tip in (
             ("dns", "DNS", "A, AAAA, NS, MX, TXT, CAA, SOA, DMARC and PTR through the resolver above"),
+            ("dnssec", "DNSSEC validation", "Validate the domain's records from the IANA root trust anchor; "
+                                            "queries set DO and CD so CyberLab, not the resolver, decides"),
             ("cymru", "ASN (Team Cymru)", "IP-to-ASN and AS names through DNS TXT queries"),
             ("rdap", "RDAP", "Registration data from servers listed in IANA's RDAP bootstrap"),
             ("ct", "Certificate Transparency", "crt.sh search for certificates naming the domain"),
@@ -1496,7 +1498,15 @@ class MainWindow(QMainWindow):
             self.intel_details.setPlainText(f"Could not load entity: {exc}")
             return
         lines = [f"{detail['kind'].upper()}  {detail['value']}", f"first seen {detail['first_seen'][:19]}  ·  last seen "
-                 f"{detail['last_seen'][:19]}", ""]
+                 f"{detail['last_seen'][:19]}"]
+        validation = detail["snapshots"].get("dns", {}).get("payload", {}).get("dnssec")
+        if validation:
+            lines.append(f"DNSSEC {validation['status'].upper()} · zone {validation.get('zone', '?')}"
+                         + (f" · {validation['reason']}" if validation.get("reason") else ""))
+            bad = [f"{name}: {item.get('reason', '')}" for name, item in sorted(validation.get("rrsets", {}).items())
+                   if item.get("status") in ("bogus", "indeterminate")]
+            lines += [f"  ! {line}" for line in bad[:8]]
+        lines.append("")
         for provenance, snapshot in sorted(detail["snapshots"].items()):
             lines.append(f"[{provenance}] collected {snapshot['collected_at'][:19]}, unchanged until "
                          f"{snapshot['confirmed_at'][:19]}, {snapshot['versions']} version(s)")
@@ -1938,6 +1948,8 @@ class MainWindow(QMainWindow):
             qualifier = "Review required" if module == "code_review" and result.get("findings") else "Complete"
             if module == "evidence" and result.get("outcome") == "mismatch":
                 qualifier = "HASH MISMATCH"
+            if module == "intel" and (result.get("dnssec") or {}).get("status") in ("bogus", "indeterminate"):
+                qualifier = f"DNSSEC {result['dnssec']['status'].upper()} for {result['dnssec']['domain']}"
             self.result_summaries[module].setText(
                 (f"{qualifier} · saved to project {self.active_project}." if saved
                  else f"{qualifier} · this result is only available in this window. Export it to keep a copy.")
