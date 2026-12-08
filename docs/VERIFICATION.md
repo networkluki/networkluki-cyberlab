@@ -9,6 +9,8 @@ Executed on 2026-12-08 in the same Ubuntu 24.04.5 LTS x86_64 container with Pyth
 - The DNS client was used against a real resolver (`9.9.9.9`) from this container: a CNAME-plus-A answer for an allowed name parsed correctly. This environment's network policy answers NXDOMAIN for most names and blocks `data.iana.org`, RDAP servers, `crt.sh` and `stat.ripe.net`, so **no live RDAP, Team Cymru, Certificate Transparency or RIPEstat response was tested**. Their parsers are verified only against fixtures written from the RFC 9083/9224 structures and the documented response formats.
 - Layout of a 200-node, 400-edge graph took 0.13 s. The populated graph page was visually inspected as a Qt offscreen render at 1280 × 1000.
 
+Graph export (added later the same day): GraphML and JSON exports of a full fixture collection were loaded with NetworkX 3.7, installed only in the verification environment and not a project dependency. `read_graphml` returned a directed graph with all 19 nodes and 20 relations and typed attributes (`active` as boolean), and `node_link_graph` built a `MultiDiGraph` with 19 nodes and 20 relations from the JSON. A first JSON version omitted `multigraph` and lost a parallel relation in that check; it is fixed and covered by a test. Gephi, yEd and Cytoscape were not tested.
+
 Not verified: live responses from the six external sources, behavior under real rate limiting, the systemd/Task Scheduler examples, IPv6 resolvers, native Windows/macOS behavior, and AI relationship-analysis quality with a real model.
 
 ## Digital Forensics Intelligence Lab

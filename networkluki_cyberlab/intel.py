@@ -29,6 +29,7 @@ import struct
 import threading
 import time
 from urllib.parse import quote, urlsplit
+import xml.etree.ElementTree as ElementTree
 
 from . import __version__
 
@@ -1127,6 +1128,93 @@ def layout(graph: dict, focus: int | None = None, iterations: int = 40, seed: in
                 positions[node_id][0] += mx
                 positions[node_id][1] += my
     return {node_id: (round(x, 1), round(y, 1)) for node_id, (x, y) in positions.items()}
+
+
+# --------------------------------------------------------------------------- export
+
+GRAPHML_NS = "http://graphml.graphdrawing.org/xmlns"
+GRAPH_SCHEMA = "networkluki-cyberlab.intel-graph"
+EXPORT_LIMITATIONS = [
+    "Relations are claims by their sources at the recorded times; they do not prove ownership or control.",
+    "ended_at marks a relation that a complete re-observation by its source no longer reported.",
+    "Organizations are matched by exact name.",
+]
+_NODE_KEYS = (("kind", "string"), ("value", "string"), ("label", "string"), ("first_seen", "string"),
+              ("last_seen", "string"), ("x", "double"), ("y", "double"))
+_EDGE_KEYS = (("relation", "string"), ("provenance", "string"), ("first_seen", "string"), ("last_seen", "string"),
+              ("ended_at", "string"), ("active", "boolean"))
+_GRAPH_KEYS = (("project", "string"), ("scope", "string"), ("exported_at", "string"), ("application", "string"))
+_XML_INVALID = re.compile("[^\u0009\u000a\u000d\u0020-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
+
+
+def _xml_text(value: object) -> str:
+    return _XML_INVALID.sub(lambda match: f"\\u{ord(match.group()):04x}", str(value))
+
+
+def _export_nodes(graph: dict, positions: dict | None) -> list[dict]:
+    nodes = []
+    for node in sorted(graph["nodes"], key=lambda item: item["id"]):
+        item = {"id": node["id"], "kind": node["kind"], "value": node["value"],
+                "first_seen": node["first_seen"], "last_seen": node["last_seen"]}
+        if positions and node["id"] in positions:
+            x, y = positions[node["id"]]
+            if math.isfinite(x) and math.isfinite(y):
+                item.update(x=round(float(x), 2), y=round(float(y), 2))
+        nodes.append(item)
+    return nodes
+
+
+def _export_edges(graph: dict) -> list[dict]:
+    known = {node["id"] for node in graph["nodes"]}
+    return [{"id": edge["id"], "source": edge["source"], "target": edge["target"], "relation": edge["relation"],
+             "provenance": edge["provenance"], "first_seen": edge["first_seen"], "last_seen": edge["last_seen"],
+             "ended_at": edge.get("ended_at"), "active": not edge.get("ended_at")}
+            for edge in sorted(graph["edges"], key=lambda item: item["id"])
+            if edge["source"] in known and edge["target"] in known]
+
+
+def graph_to_json(project: str, graph: dict, scope: str, positions: dict | None = None) -> str:
+    """Node/edge JSON with provenance, history fields and the ranked shared infrastructure."""
+    document = {"schema": GRAPH_SCHEMA, "schema_version": 1, "application": "NetworkLuki CyberLab",
+                "application_version": __version__, "exported_at": _now(), "project": project, "scope": scope,
+                "focus": graph.get("focus"), "truncated": bool(graph.get("truncated")), "directed": True,
+                "multigraph": True,  # the same pair can be related by several sources or relations
+                "nodes": _export_nodes(graph, positions), "edges": _export_edges(graph),
+                "shared_infrastructure": pivots(graph, limit=200), "limitations": EXPORT_LIMITATIONS}
+    return json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+
+
+def graph_to_graphml(project: str, graph: dict, scope: str, positions: dict | None = None) -> str:
+    """Standard GraphML 1.0 (directed) readable by Gephi, yEd, Cytoscape and NetworkX."""
+    ElementTree.register_namespace("", GRAPHML_NS)
+    q = lambda tag: f"{{{GRAPHML_NS}}}{tag}"
+    root = ElementTree.Element(q("graphml"))
+    for scope_name, keys in (("graph", _GRAPH_KEYS), ("node", _NODE_KEYS), ("edge", _EDGE_KEYS)):
+        for name, kind in keys:
+            ElementTree.SubElement(root, q("key"), {"id": f"{scope_name[0]}_{name}", "for": scope_name,
+                                                     "attr.name": name, "attr.type": kind})
+    element = ElementTree.SubElement(root, q("graph"), {"id": "intel", "edgedefault": "directed"})
+    for name, value in (("project", project), ("scope", scope), ("exported_at", _now()),
+                        ("application", f"NetworkLuki CyberLab {__version__}")):
+        ElementTree.SubElement(element, q("data"), {"key": f"g_{name}"}).text = _xml_text(value)
+
+    def data(parent, prefix, name, value):
+        if value is None:
+            return
+        text = ("true" if value else "false") if isinstance(value, bool) else value
+        ElementTree.SubElement(parent, q("data"), {"key": f"{prefix}_{name}"}).text = _xml_text(text)
+
+    for node in _export_nodes(graph, positions):
+        item = ElementTree.SubElement(element, q("node"), {"id": f"n{node['id']}"})
+        for name, _ in _NODE_KEYS:
+            data(item, "n", name, f"{node['kind']}: {node['value']}" if name == "label" else node.get(name))
+    for edge in _export_edges(graph):
+        item = ElementTree.SubElement(element, q("edge"), {"id": f"e{edge['id']}", "source": f"n{edge['source']}",
+                                                           "target": f"n{edge['target']}"})
+        for name, _ in _EDGE_KEYS:
+            data(item, "e", name, edge[name])
+    ElementTree.indent(root)
+    return ElementTree.tostring(root, encoding="unicode", xml_declaration=True) + "\n"
 
 
 RELATIONSHIP_QUESTION = (

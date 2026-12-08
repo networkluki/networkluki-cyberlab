@@ -1,6 +1,7 @@
 """Exercise the Infrastructure intel page with a patched collector; no network access."""
 
 import importlib.util
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -129,6 +130,38 @@ class IntelUiTests(unittest.TestCase):
         with patch.object(intel, "collect") as collect:
             self.window._intel_tick()
         collect.assert_not_called()
+
+    def test_export_view_and_project_in_both_formats(self):
+        self.collect()
+        node = next(iter(self.window.intel_view.nodes.values()))
+        node.setPos(123.0, -45.0)
+        target = Path(self.temp.name) / "export"
+        with patch.object(ui.QFileDialog, "getSaveFileName", return_value=(str(target) + ".json", "JSON (*.json)")):
+            self.window.export_intel_graph()
+        document = json.loads((Path(str(target) + ".json")).read_text(encoding="utf-8"))
+        self.assertEqual(document["scope"], "view")
+        moved = next(n for n in document["nodes"] if n["id"] == node.node["id"])
+        self.assertEqual((moved["x"], moved["y"]), (123.0, -45.0))
+        self.window.intel_export_scope.setCurrentIndex(1)
+        with patch.object(ui.QFileDialog, "getSaveFileName", return_value=(str(target), "GraphML (*.graphml)")):
+            self.window.export_intel_graph()
+        text = (Path(str(target) + ".graphml")).read_text(encoding="utf-8")
+        self.assertIn('edgedefault="directed"', text)
+        self.assertIn("shared.example", text)
+        self.assertIn("Exported 3 entities", self.window.status.text())
+
+    def test_export_requires_a_graph_and_confirms_appended_suffix_overwrite(self):
+        with patch.object(ui, "show_message") as message, patch.object(ui.QFileDialog, "getSaveFileName") as dialog:
+            self.window.export_intel_graph()
+        dialog.assert_not_called()
+        self.assertEqual(message.call_args.args[1], "Nothing to export")
+        self.collect()
+        existing = Path(self.temp.name) / "graph.graphml"
+        existing.write_text("keep", encoding="utf-8")
+        with patch.object(ui.QFileDialog, "getSaveFileName", return_value=(str(existing)[:-8], "GraphML (*.graphml)")), \
+                patch.object(ui.QMessageBox, "question", return_value=ui.QMessageBox.StandardButton.No):
+            self.window.export_intel_graph()
+        self.assertEqual(existing.read_text(encoding="utf-8"), "keep")
 
     def test_project_switch_clears_graph(self):
         self.collect()

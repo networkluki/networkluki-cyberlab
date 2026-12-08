@@ -57,6 +57,15 @@ The graph shows a bounded neighborhood: by default the five most recent seeds, o
 
 A CA is never treated as a shared organization, and a PTR name is not treated as a domain that uses the address. Shared infrastructure is a lead, not proof of common ownership: CDNs, shared hosting, large DNS providers and registrars connect unrelated parties.
 
+## Export
+
+**Export graph…** on the Knowledge graph tab writes either the **current view** (including node positions as dragged in the graph) or the **whole project** (every entity and relation, current and ended). Choose the format in the save dialog:
+
+- **GraphML** (`.graphml`): standard GraphML 1.0, directed, readable by Gephi, yEd, Cytoscape and NetworkX (`networkx.read_graphml`). Node attributes are `kind`, `value`, `label`, `first_seen`, `last_seen` and, for view exports, `x`/`y` (double). Edge attributes are `relation`, `provenance`, `first_seen`, `last_seen`, `ended_at` (present only for ended relations) and `active` (boolean). Graph attributes are `project`, `scope`, `exported_at` and `application`. Node IDs are `n<entity id>` and edge IDs are `e<relation id>`.
+- **JSON** (`.json`): schema `networkluki-cyberlab.intel-graph`, version 1, with `directed: true` and `multigraph: true`, because the same pair can be related by several sources. It also contains `nodes` and `edges` with the same fields (edges use numeric `source`/`target` entity IDs), the ranked `shared_infrastructure` of the exported graph, and the export's limitations. NetworkX can load it with `json_graph.node_link_graph(..., edges="edges")`.
+
+Exports are written atomically, at most 64 MiB, and are refused inside the application data directory or through a symbolic link. A whole-project export is refused above 1,000,000 relations; export a focused view instead. Exports contain the same unencrypted intelligence data as the database.
+
 ## AI analysis
 
 **Analyze relations with AI** prepares a brief of the current view (entity counts, ranked shared infrastructure, relations with provenance and dates, recent changes) and a question that asks for clusters, strong versus weak links, notable changes and verification steps, labeled as fact or hypothesis. The existing AI controls apply: you review and edit the text, confirm that Ollama cloud features are disabled, and the answer is stored as unverified.

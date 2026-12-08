@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 from .forensics import analyze_file, inspect_binary
 from .code_review import review_python
 from .network import tcp_scan, web_probe
-from .storage import Store
+from .storage import MAX_GRAPH_EXPORT_BYTES, Store
 from .utilities import compare_text, format_json
 from . import ai, development, forensic_lab, intel, operations
 from . import __version__
@@ -1228,6 +1228,19 @@ class MainWindow(QMainWindow):
         for widget in (self.intel_depth, focus_button, latest_button, ai_button):
             toolbar.addWidget(widget)
         graph_layout.addLayout(toolbar)
+        export_row = QHBoxLayout()
+        export_row.addWidget(label("Export", "muted"))
+        self.intel_export_scope = QComboBox()
+        self.intel_export_scope.addItem("Current view (with node positions)", "view")
+        self.intel_export_scope.addItem("Whole project", "project")
+        self.intel_export_scope.setAccessibleName("Graph export scope")
+        export_button = QPushButton("Export graph…")
+        export_button.setToolTip("GraphML for Gephi, yEd, Cytoscape or NetworkX; JSON with provenance and shared infrastructure")
+        export_button.clicked.connect(self.export_intel_graph)
+        export_row.addWidget(self.intel_export_scope)
+        export_row.addWidget(export_button)
+        export_row.addStretch()
+        graph_layout.addLayout(export_row)
         legend = QHBoxLayout()
         for kind, color in INTEL_COLORS.items():
             swatch = label(f"● {kind}")
@@ -1499,6 +1512,48 @@ class MainWindow(QMainWindow):
             lines += [f"  {change['detected_at'][:19]} [{change['provenance']}] {change['change'].get('type')}"
                       for change in detail["changes"][:30]]
         self.intel_details.setPlainText("\n".join(lines))
+
+    def export_intel_graph(self) -> None:
+        if self.worker is not None:
+            return
+        project = self.project.text().strip()
+        scope = self.intel_export_scope.currentData()
+        try:
+            if scope == "view":
+                graph, positions = self.intel_graph_data, {
+                    node_id: (item.pos().x(), item.pos().y()) for node_id, item in self.intel_view.nodes.items()}
+            else:
+                graph, positions = self.store.intel_export(project), None
+        except Exception as exc:
+            show_message(self, "Could not read the graph", str(exc))
+            return
+        if not graph.get("nodes"):
+            show_message(self, "Nothing to export", "Collect a seed or show a graph before exporting.",
+                         QMessageBox.Icon.Information)
+            return
+        safe = "".join(char if char.isalnum() or char in "-_" else "-" for char in project)[:60] or "project"
+        path, selected = QFileDialog.getSaveFileName(self, "Export graph", f"intel-{safe}-{scope}.graphml",
+                                                     "GraphML (*.graphml);;JSON (*.json)")
+        if not path:
+            return
+        as_json = path.lower().endswith(".json") or (selected.startswith("JSON") and not path.lower().endswith(".graphml"))
+        suffix = ".json" if as_json else ".graphml"
+        if not path.lower().endswith(suffix):
+            path += suffix
+            # The dialog confirmed overwriting the name it returned, not the name with the added suffix.
+            if Path(path).exists() and QMessageBox.question(
+                    self, "Replace file?", f"{Path(path).name} already exists. Replace it?") \
+                    != QMessageBox.StandardButton.Yes:
+                return
+        try:
+            render = intel.graph_to_json if as_json else intel.graph_to_graphml
+            self.store.export_text_report(render(project, graph, scope, positions), Path(path),
+                                          max_bytes=MAX_GRAPH_EXPORT_BYTES)
+        except Exception as exc:
+            LOGGER.exception("Could not export graph")
+            show_message(self, "Export failed", str(exc))
+            return
+        self.status.setText(f"Exported {len(graph['nodes'])} entities and {len(graph['edges'])} relations")
 
     def prepare_intel_ai(self) -> None:
         if self.worker is not None:

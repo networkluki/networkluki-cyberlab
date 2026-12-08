@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import xml.etree.ElementTree as ElementTree
 from unittest import mock
 
 from networkluki_cyberlab import intel
@@ -480,6 +481,23 @@ class GraphHistoryTests(IntelTestCase):
         self.assertLessEqual(len(brief.encode()), 24000)
         self.assertIn("resolves_to", brief)
 
+    def test_project_export_includes_every_seed_and_respects_destination(self):
+        self.store.ingest_intel("Case", self.collect_asn(["192.0.2.0/24"]))
+        self.dns()
+        self.store.ingest_intel("Case", intel.collect("example.com", {"resolver": "127.0.0.1", "sources": ["dns"]}))
+        self.store.ingest_intel("Other", self.collect_asn(["198.51.100.0/24"]))
+        graph = self.store.intel_export("Case")
+        values = {node["value"] for node in graph["nodes"]}
+        self.assertTrue({"AS15133", "192.0.2.0/24", "example.com", "93.184.216.34"} <= values)
+        self.assertNotIn("198.51.100.0/24", values)
+        destination = Path(self.temporary.name) / "graph.graphml"
+        self.store.export_text_report(intel.graph_to_graphml("Case", graph, "project"), destination)
+        self.assertEqual(len(ElementTree.parse(destination).getroot().findall(f".//{{{intel.GRAPHML_NS}}}node")), len(graph["nodes"]))
+        with self.assertRaises(ValueError):
+            self.store.export_text_report("{}", Path(self.temporary.name) / "data" / "graph.json")
+        with self.assertRaisesRegex(ValueError, "1 MiB"):
+            self.store.export_text_report("x" * (2 * 1024 * 1024), destination, max_bytes=1024 * 1024)
+
     def test_ingest_validation(self):
         good = {"seed": {"kind": "domain", "value": "example.com"}, "observations": [], "edges": []}
         for bad in ({**good, "edges": [{"source": ["domain", "example.com"], "relation": "owns",
@@ -526,6 +544,62 @@ class GraphHistoryTests(IntelTestCase):
             self.assertEqual(intel.collect_due(self.store, log=lines.append), 1)
         self.assertEqual(len(lines), 2)
         self.assertTrue(all(w["last_run_at"] for w in self.store.list_intel_watches()))
+
+
+class ExportTests(unittest.TestCase):
+    GRAPH = {"focus": 1, "truncated": False, "nodes": [
+        {"id": 1, "kind": "domain", "value": "a.example", "first_seen": "2024-01-01T00:00:00+00:00", "last_seen": "2024-02-01T00:00:00+00:00"},
+        {"id": 2, "kind": "domain", "value": "b.example", "first_seen": "2024-01-01T00:00:00+00:00", "last_seen": "2024-02-01T00:00:00+00:00"},
+        {"id": 3, "kind": "ip", "value": "192.0.2.1", "first_seen": "2024-01-01T00:00:00+00:00", "last_seen": "2024-02-01T00:00:00+00:00"},
+        {"id": 4, "kind": "organization", "value": 'R&D <"Org"> \u00e5\u00e4\u00f6', "first_seen": "2024-01-01T00:00:00+00:00",
+         "last_seen": "2024-02-01T00:00:00+00:00"}],
+        "edges": [
+        {"id": 10, "source": 1, "target": 3, "relation": "resolves_to", "provenance": "dns", "first_seen": "2024-01-01T00:00:00+00:00",
+         "last_seen": "2024-02-01T00:00:00+00:00", "ended_at": None},
+        {"id": 11, "source": 2, "target": 3, "relation": "resolves_to", "provenance": "dns", "first_seen": "2024-01-01T00:00:00+00:00",
+         "last_seen": "2024-01-15T00:00:00+00:00", "ended_at": "2024-02-01T00:00:00+00:00"},
+        {"id": 12, "source": 1, "target": 4, "relation": "registered_with", "provenance": "rdap", "first_seen": "2024-01-01T00:00:00+00:00",
+         "last_seen": "2024-02-01T00:00:00+00:00", "ended_at": None},
+        {"id": 13, "source": 1, "target": 99, "relation": "nameserver", "provenance": "dns", "first_seen": "x", "last_seen": "x"}]}
+
+    def test_graphml_structure_escaping_and_history(self):
+        text = intel.graph_to_graphml("Case & Co", self.GRAPH, "view", {1: (1.5, -2.25), 3: (float("nan"), 0)})
+        root = ElementTree.fromstring(text.encode())
+        ns = {"g": intel.GRAPHML_NS}
+        self.assertEqual(root.tag, f"{{{intel.GRAPHML_NS}}}graphml")
+        keys = {key.get("id"): (key.get("for"), key.get("attr.type")) for key in root.findall("g:key", ns)}
+        self.assertEqual(keys["n_x"], ("node", "double"))
+        self.assertEqual(keys["e_active"], ("edge", "boolean"))
+        graph = root.find("g:graph", ns)
+        self.assertEqual(graph.get("edgedefault"), "directed")
+        values = lambda element: {d.get("key"): d.text for d in element.findall("g:data", ns)}
+        self.assertEqual(values(graph)["g_project"], "Case & Co")
+        nodes = {n.get("id"): values(n) for n in graph.findall("g:node", ns)}
+        self.assertEqual(nodes["n4"]["n_value"], 'R&D <"Org"> \u00e5\u00e4\u00f6')
+        self.assertEqual((nodes["n1"]["n_x"], nodes["n1"]["n_y"]), ("1.5", "-2.25"))
+        self.assertNotIn("n_x", nodes["n3"])  # non-finite positions are omitted
+        edges = {e.get("id"): (e.get("source"), e.get("target"), values(e)) for e in graph.findall("g:edge", ns)}
+        self.assertNotIn("e13", edges)  # dangling relations are not exported
+        self.assertEqual(edges["e11"][2]["e_active"], "false")
+        self.assertEqual(edges["e11"][2]["e_ended_at"], "2024-02-01T00:00:00+00:00")
+        self.assertNotIn("e_ended_at", edges["e10"][2])
+        self.assertEqual(edges["e10"][:2], ("n1", "n3"))
+
+    def test_graphml_replaces_characters_invalid_in_xml(self):
+        graph = {"nodes": [{**self.GRAPH["nodes"][0], "value": "bad\x01\ud800value"}], "edges": []}
+        root = ElementTree.fromstring(intel.graph_to_graphml("Case", graph, "view").encode("utf-8", "surrogatepass"))
+        self.assertIn("\\u0001", ElementTree.tostring(root, encoding="unicode"))
+
+    def test_json_document(self):
+        document = json.loads(intel.graph_to_json("Case", self.GRAPH, "project"))
+        self.assertEqual((document["schema"], document["schema_version"], document["scope"]), (intel.GRAPH_SCHEMA, 1, "project"))
+        self.assertTrue(document["directed"] and document["multigraph"])
+        self.assertEqual([n["id"] for n in document["nodes"]], [1, 2, 3, 4])
+        self.assertEqual([e["id"] for e in document["edges"]], [10, 11, 12])
+        self.assertFalse(document["edges"][1]["active"])
+        self.assertNotIn("x", document["nodes"][0])
+        self.assertEqual(document["shared_infrastructure"], [])  # the shared IP relation of b.example has ended
+        self.assertTrue(document["limitations"])
 
 
 class DiffTests(unittest.TestCase):

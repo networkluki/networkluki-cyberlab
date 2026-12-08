@@ -22,6 +22,8 @@ TASK_STATUSES = frozenset({"open", "done"})
 CUSTODY_ACTIONS = frozenset({"acquired", "verified", "analyzed", "transferred", "note"})
 MAX_CUSTODY_EVENTS_PER_PROJECT = 10_000
 MAX_REPORT_BYTES = 8 * 1024 * 1024
+MAX_GRAPH_EXPORT_BYTES = 64 * 1024 * 1024
+MAX_INTEL_EXPORT_EDGES = 1_000_000
 CUSTODY_GENESIS = "0" * 64
 MAX_INTEL_ENTITIES_PER_PROJECT = 100_000
 MAX_INTEL_WATCHES_PER_PROJECT = 200
@@ -635,6 +637,25 @@ class Store:
         finally:
             connection.close()
 
+    def intel_export(self, project: str) -> dict:
+        """Every entity and relation of a project, for export; bounded by the project entity cap."""
+        project = _task_text(project, "Project", 100)
+        connection = self._connect()
+        try:
+            nodes = [dict(row) for row in connection.execute(
+                "SELECT id, kind, value, first_seen, last_seen FROM intel_entities WHERE project = ? ORDER BY id", (project,))]
+            if connection.execute("SELECT COUNT(*) FROM intel_edges WHERE project = ?", (project,)).fetchone()[0] \
+                    > MAX_INTEL_EXPORT_EDGES:
+                raise ValueError(f"The project has more than {MAX_INTEL_EXPORT_EDGES:,} relations; export a focused view instead")
+            edges = [{"id": row["id"], "source": row["source_id"], "target": row["target_id"], "relation": row["relation"],
+                      "provenance": row["provenance"], "first_seen": row["first_seen"], "last_seen": row["last_seen"],
+                      "ended_at": row["ended_at"]} for row in connection.execute(
+                "SELECT id, source_id, target_id, relation, provenance, first_seen, last_seen, ended_at FROM intel_edges "
+                "WHERE project = ? ORDER BY id", (project,))]
+            return {"nodes": nodes, "edges": edges, "truncated": False, "focus": None}
+        finally:
+            connection.close()
+
     def intel_find(self, project: str, text: str) -> int | None:
         project = _task_text(project, "Project", 100)
         if not isinstance(text, str) or not text.strip() or len(text) > 512:
@@ -837,14 +858,14 @@ class Store:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
 
-    def export_text_report(self, text: str, path: Path) -> None:
-        """Atomically write a generated text report; GUI confirms overwrites."""
+    def export_text_report(self, text: str, path: Path, max_bytes: int = MAX_REPORT_BYTES) -> None:
+        """Atomically write a generated text export; GUI confirms overwrites."""
         path = self._export_destination(path)
         if not isinstance(text, str):
             raise ValueError("Report must be text")
         encoded = text.encode("utf-8")
-        if len(encoded) > MAX_REPORT_BYTES:
-            raise ValueError("Report exceeds the 8 MiB export limit")
+        if len(encoded) > max_bytes:
+            raise ValueError(f"Export exceeds the {max_bytes // (1024 * 1024)} MiB limit")
         self._atomic_write(path, encoded)
 
     def export_result(self, record: dict, path: Path) -> None:

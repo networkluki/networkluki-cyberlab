@@ -38,7 +38,7 @@ The following work is **planned**, not implemented:
 | 7 | Security tool adapters | Start with Nmap XML import, then bounded optional Nmap profiles, YARA analysis, TShark file imports, and Ghidra static-analysis links; no arbitrary shell-command field |
 | 8 | Reviewable reports | Case reports with evidence hashes, custody log and timeline exist in the Forensics lab; add signing of reports and custody head hashes, analyst interpretation fields and comparisons |
 | 9 | Deeper forensic parsing | Optional, version-pinned adapters for E01/qcow2 conversion, file-system enumeration (for example The Sleuth Kit) and Volatility 3, with documented resource limits and no arbitrary command field |
-| 10 | Infrastructure intel depth | Optional DNSSEC validation, graph export (GraphML/JSON), configurable source terms acknowledgement, and optional API-key sources (for example passive DNS) through stored credentials with explicit scoping |
+| 10 | Infrastructure intel depth | Optional DNSSEC validation, configurable source terms acknowledgement, and optional API-key sources (for example passive DNS) through stored credentials with explicit scoping |
 
 Nmap, TShark, YARA, and Ghidra are not bundled or executed. The current binary page displays static signatures, bytes, and strings; it does not disassemble or decompile files.
 
