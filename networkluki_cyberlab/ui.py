@@ -9,12 +9,15 @@ import threading
 from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import Qt, QThread, Signal
-from PySide6.QtGui import QCloseEvent, QFont
+from datetime import datetime, timezone
+
+from PySide6.QtCore import QLineF, QPointF, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QBrush, QCloseEvent, QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
+    QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QGraphicsEllipseItem, QGraphicsItem,
+    QGraphicsLineItem, QGraphicsScene, QGraphicsSimpleTextItem, QGraphicsView, QGridLayout, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
-    QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
+    QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
     QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout,
     QWidget,
 )
@@ -24,21 +27,25 @@ from .code_review import review_python
 from .network import tcp_scan, web_probe
 from .storage import Store
 from .utilities import compare_text, format_json
-from . import ai, development, forensic_lab, operations
+from . import ai, development, forensic_lab, intel, operations
 from . import __version__
 
 LOGGER = logging.getLogger(__name__)
 PAGE_NAMES = ("Overview", "Network", "Web & TLS", "File forensics", "Binary analysis",
               "History", "Daily tasks", "Servers", "Development", "AI assistant",
-              "Code review", "Utilities", "Forensics lab")
+              "Code review", "Utilities", "Forensics lab", "Infrastructure intel")
 LAB_PAGE = PAGE_NAMES.index("Forensics lab")
+INTEL_PAGE = PAGE_NAMES.index("Infrastructure intel")
+INTEL_COLORS = {"domain": "#63decb", "ip": "#6aa7ff", "prefix": "#9b8cff", "netblock": "#c08cff",
+                "asn": "#f2b84b", "organization": "#f27a7a", "certificate": "#8fd16a"}
+WATCH_INTERVALS = (("Every hour", 60), ("Every 6 hours", 360), ("Daily", 1440), ("Weekly", 10080))
 MODULE_NAMES = {
     "network": "Network", "web": "Web & TLS", "forensics": "File forensics",
     "binary": "Binary analysis", "system": "Server snapshot", "logs": "Log review",
     "project": "Project inspection", "source": "Python source review", "assistant": "AI draft",
     "code_review": "Code review", "utilities": "Utilities",
     "evidence": "Evidence integrity", "disk_image": "Disk image", "memory": "Memory image",
-    "metadata": "Metadata", "timeline": "Timeline",
+    "metadata": "Metadata", "timeline": "Timeline", "intel": "Infrastructure intel",
 }
 
 STYLESHEET = """
@@ -94,6 +101,103 @@ QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
 QSplitter::handle { background: #20344a; height: 2px; }
 QToolTip { color: #edf7ff; background: #24394f; border: 1px solid #50708b; }
 """
+
+
+class _GraphEdge(QGraphicsLineItem):
+    def __init__(self, edge: dict, source: "_GraphNode", target: "_GraphNode"):
+        super().__init__()
+        self.source, self.target = source, target
+        ended = bool(edge.get("ended_at"))
+        pen = QPen(QColor("#56677d" if ended else "#3c5a78"), 1.4)
+        if ended:
+            pen.setStyle(Qt.PenStyle.DashLine)
+        self.setPen(pen)
+        self.setZValue(-1)
+        self.setToolTip(f"{edge['relation']} [{edge['provenance']}]\nfirst seen {edge['first_seen'][:19]}\n"
+                        f"last seen {edge['last_seen'][:19]}" + (f"\nENDED {edge['ended_at'][:19]}" if ended else ""))
+        source.edges.append(self)
+        target.edges.append(self)
+        self.refresh()
+
+    def refresh(self) -> None:
+        self.setLine(QLineF(self.source.pos(), self.target.pos()))
+
+
+class _GraphNode(QGraphicsEllipseItem):
+    RADIUS = 11
+
+    def __init__(self, node: dict, on_open: Callable[[int], None], focus: bool):
+        radius = self.RADIUS + (5 if focus else 0)
+        super().__init__(-radius, -radius, 2 * radius, 2 * radius)
+        self.node, self.on_open, self.edges = node, on_open, []
+        self.setBrush(QBrush(QColor(INTEL_COLORS.get(node["kind"], "#aab"))))
+        self.setPen(QPen(QColor("#f1f7ff" if focus else "#0b1220"), 2))
+        self.setFlags(QGraphicsItem.GraphicsItemFlag.ItemIsMovable | QGraphicsItem.GraphicsItemFlag.ItemIsSelectable
+                      | QGraphicsItem.GraphicsItemFlag.ItemSendsGeometryChanges)
+        self.setToolTip(f"{node['kind']}: {node['value']}\nfirst seen {node['first_seen'][:19]}\nlast seen {node['last_seen'][:19]}")
+        text = node["value"] if len(node["value"]) <= 34 else node["value"][:31] + "…"
+        caption = QGraphicsSimpleTextItem(text, self)
+        caption.setBrush(QBrush(QColor("#c9d6e4")))
+        caption.setFont(QFont("Segoe UI", 8))
+        caption.setPos(radius + 3, -7)
+
+    def itemChange(self, change, value):
+        if change == QGraphicsItem.GraphicsItemChange.ItemPositionHasChanged:
+            for edge in self.edges:
+                edge.refresh()
+        return super().itemChange(change, value)
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        super().mouseDoubleClickEvent(event)
+        entity_id, callback = self.node["id"], self.on_open
+        # Rebuilding the scene deletes this item; never do that inside its own event handler.
+        QTimer.singleShot(0, lambda: callback(entity_id))
+
+
+class GraphView(QGraphicsView):
+    """Pan with the mouse, zoom with the wheel, drag nodes, double-click to focus."""
+
+    def __init__(self):
+        super().__init__()
+        self.setScene(QGraphicsScene(self))
+        self.setRenderHint(QPainter.RenderHint.Antialiasing)
+        self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
+        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
+        self.setBackgroundBrush(QBrush(QColor("#0a1422")))
+        self.setMinimumHeight(430)
+        self.nodes: dict[int, _GraphNode] = {}
+
+    def wheelEvent(self, event) -> None:
+        factor = 1.15 if event.angleDelta().y() > 0 else 1 / 1.15
+        scale = self.transform().m11() * factor
+        if 0.15 <= scale <= 5:
+            self.scale(factor, factor)
+
+    def show_graph(self, graph: dict, on_open: Callable[[int], None]) -> None:
+        scene = self.scene()
+        scene.clear()
+        self.nodes = {}
+        positions = intel.layout(graph, graph.get("focus"))
+        for node in graph["nodes"]:
+            item = _GraphNode(node, on_open, node["id"] == graph.get("focus"))
+            x, y = positions.get(node["id"], (0.0, 0.0))
+            item.setPos(QPointF(x, y))
+            scene.addItem(item)
+            self.nodes[node["id"]] = item
+        for edge in graph["edges"]:
+            if edge["source"] in self.nodes and edge["target"] in self.nodes:
+                scene.addItem(_GraphEdge(edge, self.nodes[edge["source"]], self.nodes[edge["target"]]))
+        rect = scene.itemsBoundingRect().adjusted(-80, -80, 80, 80)
+        scene.setSceneRect(rect)
+        self.resetTransform()
+        if graph["nodes"]:
+            self.fitInView(rect, Qt.AspectRatioMode.KeepAspectRatio)
+
+    def selected_entity(self) -> int | None:
+        for item in self.scene().selectedItems():
+            if isinstance(item, _GraphNode):
+                return item.node["id"]
+        return None
 
 
 def label(text: str, name: str | None = None, wrap: bool = False) -> QLabel:
@@ -176,6 +280,9 @@ class MainWindow(QMainWindow):
         self.task_record: dict | None = None
         self.visible_project = "Local lab"
         self.active_examiner = ""
+        self.active_watch: dict | None = None
+        self.intel_graph_data: dict = {"nodes": [], "edges": []}
+        self.intel_focus: int | None = None
         self.context_fields: list[QLineEdit] = []
         self.setWindowTitle(f"NetworkLuki CyberLab · v{__version__} MVP")
         self.resize(1240, 850)
@@ -248,6 +355,7 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(scrollable(self._code_review_page()))
         self.pages.addWidget(scrollable(self._utilities_page()))
         self.pages.addWidget(scrollable(self._lab_page()))
+        self.pages.addWidget(scrollable(self._intel_page()))
         body.addWidget(self.pages, 1)
         footer = QWidget()
         footer_layout = QHBoxLayout(footer)
@@ -329,6 +437,8 @@ class MainWindow(QMainWindow):
             ("06  /  UTILITIES", "JSON / text comparison", "Format strict JSON and compare bounded text locally.", 11),
             ("07  /  FORENSICS LAB", "Digital Forensics Intelligence Lab",
              "Evidence hashing, disk and memory images, metadata, timelines, custody log and case reports.", LAB_PAGE),
+            ("08  /  INFRASTRUCTURE INTEL", "Internet infrastructure graph",
+             "DNS, RDAP, ASN and certificate relations with history, a knowledge graph and watchlists.", INTEL_PAGE),
         )
         for index, (eyebrow, title, description, destination) in enumerate(tools):
             frame, content = card()
@@ -1032,6 +1142,387 @@ class MainWindow(QMainWindow):
         self.navigation.setCurrentRow(9)
         self.status.setText("Review AI input")
 
+    def _intel_page(self) -> QWidget:
+        page, layout = self._page(
+            "PASSIVE OSINT / PUBLIC INFRASTRUCTURE", "Infrastructure intel",
+            "Map domains, IP addresses, routed prefixes, AS numbers, organizations and certificates from allow-listed "
+            "public sources, keep their history and explore the relations as a graph. Collection is one level deep, "
+            "rate limited and bounded per run.",
+        )
+        frame, content = card()
+        row = QHBoxLayout()
+        column = QVBoxLayout()
+        column.addWidget(label("Seed · domain, public IP address or AS number", "muted"))
+        self.intel_seed = QLineEdit()
+        self.intel_seed.setMaxLength(300)
+        self.intel_seed.setPlaceholderText("example.com · 192.0.2.1 · AS64500")
+        self.intel_seed.setAccessibleName("Intelligence seed")
+        column.addWidget(self.intel_seed)
+        row.addLayout(column, 3)
+        column = QVBoxLayout()
+        column.addWidget(label("DNS resolver", "muted"))
+        self.intel_resolver = QLineEdit(intel.DEFAULT_RESOLVER)
+        self.intel_resolver.setMaxLength(64)
+        self.intel_resolver.setAccessibleName("DNS resolver address")
+        column.addWidget(self.intel_resolver)
+        row.addLayout(column, 1)
+        content.addLayout(row)
+        sources = QHBoxLayout()
+        self.intel_sources: dict[str, QCheckBox] = {}
+        for key, title, tip in (
+            ("dns", "DNS", "A, AAAA, NS, MX, TXT, CAA, SOA, DMARC and PTR through the resolver above"),
+            ("cymru", "ASN (Team Cymru)", "IP-to-ASN and AS names through DNS TXT queries"),
+            ("rdap", "RDAP", "Registration data from servers listed in IANA's RDAP bootstrap"),
+            ("ct", "Certificate Transparency", "crt.sh search for certificates naming the domain"),
+            ("ripestat", "RIPEstat", "Announced prefixes for AS seeds"),
+            ("tls", "Live TLS handshake", "Connects to port 443 of the investigated host itself"),
+        ):
+            box = QCheckBox(title)
+            box.setToolTip(tip)
+            box.setChecked(key in intel.DEFAULT_SOURCES)
+            self.intel_sources[key] = box
+            sources.addWidget(box)
+        sources.addStretch()
+        content.addLayout(sources)
+        content.addWidget(label("DNS queries go to the resolver above; RDAP, crt.sh and RIPEstat see the queried names. "
+                                "Only the live TLS option contacts the investigated host.", "muted", True))
+        actions = QHBoxLayout()
+        actions.addWidget(self._run_button("Collect now", self.start_intel_collection))
+        self.intel_interval = QComboBox()
+        for title, minutes in WATCH_INTERVALS:
+            self.intel_interval.addItem(title, minutes)
+        self.intel_interval.setCurrentIndex(2)
+        self.intel_interval.setAccessibleName("Watch interval")
+        watch_button = QPushButton("Add to watchlist")
+        watch_button.clicked.connect(self.add_intel_watch)
+        actions.addWidget(self.intel_interval)
+        actions.addWidget(watch_button)
+        actions.addStretch()
+        content.addLayout(actions)
+        layout.addWidget(frame)
+        self.input_widgets.append(frame)
+
+        tabs = QTabWidget()
+        self.intel_tabs = tabs
+        graph_tab = QWidget()
+        graph_layout = QVBoxLayout(graph_tab)
+        toolbar = QHBoxLayout()
+        self.intel_search = QLineEdit()
+        self.intel_search.setMaxLength(300)
+        self.intel_search.setPlaceholderText("Focus on an entity, e.g. example.com or AS64500")
+        self.intel_search.setAccessibleName("Graph focus")
+        self.intel_search.returnPressed.connect(self.focus_intel_search)
+        self.intel_depth = QSpinBox()
+        self.intel_depth.setRange(1, 3)
+        self.intel_depth.setValue(2)
+        self.intel_depth.setPrefix("Depth ")
+        self.intel_depth.setAccessibleName("Graph depth")
+        focus_button = QPushButton("Focus")
+        focus_button.clicked.connect(self.focus_intel_search)
+        latest_button = QPushButton("Latest seeds")
+        latest_button.clicked.connect(lambda: self.show_intel_graph(None))
+        ai_button = QPushButton("Analyze relations with AI")
+        ai_button.clicked.connect(self.prepare_intel_ai)
+        for widget in (self.intel_search,):
+            toolbar.addWidget(widget, 1)
+        for widget in (self.intel_depth, focus_button, latest_button, ai_button):
+            toolbar.addWidget(widget)
+        graph_layout.addLayout(toolbar)
+        legend = QHBoxLayout()
+        for kind, color in INTEL_COLORS.items():
+            swatch = label(f"● {kind}")
+            swatch.setStyleSheet(f"color: {color}; background: transparent;")
+            legend.addWidget(swatch)
+        legend.addWidget(label("·  dashed = relation no longer observed  ·  double-click a node to focus", "muted"))
+        legend.addStretch()
+        graph_layout.addLayout(legend)
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.intel_view = GraphView()
+        self.intel_view.scene().selectionChanged.connect(self._intel_selection)
+        splitter.addWidget(self.intel_view)
+        self.intel_details = QPlainTextEdit()
+        self.intel_details.setReadOnly(True)
+        self.intel_details.setFont(QFont("monospace", 9))
+        self.intel_details.setPlaceholderText("Select a node to view its sources, history and relations.")
+        splitter.addWidget(self.intel_details)
+        splitter.setSizes([640, 360])
+        graph_layout.addWidget(splitter, 1)
+        graph_layout.addWidget(label("Shared infrastructure", "section"))
+        self.intel_pivots = QPlainTextEdit()
+        self.intel_pivots.setReadOnly(True)
+        self.intel_pivots.setMaximumHeight(150)
+        self.intel_pivots.setPlaceholderText("Infrastructure shared by two or more domains in the current view appears here.")
+        graph_layout.addWidget(self.intel_pivots)
+        tabs.addTab(graph_tab, "Knowledge graph")
+
+        changes_tab = QWidget()
+        changes_layout = QVBoxLayout(changes_tab)
+        changes_layout.addWidget(label("Changes detected between collections: new or ended relations and changed source "
+                                       "data. The first collection of an entity establishes its baseline.", "muted", True))
+        self.intel_changes_table = QTableWidget(0, 5)
+        self.intel_changes_table.setHorizontalHeaderLabels(["Detected (UTC)", "Entity", "Source", "Change", "Detail"])
+        self.intel_changes_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.intel_changes_table.setAlternatingRowColors(True)
+        self.intel_changes_table.verticalHeader().setVisible(False)
+        header = self.intel_changes_table.horizontalHeader()
+        for column in range(5):
+            header.setSectionResizeMode(column, QHeaderView.ResizeMode.Stretch if column == 4
+                                        else QHeaderView.ResizeMode.ResizeToContents)
+        self.intel_changes_table.setMinimumHeight(380)
+        changes_layout.addWidget(self.intel_changes_table, 1)
+        tabs.addTab(changes_tab, "Changes")
+
+        watch_tab = QWidget()
+        watch_layout = QVBoxLayout(watch_tab)
+        self.intel_auto = QCheckBox("Collect due watchlist items automatically while CyberLab is open")
+        self.intel_auto.setAccessibleName("Automatic watchlist collection")
+        watch_layout.addWidget(self.intel_auto)
+        watch_layout.addWidget(label("For collection while the app is closed, schedule `networkluki-cyberlab "
+                                     "--intel-collect-due` with a systemd user timer or Task Scheduler. One item is "
+                                     "collected at a time; failed runs wait for their next interval.", "muted", True))
+        self.intel_watch_table = QTableWidget(0, 6)
+        self.intel_watch_table.setHorizontalHeaderLabels(["Seed", "Interval", "Sources", "Enabled", "Last run (UTC)", "Next run (UTC)"])
+        self.intel_watch_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.intel_watch_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.intel_watch_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.intel_watch_table.verticalHeader().setVisible(False)
+        header = self.intel_watch_table.horizontalHeader()
+        for column in range(6):
+            header.setSectionResizeMode(column, QHeaderView.ResizeMode.Stretch if column == 2
+                                        else QHeaderView.ResizeMode.ResizeToContents)
+        self.intel_watch_table.setMinimumHeight(260)
+        watch_layout.addWidget(self.intel_watch_table, 1)
+        watch_actions = QHBoxLayout()
+        toggle = QPushButton("Enable / disable")
+        toggle.clicked.connect(lambda: self._change_intel_watch("toggle"))
+        remove = QPushButton("Remove")
+        remove.clicked.connect(lambda: self._change_intel_watch("remove"))
+        due = QPushButton("Collect next due item now")
+        due.clicked.connect(lambda: self._intel_tick(force=True))
+        for widget in (toggle, remove, due):
+            watch_actions.addWidget(widget)
+        watch_actions.addStretch()
+        watch_layout.addLayout(watch_actions)
+        tabs.addTab(watch_tab, "Watchlist")
+        layout.addWidget(tabs)
+        self._result_area("intel", layout)
+        self.intel_timer = QTimer(self)
+        self.intel_timer.setInterval(60_000)
+        self.intel_timer.timeout.connect(self._intel_tick)
+        self.intel_timer.start()
+        return page
+
+    def _intel_options(self) -> dict:
+        return {"sources": [key for key, box in self.intel_sources.items() if box.isChecked()],
+                "resolver": self.intel_resolver.text().strip()}
+
+    def start_intel_collection(self) -> None:
+        options = self._intel_options()
+        try:
+            intel.normalize_seed(self.intel_seed.text())
+            intel.validate_resolver(options["resolver"])
+            if not options["sources"]:
+                raise ValueError("Select at least one source.")
+        except ValueError as exc:
+            show_message(self, "Check the seed and sources", str(exc), QMessageBox.Icon.Information)
+            return
+        self._start("intel", intel.collect, (self.intel_seed.text(), options))
+
+    def _ingest_intel(self, collection: dict) -> dict:
+        """Merge a collection into the graph on the main thread; history keeps only the run summary."""
+        try:
+            update = self.store.ingest_intel(self.active_project, collection)
+            self.intel_focus = update.get("seed_entity_id")
+        except Exception as exc:
+            LOGGER.exception("Could not merge intelligence collection")
+            update = {"error": str(exc)}
+            show_message(self, "Graph not updated", str(exc))
+        summary = intel.run_summary(collection, update)
+        if self.active_watch is not None:
+            summary["watchlist_item"] = self.active_watch["id"]
+        return summary
+
+    def add_intel_watch(self) -> None:
+        if self.worker is not None:
+            return
+        options = self._intel_options()
+        try:
+            self.store.add_intel_watch(self.project.text().strip(), self.intel_seed.text(),
+                                       self.intel_interval.currentData(), options["sources"], options["resolver"])
+        except Exception as exc:
+            show_message(self, "Could not add watch", str(exc))
+            return
+        self.refresh_intel()
+        self.intel_tabs.setCurrentIndex(2)
+        self.status.setText("Seed added to watchlist")
+
+    def _change_intel_watch(self, action: str) -> None:
+        row = self.intel_watch_table.currentRow()
+        item = self.intel_watch_table.item(row, 0) if row >= 0 else None
+        if item is None or self.worker is not None:
+            return
+        watch = item.data(Qt.ItemDataRole.UserRole)
+        try:
+            if action == "remove":
+                self.store.update_intel_watch(watch["project"], watch["id"], remove=True)
+            else:
+                self.store.update_intel_watch(watch["project"], watch["id"], enabled=not watch["enabled"])
+        except Exception as exc:
+            show_message(self, "Could not update watchlist", str(exc))
+            return
+        self.refresh_intel()
+
+    def _intel_tick(self, force: bool = False) -> None:
+        if self.worker is not None or (not force and not self.intel_auto.isChecked()):
+            return
+        project = self.project.text().strip()
+        if not project:
+            return
+        try:
+            due = self.store.list_intel_watches(project, due_before=datetime.now(timezone.utc).isoformat())
+        except Exception:
+            LOGGER.exception("Could not read watchlist")
+            return
+        if not due:
+            if force:
+                self.status.setText("No watchlist item is due")
+            return
+        watch = due[0]
+        self._start("intel", intel.collect, (watch["value"], watch["options"]))
+        if self.worker is not None:
+            self.active_watch = watch
+
+    def refresh_intel(self, graph: bool = True) -> None:
+        if not hasattr(self, "intel_view"):
+            return
+        project = self.project.text().strip()
+        self.intel_changes_table.setRowCount(0)
+        self.intel_watch_table.setRowCount(0)
+        if not project or self.intel_graph_data.get("project") not in (None, project):
+            self.intel_view.scene().clear()
+            self.intel_graph_data = {"nodes": [], "edges": []}
+            self.intel_details.clear()
+            self.intel_pivots.clear()
+        if not project:
+            return
+        try:
+            changes = self.store.intel_changes(project, limit=200)
+            watches = self.store.list_intel_watches(project)
+        except Exception as exc:
+            LOGGER.exception("Could not read intelligence data")
+            self.intel_pivots.setPlainText(f"Could not read intelligence data: {exc}")
+            return
+        self.intel_changes_table.setRowCount(len(changes))
+        for row, change in enumerate(changes):
+            detail = change["change"]
+            kind = detail.get("type", "")
+            text = (f"{detail.get('relation')} → {detail.get('other_kind')}:{detail.get('other_value')}"
+                    if kind.startswith("relation") else
+                    "; ".join([f"+ {v}" for v in detail.get("added", [])[:4]] + [f"− {v}" for v in detail.get("removed", [])[:4]]
+                              + [f"~ {v}" for v in detail.get("changed", [])[:4]]))
+            for column, value in enumerate((change["detected_at"][:19], f"{change['kind']}:{change['value']}",
+                                            change["provenance"], kind.replace("_", " "), text)):
+                self.intel_changes_table.setItem(row, column, QTableWidgetItem(str(value)))
+        self.intel_watch_table.setRowCount(len(watches))
+        names = dict((minutes, title) for title, minutes in WATCH_INTERVALS)
+        for row, watch in enumerate(watches):
+            values = (watch["value"], names.get(watch["interval_minutes"], f"{watch['interval_minutes']} min"),
+                      ", ".join(watch["options"]["sources"]), "yes" if watch["enabled"] else "no",
+                      (watch["last_run_at"] or "—")[:19], watch["next_run_at"][:19])
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(str(value))
+                if column == 0:
+                    item.setData(Qt.ItemDataRole.UserRole, watch)
+                self.intel_watch_table.setItem(row, column, item)
+        if graph:
+            self.show_intel_graph(self.intel_focus)
+
+    def show_intel_graph(self, focus: int | None) -> None:
+        project = self.project.text().strip()
+        if not project:
+            return
+        try:
+            graph = self.store.intel_graph(project, focus, depth=self.intel_depth.value(), limit=200)
+        except Exception as exc:
+            LOGGER.exception("Could not build graph")
+            self.intel_pivots.setPlainText(f"Could not build graph: {exc}")
+            return
+        self.intel_focus = focus
+        self.intel_graph_data = {**graph, "project": project}
+        self.intel_view.show_graph(graph, self.show_intel_graph)
+        shared = intel.pivots(graph)
+        lines = [f"[{item['strength']}] {item['relation']}: {item['pivot']} — {item['count']} domains "
+                 f"({', '.join(item['domains'][:6])}" + (", …" if item["count"] > 6 else "") + ")" for item in shared]
+        suffix = "\nView truncated at 200 entities; focus on an entity to explore further." if graph.get("truncated") else ""
+        self.intel_pivots.setPlainText(("\n".join(lines) if lines else
+                                        "No infrastructure shared by two or more domains in this view.") + suffix)
+        if not graph["nodes"]:
+            self.intel_details.setPlainText("No intelligence collected in this project yet.")
+
+    def focus_intel_search(self) -> None:
+        try:
+            found = self.store.intel_find(self.project.text().strip(), self.intel_search.text())
+        except Exception as exc:
+            show_message(self, "Search failed", str(exc))
+            return
+        if found is None:
+            self.status.setText("No matching entity")
+            return
+        self.show_intel_graph(found)
+
+    def _intel_selection(self) -> None:
+        try:
+            entity_id = self.intel_view.selected_entity()
+        except RuntimeError:  # the scene can emit selectionChanged while the view is being destroyed
+            return
+        if entity_id is None:
+            return
+        try:
+            detail = self.store.intel_entity(self.project.text().strip(), entity_id)
+        except Exception as exc:
+            self.intel_details.setPlainText(f"Could not load entity: {exc}")
+            return
+        lines = [f"{detail['kind'].upper()}  {detail['value']}", f"first seen {detail['first_seen'][:19]}  ·  last seen "
+                 f"{detail['last_seen'][:19]}", ""]
+        for provenance, snapshot in sorted(detail["snapshots"].items()):
+            lines.append(f"[{provenance}] collected {snapshot['collected_at'][:19]}, unchanged until "
+                         f"{snapshot['confirmed_at'][:19]}, {snapshot['versions']} version(s)")
+            lines += ["  " + line for line in json.dumps(snapshot["payload"], ensure_ascii=False, indent=1).splitlines()[:60]]
+        lines += ["", "RELATIONS"]
+        for relation in detail["relations"][:80]:
+            arrow = "→" if relation["direction"] == "out" else "←"
+            ended = f"  ENDED {relation['ended_at'][:10]}" if relation["ended_at"] else ""
+            lines.append(f"  {arrow} {relation['relation']} {relation['other_kind']}:{relation['other_value']} "
+                         f"[{relation['provenance']}, {relation['first_seen'][:10]}..{relation['last_seen'][:10]}]{ended}")
+        if detail["changes"]:
+            lines += ["", "CHANGES"]
+            lines += [f"  {change['detected_at'][:19]} [{change['provenance']}] {change['change'].get('type')}"
+                      for change in detail["changes"][:30]]
+        self.intel_details.setPlainText("\n".join(lines))
+
+    def prepare_intel_ai(self) -> None:
+        if self.worker is not None:
+            return
+        project = self.project.text().strip()
+        graph = self.intel_graph_data
+        if not graph.get("nodes"):
+            show_message(self, "No graph", "Collect a seed or focus on an entity before asking for an analysis.",
+                         QMessageBox.Icon.Information)
+            return
+        try:
+            changes = self.store.intel_changes(project, limit=100)
+        except Exception as exc:
+            show_message(self, "Could not prepare AI input", str(exc))
+            return
+        node_ids = {node["id"] for node in graph["nodes"]}
+        brief = intel.relationship_brief(project, graph, intel.pivots(graph),
+                                         [change for change in changes if change["entity_id"] in node_ids])
+        self.ai_consent.setChecked(False)
+        self.ai_evidence.setPlainText(brief)
+        self.ai_question.setPlainText(intel.RELATIONSHIP_QUESTION)
+        self.navigation.setCurrentRow(9)
+        self.status.setText("Review AI input")
+
     def _project_changed(self, text: str) -> None:
         project = text.strip()
         if project == self.visible_project:
@@ -1060,6 +1551,8 @@ class MainWindow(QMainWindow):
         self.lab_expected_hash.clear()
         self.custody_evidence.clear()
         self.custody_note.clear()
+        self.intel_seed.clear()
+        self.intel_focus = None
         self.refresh_history()
 
     def add_task(self) -> None:
@@ -1228,6 +1721,8 @@ class MainWindow(QMainWindow):
                 self.refresh_tasks()
             elif index == LAB_PAGE:
                 self.refresh_custody()
+            elif index == INTEL_PAGE:
+                self.refresh_intel()
 
     def choose_file(self, field: QLineEdit) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Choose a file for read-only analysis")
@@ -1347,6 +1842,8 @@ class MainWindow(QMainWindow):
             self.ai_model_status.setText(f"{len(result['models'])} model(s) available. Select a downloaded local model; no evidence was sent.")
             self.ai_consent.setChecked(False)
             return
+        if module == "intel":
+            result = self._ingest_intel(result)
         record = {"project": self.active_project, "module": module, "result": result}
         saved = False
         try:
@@ -1413,6 +1910,13 @@ class MainWindow(QMainWindow):
     def _finished(self) -> None:
         worker = self.worker
         self.worker = None
+        watch, self.active_watch = self.active_watch, None
+        if watch is not None:
+            # Advance the schedule even after a failure, so a broken source is not retried every minute.
+            try:
+                self.store.update_intel_watch(watch["project"], watch["id"], ran_at=datetime.now(timezone.utc))
+            except Exception:
+                LOGGER.exception("Could not update watchlist schedule")
         if worker is not None:
             worker.deleteLater()
         self._set_busy(False)
@@ -1432,6 +1936,7 @@ class MainWindow(QMainWindow):
         self.history.blockSignals(False)
         self.refresh_tasks()
         self.refresh_custody()
+        self.refresh_intel(graph=self.pages.currentIndex() == INTEL_PAGE)
         if not self.project.text().strip():
             self.history_count.setText("Enter a project name to show its history.")
             self.stat_results.setText("0")

@@ -39,6 +39,14 @@ Memory results redact URL queries, fragments and userinfo, exclude `user:passwor
 
 The custody log is append-only from the application and hash-chained, but not signed or encrypted. It detects modification, insertion and deletion inside the chain. Deletion of the newest events or a fully rebuilt chain is only detectable against a head hash kept outside the computer. Indicators, metadata and AI hypotheses are review candidates, not confirmed compromise. See [FORENSICS_LAB.md](FORENSICS_LAB.md).
 
+## Infrastructure intel boundaries
+
+Infrastructure intel contacts only fixed sources: the selected DNS resolver (including Team Cymru's IP-to-ASN zones through it), `data.iana.org` and the RDAP servers listed in its bootstrap files, `crt.sh` and `stat.ripe.net`. HTTPS requests require an exact allow-listed host, certificate and host-name verification, a pinned global address (private, loopback and other non-global addresses are refused, limiting redirect- and DNS-based request forgery), no environment proxy, at most three HTTPS redirects inside the allowlist, identity encoding, JSON content, strict parsing without non-finite constants, and size limits (2 MiB, 16 MiB for crt.sh). Every run is limited to 40 HTTPS requests and 120 DNS queries with per-host rate limits; 429/503 responses are not retried. Cancellation closes in-flight sockets.
+
+The DNS client uses random query IDs, connected UDP sockets, question matching, bounded name decompression (32 pointers, 255 octets) and at most 100 answers; spoofed or unrelated datagrams are ignored until the deadline. DNSSEC is not validated. Seeds must be domains, globally routable IP addresses or valid AS numbers, and discovered names are never collected recursively. The optional live TLS handshake is the only request to an investigated host and is off by default.
+
+RDAP contact data is minimized: telephone numbers, postal addresses and non-abuse e-mail addresses are dropped before storage, and redacted registrant names are not linked. Stored relations are claims from their sources; shared infrastructure is a lead and not proof of common ownership. Watchlist collection only runs when enabled in the open application or through `--intel-collect-due`, advances its schedule after failures, and is bounded to 200 items per project. Respect each source's terms of use. See [INFRASTRUCTURE_INTEL.md](INFRASTRUCTURE_INTEL.md).
+
 ## Optional AI boundary
 
 The AI client accepts only literal loopback HTTP endpoints (`127.0.0.1` or `[::1]`). It does not use DNS, inherited proxies, or redirects. Model listing and generation are initiated explicitly; selecting **Use in AI** only copies a saved result to the editable preview. Confirmation is cleared when AI inputs change.
@@ -59,7 +67,7 @@ Export uses a temporary file and atomic replacement of the selected destination.
 
 The database, tasks, backups, JSON reports and case reports are **not encrypted or signed**. Apart from the Forensics lab custody hash chain, they are not tamper evident. Stored URL query data is redacted; `Location` and `Content-Location` also omit embedded credentials and fragments. Cookie-setting and selected authentication headers are redacted. This affects recorded results, not the request sent to the target. URL paths, arbitrary headers, logs, local paths, extracted strings, manually entered evidence, and model output can contain secrets. Review before sharing or sending to AI; protect backups and keep the app closed during manual data-directory backup or restoration.
 
-No telemetry or remote result-storage service is implemented. Requested DNS lookups, target connections, and explicit AI requests are network activity. Dependency/model installation contacts their configured sources. A local model service may itself have separate network behavior that CyberLab cannot constrain.
+No telemetry or remote result-storage service is implemented. Requested DNS lookups, target connections, infrastructure-intel collection and explicit AI requests are network activity. Dependency/model installation contacts their configured sources. A local model service may itself have separate network behavior that CyberLab cannot constrain.
 
 ## Interpretation and distribution
 

@@ -51,9 +51,9 @@ class WorkbenchUiTests(unittest.TestCase):
         self.assertIsNone(self.window.worker, "Worker did not finish")
 
     def test_combined_pages_append_without_moving_workspace_pages(self):
-        self.assertEqual(self.window.pages.count(), 13)
+        self.assertEqual(self.window.pages.count(), 14)
         self.assertEqual(PAGE_NAMES[6:10], ("Daily tasks", "Servers", "Development", "AI assistant"))
-        self.assertEqual(PAGE_NAMES[10:], ("Code review", "Utilities", "Forensics lab"))
+        self.assertEqual(PAGE_NAMES[10:], ("Code review", "Utilities", "Forensics lab", "Infrastructure intel"))
         for index in (9, 10, 11):
             self.window.navigation.setCurrentRow(index)
             self.assertEqual(self.window.pages.currentIndex(), index)

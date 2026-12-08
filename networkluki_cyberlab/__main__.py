@@ -25,6 +25,7 @@ def smoke_test(report_path: Path) -> int:
     from .operations import collect_system_snapshot
     from .development import inspect_project, inspect_source
     from .forensic_lab import acquire_evidence, case_report, verify_evidence
+    from .intel import pivots
     from .ui import PAGE_NAMES
 
     report = {"ok": False, "version": __version__}
@@ -87,6 +88,18 @@ def smoke_test(report_path: Path) -> int:
                                                      store.list_results("Packaging verification"),
                                                      store.list_custody_events("Packaging verification"), chain):
                 raise RuntimeError("Packaged case report failed")
+            for addresses in (["192.0.2.10"], ["192.0.2.20"]):  # offline: no source is contacted
+                store.ingest_intel("Packaging verification", {
+                    "seed": {"kind": "domain", "value": "example.com"},
+                    "observations": [{"kind": "domain", "value": "example.com", "provenance": "dns",
+                                      "payload": {"records": {"A": addresses}}}],
+                    "edges": [{"source": ["domain", name], "relation": "resolves_to", "target": ["ip", addresses[0]],
+                               "provenance": "dns"} for name in ("example.com", "example.net")],
+                    "coverage": [{"kind": "domain", "value": "example.com", "provenance": "dns", "direction": "out"}]})
+            graph = store.intel_graph("Packaging verification")
+            if not any(edge["ended_at"] for edge in graph["edges"]) or not pivots(graph) \
+                    or len(store.intel_changes("Packaging verification")) < 2:
+                raise RuntimeError("Packaged infrastructure graph failed")
             window.close()
             window.deleteLater()
             QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
@@ -95,7 +108,7 @@ def smoke_test(report_path: Path) -> int:
                            "checks": ["desktop", "footer", "hashing", "sqlite", "json_export",
                                       "tasks", "system_snapshot", "development", "code_review",
                                       "json_formatting", "text_comparison", "evidence_integrity",
-                                      "custody_chain", "case_report"],
+                                      "custody_chain", "case_report", "intel_graph_history"],
                            "ollama_inference_tested": False})
     except Exception as exc:
         report["error"] = str(exc)
@@ -120,9 +133,21 @@ def main() -> int:
                         help="Run isolated runtime checks and write a new JSON report")
     commands.add_argument("--collect-snapshot", type=Path, metavar="NEW_REPORT_JSON",
                           help="Write a read-only system snapshot without starting the GUI")
+    commands.add_argument("--intel-collect-due", action="store_true",
+                          help="Collect due infrastructure-intel watchlist items without starting the GUI")
     args = parser.parse_args()
     if args.smoke_test is not None:
         return smoke_test(args.smoke_test)
+    if args.intel_collect_due:
+        from .intel import collect_due
+        from .storage import Store
+        try:
+            store = Store()
+        except (OSError, ValueError) as exc:
+            print(f"Could not open the CyberLab data directory: {exc}", file=sys.stderr)
+            return 1
+        failures = collect_due(store, log=lambda line: print(line, flush=True))
+        return 1 if failures else 0
     if args.collect_snapshot is not None:
         from .operations import collect_system_snapshot
         try:

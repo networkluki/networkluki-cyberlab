@@ -1,5 +1,16 @@
 # Verification
 
+## Infrastructure intel
+
+Executed on 2026-12-08 in the same Ubuntu 24.04.5 LTS x86_64 container with Python 3.13.18 and PySide6-Essentials 6.12.0 (Qt offscreen):
+
+- `python -m unittest discover -s tests -v`: **197 tests passed**, no skips. 29 added tests cover seed and resolver validation; the DNS client against a local UDP/TCP server (record types, name compression, spoofed-ID datagram ignored, TCP fallback on truncation, compression loops, timeout, cancellation); HTTPS allowlist, redirect, rate-limit, content-type, non-finite JSON and budget enforcement; the real pinned HTTPS path against a local TLS server (verified request, untrusted certificate and host-name mismatch refused, size limit); refusal of non-public source addresses; a full domain collection against fixtures (relations, RDAP minimization, certificate deduplication, source failure isolation); ended and restored relations, unchanged snapshots, project isolation, pivot strength and false-pivot regressions, deterministic layout, brief size, ingest validation, watchlist scheduling and `collect_due`; the headless `--intel-collect-due` command without site packages; and six offscreen GUI tests.
+- `--smoke-test` passed with the added offline `intel_graph_history` check.
+- The DNS client was used against a real resolver (`9.9.9.9`) from this container: a CNAME-plus-A answer for an allowed name parsed correctly. This environment's network policy answers NXDOMAIN for most names and blocks `data.iana.org`, RDAP servers, `crt.sh` and `stat.ripe.net`, so **no live RDAP, Team Cymru, Certificate Transparency or RIPEstat response was tested**. Their parsers are verified only against fixtures written from the RFC 9083/9224 structures and the documented response formats.
+- Layout of a 200-node, 400-edge graph took 0.13 s. The populated graph page was visually inspected as a Qt offscreen render at 1280 × 1000.
+
+Not verified: live responses from the six external sources, behavior under real rate limiting, the systemd/Task Scheduler examples, IPv6 resolvers, native Windows/macOS behavior, and AI relationship-analysis quality with a real model.
+
 ## Digital Forensics Intelligence Lab
 
 Executed on 2026-12-08 in an Ubuntu 24.04.5 LTS x86_64 container with Python 3.13.18 and PySide6-Essentials 6.12.0 (Qt offscreen):
