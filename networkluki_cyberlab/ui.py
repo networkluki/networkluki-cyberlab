@@ -9,12 +9,15 @@ import threading
 from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import Qt, QThread, Signal
-from PySide6.QtGui import QCloseEvent, QFont
+from datetime import datetime, timezone
+
+from PySide6.QtCore import QLineF, QPointF, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QBrush, QCloseEvent, QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
+    QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QGraphicsEllipseItem, QGraphicsItem,
+    QGraphicsLineItem, QGraphicsScene, QGraphicsSimpleTextItem, QGraphicsView, QGridLayout, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
-    QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
+    QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
     QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout,
     QWidget,
 )
@@ -22,20 +25,27 @@ from PySide6.QtWidgets import (
 from .forensics import analyze_file, inspect_binary
 from .code_review import review_python
 from .network import tcp_scan, web_probe
-from .storage import Store
+from .storage import MAX_GRAPH_EXPORT_BYTES, Store
 from .utilities import compare_text, format_json
-from . import ai, development, operations
+from . import ai, development, forensic_lab, intel, operations
 from . import __version__
 
 LOGGER = logging.getLogger(__name__)
 PAGE_NAMES = ("Overview", "Network", "Web & TLS", "File forensics", "Binary analysis",
               "History", "Daily tasks", "Servers", "Development", "AI assistant",
-              "Code review", "Utilities")
+              "Code review", "Utilities", "Forensics lab", "Infrastructure intel")
+LAB_PAGE = PAGE_NAMES.index("Forensics lab")
+INTEL_PAGE = PAGE_NAMES.index("Infrastructure intel")
+INTEL_COLORS = {"domain": "#63decb", "ip": "#6aa7ff", "prefix": "#9b8cff", "netblock": "#c08cff",
+                "asn": "#f2b84b", "organization": "#f27a7a", "certificate": "#8fd16a"}
+WATCH_INTERVALS = (("Every hour", 60), ("Every 6 hours", 360), ("Daily", 1440), ("Weekly", 10080))
 MODULE_NAMES = {
     "network": "Network", "web": "Web & TLS", "forensics": "File forensics",
     "binary": "Binary analysis", "system": "Server snapshot", "logs": "Log review",
     "project": "Project inspection", "source": "Python source review", "assistant": "AI draft",
     "code_review": "Code review", "utilities": "Utilities",
+    "evidence": "Evidence integrity", "disk_image": "Disk image", "memory": "Memory image",
+    "metadata": "Metadata", "timeline": "Timeline", "intel": "Infrastructure intel",
 }
 
 STYLESHEET = """
@@ -91,6 +101,103 @@ QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
 QSplitter::handle { background: #20344a; height: 2px; }
 QToolTip { color: #edf7ff; background: #24394f; border: 1px solid #50708b; }
 """
+
+
+class _GraphEdge(QGraphicsLineItem):
+    def __init__(self, edge: dict, source: "_GraphNode", target: "_GraphNode"):
+        super().__init__()
+        self.source, self.target = source, target
+        ended = bool(edge.get("ended_at"))
+        pen = QPen(QColor("#56677d" if ended else "#3c5a78"), 1.4)
+        if ended:
+            pen.setStyle(Qt.PenStyle.DashLine)
+        self.setPen(pen)
+        self.setZValue(-1)
+        self.setToolTip(f"{edge['relation']} [{edge['provenance']}]\nfirst seen {edge['first_seen'][:19]}\n"
+                        f"last seen {edge['last_seen'][:19]}" + (f"\nENDED {edge['ended_at'][:19]}" if ended else ""))
+        source.edges.append(self)
+        target.edges.append(self)
+        self.refresh()
+
+    def refresh(self) -> None:
+        self.setLine(QLineF(self.source.pos(), self.target.pos()))
+
+
+class _GraphNode(QGraphicsEllipseItem):
+    RADIUS = 11
+
+    def __init__(self, node: dict, on_open: Callable[[int], None], focus: bool):
+        radius = self.RADIUS + (5 if focus else 0)
+        super().__init__(-radius, -radius, 2 * radius, 2 * radius)
+        self.node, self.on_open, self.edges = node, on_open, []
+        self.setBrush(QBrush(QColor(INTEL_COLORS.get(node["kind"], "#aab"))))
+        self.setPen(QPen(QColor("#f1f7ff" if focus else "#0b1220"), 2))
+        self.setFlags(QGraphicsItem.GraphicsItemFlag.ItemIsMovable | QGraphicsItem.GraphicsItemFlag.ItemIsSelectable
+                      | QGraphicsItem.GraphicsItemFlag.ItemSendsGeometryChanges)
+        self.setToolTip(f"{node['kind']}: {node['value']}\nfirst seen {node['first_seen'][:19]}\nlast seen {node['last_seen'][:19]}")
+        text = node["value"] if len(node["value"]) <= 34 else node["value"][:31] + "…"
+        caption = QGraphicsSimpleTextItem(text, self)
+        caption.setBrush(QBrush(QColor("#c9d6e4")))
+        caption.setFont(QFont("Segoe UI", 8))
+        caption.setPos(radius + 3, -7)
+
+    def itemChange(self, change, value):
+        if change == QGraphicsItem.GraphicsItemChange.ItemPositionHasChanged:
+            for edge in self.edges:
+                edge.refresh()
+        return super().itemChange(change, value)
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        super().mouseDoubleClickEvent(event)
+        entity_id, callback = self.node["id"], self.on_open
+        # Rebuilding the scene deletes this item; never do that inside its own event handler.
+        QTimer.singleShot(0, lambda: callback(entity_id))
+
+
+class GraphView(QGraphicsView):
+    """Pan with the mouse, zoom with the wheel, drag nodes, double-click to focus."""
+
+    def __init__(self):
+        super().__init__()
+        self.setScene(QGraphicsScene(self))
+        self.setRenderHint(QPainter.RenderHint.Antialiasing)
+        self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
+        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
+        self.setBackgroundBrush(QBrush(QColor("#0a1422")))
+        self.setMinimumHeight(430)
+        self.nodes: dict[int, _GraphNode] = {}
+
+    def wheelEvent(self, event) -> None:
+        factor = 1.15 if event.angleDelta().y() > 0 else 1 / 1.15
+        scale = self.transform().m11() * factor
+        if 0.15 <= scale <= 5:
+            self.scale(factor, factor)
+
+    def show_graph(self, graph: dict, on_open: Callable[[int], None]) -> None:
+        scene = self.scene()
+        scene.clear()
+        self.nodes = {}
+        positions = intel.layout(graph, graph.get("focus"))
+        for node in graph["nodes"]:
+            item = _GraphNode(node, on_open, node["id"] == graph.get("focus"))
+            x, y = positions.get(node["id"], (0.0, 0.0))
+            item.setPos(QPointF(x, y))
+            scene.addItem(item)
+            self.nodes[node["id"]] = item
+        for edge in graph["edges"]:
+            if edge["source"] in self.nodes and edge["target"] in self.nodes:
+                scene.addItem(_GraphEdge(edge, self.nodes[edge["source"]], self.nodes[edge["target"]]))
+        rect = scene.itemsBoundingRect().adjusted(-80, -80, 80, 80)
+        scene.setSceneRect(rect)
+        self.resetTransform()
+        if graph["nodes"]:
+            self.fitInView(rect, Qt.AspectRatioMode.KeepAspectRatio)
+
+    def selected_entity(self) -> int | None:
+        for item in self.scene().selectedItems():
+            if isinstance(item, _GraphNode):
+                return item.node["id"]
+        return None
 
 
 def label(text: str, name: str | None = None, wrap: bool = False) -> QLabel:
@@ -172,6 +279,10 @@ class MainWindow(QMainWindow):
         self.history_record: dict | None = None
         self.task_record: dict | None = None
         self.visible_project = "Local lab"
+        self.active_examiner = ""
+        self.active_watch: dict | None = None
+        self.intel_graph_data: dict = {"nodes": [], "edges": []}
+        self.intel_focus: int | None = None
         self.context_fields: list[QLineEdit] = []
         self.setWindowTitle(f"NetworkLuki CyberLab · v{__version__} MVP")
         self.resize(1240, 850)
@@ -243,6 +354,8 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(scrollable(self._assistant_page()))
         self.pages.addWidget(scrollable(self._code_review_page()))
         self.pages.addWidget(scrollable(self._utilities_page()))
+        self.pages.addWidget(scrollable(self._lab_page()))
+        self.pages.addWidget(scrollable(self._intel_page()))
         body.addWidget(self.pages, 1)
         footer = QWidget()
         footer_layout = QHBoxLayout(footer)
@@ -306,7 +419,7 @@ class MainWindow(QMainWindow):
         self.stat_files = label("0", "stat")
         for value, caption in ((self.stat_results, "Project results shown"),
                                (self.stat_network, "Network and web results"),
-                               (self.stat_files, "File and binary results")):
+                               (self.stat_files, "File, forensic and binary results")):
             frame, content = card()
             content.addWidget(value)
             content.addWidget(label(caption, "muted", True))
@@ -322,6 +435,10 @@ class MainWindow(QMainWindow):
             ("04  /  BINARY ANALYSIS", "Strings / hex", "Inspect signatures, strings and hex without running the file.", 4),
             ("05  /  CODE REVIEW", "Python AST review", "Find five bounded risky-code patterns without executing source.", 10),
             ("06  /  UTILITIES", "JSON / text comparison", "Format strict JSON and compare bounded text locally.", 11),
+            ("07  /  FORENSICS LAB", "Digital Forensics Intelligence Lab",
+             "Evidence hashing, disk and memory images, metadata, timelines, custody log and case reports.", LAB_PAGE),
+            ("08  /  INFRASTRUCTURE INTEL", "Internet infrastructure graph",
+             "DNS, RDAP, ASN and certificate relations with history, a knowledge graph and watchlists.", INTEL_PAGE),
         )
         for index, (eyebrow, title, description, destination) in enumerate(tools):
             frame, content = card()
@@ -744,6 +861,733 @@ class MainWindow(QMainWindow):
         self.result_views["assistant"].setPlaceholderText("Unverified AI draft. Review its claims against the original evidence.")
         return page
 
+    def _lab_path_tab(self, tabs: QTabWidget, title: str, module: str, caption: str, description: str,
+                      button_text: str, function: Callable, *, directory: bool = False) -> None:
+        tab = QWidget()
+        tab_layout = QVBoxLayout(tab)
+        frame, content = card()
+        field = self._path_field(content, caption, directory=directory)
+        content.addWidget(label(description, "muted", True))
+        content.addWidget(self._run_button(button_text, lambda: self._start_lab(module, function, field)),
+                          0, Qt.AlignmentFlag.AlignLeft)
+        tab_layout.addWidget(frame)
+        self.input_widgets.append(frame)
+        self._result_area(module, tab_layout)
+        tabs.addTab(tab, title)
+
+    def _lab_page(self) -> QWidget:
+        page, layout = self._page(
+            "DIGITAL FORENSICS INTELLIGENCE LAB", "Forensics lab",
+            "A read-only workstation for incident investigation: evidence hashing, disk and memory images, "
+            "metadata, timeline reconstruction, a hash-chained custody log and case reports. Evidence is never "
+            "executed, mounted or modified; results are analyst aids, not a validated forensic suite.",
+        )
+        frame, content = card()
+        content.addWidget(label("Examiner · recorded in every custody entry this page creates", "muted", True))
+        self.lab_examiner = QLineEdit()
+        self.lab_examiner.setMaxLength(100)
+        self.lab_examiner.setPlaceholderText("Examiner name or ID")
+        self.lab_examiner.setAccessibleName("Examiner name")
+        content.addWidget(self.lab_examiner)
+        layout.addWidget(frame)
+        self.input_widgets.append(frame)
+        tabs = QTabWidget()
+        self.lab_tabs = tabs
+
+        evidence_tab = QWidget()
+        evidence_layout = QVBoxLayout(evidence_tab)
+        frame, content = card()
+        self.lab_evidence_path = self._path_field(content, "Evidence file")
+        content.addWidget(label("Records a SHA-256 baseline (up to 1 TiB) and a custody entry. Verification recomputes "
+                                "the hash and compares it with the baseline in constant time.", "muted", True))
+        row = QHBoxLayout()
+        row.addWidget(self._run_button("Record SHA-256 baseline", self.start_evidence_acquisition))
+        row.addStretch()
+        content.addLayout(row)
+        content.addWidget(label("Expected SHA-256 · filled in after a baseline, or paste a recorded value", "muted", True))
+        self.lab_expected_hash = QLineEdit()
+        self.lab_expected_hash.setMaxLength(80)
+        self.lab_expected_hash.setFont(QFont("monospace", 10))
+        self.lab_expected_hash.setAccessibleName("Expected SHA-256")
+        content.addWidget(self.lab_expected_hash)
+        content.addWidget(self._run_button("Verify against baseline", self.start_evidence_verification),
+                          0, Qt.AlignmentFlag.AlignLeft)
+        evidence_layout.addWidget(frame)
+        self.input_widgets.append(frame)
+        self._result_area("evidence", evidence_layout)
+        tabs.addTab(evidence_tab, "Evidence integrity")
+
+        self._lab_path_tab(tabs, "Disk image", "disk_image", "Raw disk image (dd/img/raw)",
+                           "Parses MBR/GPT partition tables (with CRC32 checks) and identifies NTFS, FAT, exFAT, ext2/3/4, "
+                           "XFS, Btrfs, HFS+, APFS, ISO 9660, LUKS, BitLocker and swap headers. E01/VMDK/qcow2 "
+                           "containers are identified but must be converted to raw first.",
+                           "Analyze disk image", forensic_lab.analyze_disk_image)
+        self._lab_path_tab(tabs, "Memory", "memory", "Memory image (raw, LiME, ELF core, crash dump)",
+                           "Identifies the image format and scans the first 1 GiB for URL, IPv4 and e-mail indicators, "
+                           "selected review signals and private-key markers (offsets only). No process reconstruction.",
+                           "Analyze memory image", forensic_lab.analyze_memory_image)
+        self._lab_path_tab(tabs, "Metadata", "metadata", "Document or image file",
+                           "Hashes the file and extracts filesystem times plus EXIF/GPS (JPEG, TIFF, PNG), PDF Info "
+                           "and risk names, and Office/OpenDocument properties and macro indicators.",
+                           "Extract metadata", forensic_lab.extract_metadata)
+        self._lab_path_tab(tabs, "Timeline", "timeline", "Evidence directory (mount images read-only)",
+                           "Builds a MACB timeline from metadata of up to 1,000 entries without opening files. "
+                           "Symbolic links are skipped, not followed.",
+                           "Build timeline", forensic_lab.build_timeline, directory=True)
+
+        custody_tab = QWidget()
+        custody_layout = QVBoxLayout(custody_tab)
+        frame, content = card()
+        content.addWidget(label("Chain of custody", "section"))
+        content.addWidget(label("Tools above append entries automatically. Record transfers and observations here. "
+                                "Entries are hash-chained and cannot be edited from the application.", "muted", True))
+        row = QHBoxLayout()
+        self.custody_action = QComboBox()
+        for title, value in (("Note", "note"), ("Transfer", "transferred")):
+            self.custody_action.addItem(title, value)
+        self.custody_action.setAccessibleName("Custody action")
+        self.custody_evidence = QLineEdit()
+        self.custody_evidence.setMaxLength(1024)
+        self.custody_evidence.setPlaceholderText("Evidence item, e.g. laptop disk image, bag 12")
+        self.custody_evidence.setAccessibleName("Custody evidence description")
+        row.addWidget(self.custody_action)
+        row.addWidget(self.custody_evidence, 1)
+        content.addLayout(row)
+        self.custody_note = QLineEdit()
+        self.custody_note.setMaxLength(2000)
+        self.custody_note.setPlaceholderText("Note, e.g. transferred from A to B, sealed, stored in safe 3")
+        self.custody_note.setAccessibleName("Custody note")
+        content.addWidget(self.custody_note)
+        actions = QHBoxLayout()
+        add_button = QPushButton("Add custody entry")
+        add_button.clicked.connect(self.add_custody_entry)
+        verify_button = QPushButton("Verify chain")
+        verify_button.clicked.connect(self.verify_custody)
+        report_button = QPushButton("Generate case report…")
+        report_button.setObjectName("primary")
+        report_button.clicked.connect(self.generate_case_report)
+        hypothesis_button = QPushButton("Prepare AI hypotheses")
+        hypothesis_button.clicked.connect(self.prepare_hypotheses)
+        for button in (add_button, verify_button, report_button, hypothesis_button):
+            actions.addWidget(button)
+        actions.addStretch()
+        content.addLayout(actions)
+        custody_layout.addWidget(frame)
+        self.input_widgets.append(frame)
+        self.custody_status = label("No custody entries yet.", "muted", True)
+        custody_layout.addWidget(self.custody_status)
+        self.custody_table = QTableWidget(0, 7)
+        self.custody_table.setHorizontalHeaderLabels(["#", "Time (UTC)", "Action", "Examiner", "Evidence", "SHA-256", "Note"])
+        self.custody_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.custody_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.custody_table.setAlternatingRowColors(True)
+        self.custody_table.verticalHeader().setVisible(False)
+        header = self.custody_table.horizontalHeader()
+        for column in range(7):
+            header.setSectionResizeMode(column, QHeaderView.ResizeMode.Stretch if column in (4, 6)
+                                        else QHeaderView.ResizeMode.ResizeToContents)
+        self.custody_table.setMinimumHeight(260)
+        custody_layout.addWidget(self.custody_table, 1)
+        tabs.addTab(custody_tab, "Custody && report")
+        layout.addWidget(tabs)
+        return page
+
+    def _start_lab(self, module: str, function: Callable, field: QLineEdit, *extra) -> None:
+        if not self.lab_examiner.text().strip():
+            show_message(self, "Examiner required", "Enter the examiner name; it is recorded in the chain of custody.")
+            self.lab_examiner.setFocus()
+            return
+        if not field.text():
+            show_message(self, "Choose an input", "Choose the evidence file or folder before starting.",
+                         QMessageBox.Icon.Information)
+            return
+        self._start(module, function, (field.text(), *extra))
+
+    def start_evidence_acquisition(self) -> None:
+        self._start_lab("evidence", forensic_lab.acquire_evidence, self.lab_evidence_path)
+
+    def start_evidence_verification(self) -> None:
+        try:
+            expected = forensic_lab.normalize_sha256(self.lab_expected_hash.text())
+        except ValueError as exc:
+            show_message(self, "Expected hash required", str(exc), QMessageBox.Icon.Information)
+            return
+        self._start_lab("evidence", forensic_lab.verify_evidence, self.lab_evidence_path, expected)
+
+    def _record_custody(self, module: str, record: dict, saved: bool) -> str:
+        """Append the automatic custody entry for a saved lab result; report failures visibly."""
+        if module not in forensic_lab.LAB_MODULES:
+            return ""
+        if not saved:
+            return " Custody entry NOT recorded because the result was not saved."
+        result = record["result"]
+        operation = result.get("operation")
+        action = {"acquisition": "acquired", "verification": "verified"}.get(operation, "analyzed")
+        if operation == "verification":
+            note = ("SHA-256 matches baseline" if result.get("outcome") == "match"
+                    else f"MISMATCH against expected {result.get('expected_sha256')}")
+        else:
+            note = f"{MODULE_NAMES.get(module, module)} result #{record['id']}"
+        digest = result.get("sha256")
+        try:
+            self.store.add_custody_event(self.active_project, action, self.active_examiner or "unspecified",
+                                         str(result.get("source_path", "unknown")),
+                                         digest if isinstance(digest, str) and len(digest) == 64 else None,
+                                         note, record["id"])
+        except Exception as exc:
+            LOGGER.exception("Could not record custody entry")
+            show_message(self, "Custody entry not recorded", str(exc))
+            return " Custody entry NOT recorded."
+        return " Custody entry recorded."
+
+    def refresh_custody(self) -> None:
+        if not hasattr(self, "custody_table"):
+            return
+        self.custody_table.setRowCount(0)
+        project = self.project.text().strip()
+        if not project:
+            self.custody_status.setText("Enter a project name to show its custody log.")
+            return
+        try:
+            events = self.store.list_custody_events(project)
+        except Exception as exc:
+            LOGGER.exception("Could not read custody log")
+            self.custody_status.setText(f"Could not read custody log: {exc}")
+            return
+        self.custody_table.setRowCount(len(events))
+        for row, event in enumerate(events):
+            values = (event["sequence"], event["created_at"], event["action"], event["examiner"], event["evidence"],
+                      (event["evidence_sha256"] or "—")[:16] + ("…" if event["evidence_sha256"] else ""), event["note"])
+            for column, value in enumerate(values):
+                self.custody_table.setItem(row, column, QTableWidgetItem(str(value)))
+        self.custody_status.setText(f"{len(events)} custody entries · run Verify chain to check integrity."
+                                    if events else "No custody entries yet.")
+
+    def add_custody_entry(self) -> None:
+        if self.worker is not None:
+            return
+        try:
+            self.store.add_custody_event(self.project.text().strip(), self.custody_action.currentData(),
+                                         self.lab_examiner.text(), self.custody_evidence.text(),
+                                         note=self.custody_note.text())
+        except Exception as exc:
+            show_message(self, "Could not add custody entry", str(exc))
+            return
+        self.custody_evidence.clear()
+        self.custody_note.clear()
+        self.refresh_custody()
+        self.status.setText("Custody entry added")
+
+    def verify_custody(self) -> None:
+        if self.worker is not None:
+            return
+        try:
+            chain = self.store.verify_custody_chain(self.project.text().strip())
+        except Exception as exc:
+            show_message(self, "Could not verify custody chain", str(exc))
+            return
+        if chain["valid"]:
+            self.custody_status.setText(f"Chain VALID · {chain['events']} entries · head hash {chain['head_hash'] or 'none'}. "
+                                        "Record the head hash outside this computer.")
+        else:
+            self.custody_status.setText("Chain INVALID · " + " ".join(chain["problems"]))
+            show_message(self, "Custody chain invalid", "\n".join(chain["problems"]))
+
+    def _case_material(self) -> tuple[str, list[dict], list[dict], dict]:
+        project = self.project.text().strip()
+        records = self.store.list_results(project, limit=1000)
+        custody = self.store.list_custody_events(project)
+        return project, records, custody, self.store.verify_custody_chain(project)
+
+    def generate_case_report(self) -> None:
+        if self.worker is not None:
+            return
+        examiner = self.lab_examiner.text().strip()
+        if not examiner:
+            show_message(self, "Examiner required", "Enter the examiner name before generating a report.")
+            return
+        try:
+            project, records, custody, chain = self._case_material()
+            report = forensic_lab.case_report(project, examiner, records, custody, chain)
+        except Exception as exc:
+            LOGGER.exception("Could not build case report")
+            show_message(self, "Could not build case report", str(exc))
+            return
+        safe = "".join(char if char.isalnum() or char in "-_" else "-" for char in project)[:60] or "case"
+        path, _ = QFileDialog.getSaveFileName(self, "Save case report", f"case-report-{safe}.md", "Markdown (*.md)")
+        if not path:
+            return
+        try:
+            self.store.export_text_report(report, Path(path))
+        except Exception as exc:
+            LOGGER.exception("Could not export case report")
+            show_message(self, "Export failed", str(exc))
+            return
+        self.custody_status.setText(f"Case report saved · chain {'VALID' if chain['valid'] else 'INVALID'} · "
+                                    f"head hash {chain['head_hash'] or 'none'}.")
+        self.status.setText("Report exported")
+
+    def prepare_hypotheses(self) -> None:
+        if self.worker is not None:
+            return
+        try:
+            brief = forensic_lab.hypothesis_brief(*self._case_material())
+        except Exception as exc:
+            LOGGER.exception("Could not build hypothesis brief")
+            show_message(self, "Could not prepare AI input", str(exc))
+            return
+        self.ai_consent.setChecked(False)
+        self.ai_evidence.setPlainText(brief)
+        self.ai_question.setPlainText(forensic_lab.HYPOTHESIS_QUESTION)
+        self.navigation.setCurrentRow(9)
+        self.status.setText("Review AI input")
+
+    def _intel_page(self) -> QWidget:
+        page, layout = self._page(
+            "PASSIVE OSINT / PUBLIC INFRASTRUCTURE", "Infrastructure intel",
+            "Map domains, IP addresses, routed prefixes, AS numbers, organizations and certificates from allow-listed "
+            "public sources, keep their history and explore the relations as a graph. Collection is one level deep, "
+            "rate limited and bounded per run.",
+        )
+        frame, content = card()
+        row = QHBoxLayout()
+        column = QVBoxLayout()
+        column.addWidget(label("Seed · domain, public IP address or AS number", "muted"))
+        self.intel_seed = QLineEdit()
+        self.intel_seed.setMaxLength(300)
+        self.intel_seed.setPlaceholderText("example.com · 192.0.2.1 · AS64500")
+        self.intel_seed.setAccessibleName("Intelligence seed")
+        column.addWidget(self.intel_seed)
+        row.addLayout(column, 3)
+        column = QVBoxLayout()
+        column.addWidget(label("DNS resolver", "muted"))
+        self.intel_resolver = QLineEdit(intel.DEFAULT_RESOLVER)
+        self.intel_resolver.setMaxLength(64)
+        self.intel_resolver.setAccessibleName("DNS resolver address")
+        column.addWidget(self.intel_resolver)
+        row.addLayout(column, 1)
+        content.addLayout(row)
+        sources = QHBoxLayout()
+        self.intel_sources: dict[str, QCheckBox] = {}
+        for key, title, tip in (
+            ("dns", "DNS", "A, AAAA, NS, MX, TXT, CAA, SOA, DMARC and PTR through the resolver above"),
+            ("dnssec", "DNSSEC validation", "Validate the domain's records from the IANA root trust anchor; "
+                                            "queries set DO and CD so CyberLab, not the resolver, decides"),
+            ("cymru", "ASN (Team Cymru)", "IP-to-ASN and AS names through DNS TXT queries"),
+            ("rdap", "RDAP", "Registration data from servers listed in IANA's RDAP bootstrap"),
+            ("ct", "Certificate Transparency", "crt.sh search for certificates naming the domain"),
+            ("ripestat", "RIPEstat", "Announced prefixes for AS seeds"),
+            ("tls", "Live TLS handshake", "Connects to port 443 of the investigated host itself"),
+        ):
+            box = QCheckBox(title)
+            box.setToolTip(tip)
+            box.setChecked(key in intel.DEFAULT_SOURCES)
+            self.intel_sources[key] = box
+            sources.addWidget(box)
+        sources.addStretch()
+        content.addLayout(sources)
+        content.addWidget(label("DNS queries go to the resolver above; RDAP, crt.sh and RIPEstat see the queried names. "
+                                "Only the live TLS option contacts the investigated host.", "muted", True))
+        actions = QHBoxLayout()
+        actions.addWidget(self._run_button("Collect now", self.start_intel_collection))
+        self.intel_interval = QComboBox()
+        for title, minutes in WATCH_INTERVALS:
+            self.intel_interval.addItem(title, minutes)
+        self.intel_interval.setCurrentIndex(2)
+        self.intel_interval.setAccessibleName("Watch interval")
+        watch_button = QPushButton("Add to watchlist")
+        watch_button.clicked.connect(self.add_intel_watch)
+        actions.addWidget(self.intel_interval)
+        actions.addWidget(watch_button)
+        actions.addStretch()
+        content.addLayout(actions)
+        layout.addWidget(frame)
+        self.input_widgets.append(frame)
+
+        tabs = QTabWidget()
+        self.intel_tabs = tabs
+        graph_tab = QWidget()
+        graph_layout = QVBoxLayout(graph_tab)
+        toolbar = QHBoxLayout()
+        self.intel_search = QLineEdit()
+        self.intel_search.setMaxLength(300)
+        self.intel_search.setPlaceholderText("Focus on an entity, e.g. example.com or AS64500")
+        self.intel_search.setAccessibleName("Graph focus")
+        self.intel_search.returnPressed.connect(self.focus_intel_search)
+        self.intel_depth = QSpinBox()
+        self.intel_depth.setRange(1, 3)
+        self.intel_depth.setValue(2)
+        self.intel_depth.setPrefix("Depth ")
+        self.intel_depth.setAccessibleName("Graph depth")
+        focus_button = QPushButton("Focus")
+        focus_button.clicked.connect(self.focus_intel_search)
+        latest_button = QPushButton("Latest seeds")
+        latest_button.clicked.connect(lambda: self.show_intel_graph(None))
+        ai_button = QPushButton("Analyze relations with AI")
+        ai_button.clicked.connect(self.prepare_intel_ai)
+        for widget in (self.intel_search,):
+            toolbar.addWidget(widget, 1)
+        for widget in (self.intel_depth, focus_button, latest_button, ai_button):
+            toolbar.addWidget(widget)
+        graph_layout.addLayout(toolbar)
+        export_row = QHBoxLayout()
+        export_row.addWidget(label("Export", "muted"))
+        self.intel_export_scope = QComboBox()
+        self.intel_export_scope.addItem("Current view (with node positions)", "view")
+        self.intel_export_scope.addItem("Whole project", "project")
+        self.intel_export_scope.setAccessibleName("Graph export scope")
+        export_button = QPushButton("Export graph…")
+        export_button.setToolTip("GraphML for Gephi, yEd, Cytoscape or NetworkX; JSON with provenance and shared infrastructure")
+        export_button.clicked.connect(self.export_intel_graph)
+        export_row.addWidget(self.intel_export_scope)
+        export_row.addWidget(export_button)
+        export_row.addStretch()
+        graph_layout.addLayout(export_row)
+        legend = QHBoxLayout()
+        for kind, color in INTEL_COLORS.items():
+            swatch = label(f"● {kind}")
+            swatch.setStyleSheet(f"color: {color}; background: transparent;")
+            legend.addWidget(swatch)
+        legend.addWidget(label("·  dashed = relation no longer observed  ·  double-click a node to focus", "muted"))
+        legend.addStretch()
+        graph_layout.addLayout(legend)
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.intel_view = GraphView()
+        self.intel_view.scene().selectionChanged.connect(self._intel_selection)
+        splitter.addWidget(self.intel_view)
+        self.intel_details = QPlainTextEdit()
+        self.intel_details.setReadOnly(True)
+        self.intel_details.setFont(QFont("monospace", 9))
+        self.intel_details.setPlaceholderText("Select a node to view its sources, history and relations.")
+        splitter.addWidget(self.intel_details)
+        splitter.setSizes([640, 360])
+        graph_layout.addWidget(splitter, 1)
+        graph_layout.addWidget(label("Shared infrastructure", "section"))
+        self.intel_pivots = QPlainTextEdit()
+        self.intel_pivots.setReadOnly(True)
+        self.intel_pivots.setMaximumHeight(150)
+        self.intel_pivots.setPlaceholderText("Infrastructure shared by two or more domains in the current view appears here.")
+        graph_layout.addWidget(self.intel_pivots)
+        tabs.addTab(graph_tab, "Knowledge graph")
+
+        changes_tab = QWidget()
+        changes_layout = QVBoxLayout(changes_tab)
+        changes_layout.addWidget(label("Changes detected between collections: new or ended relations and changed source "
+                                       "data. The first collection of an entity establishes its baseline.", "muted", True))
+        self.intel_changes_table = QTableWidget(0, 5)
+        self.intel_changes_table.setHorizontalHeaderLabels(["Detected (UTC)", "Entity", "Source", "Change", "Detail"])
+        self.intel_changes_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.intel_changes_table.setAlternatingRowColors(True)
+        self.intel_changes_table.verticalHeader().setVisible(False)
+        header = self.intel_changes_table.horizontalHeader()
+        for column in range(5):
+            header.setSectionResizeMode(column, QHeaderView.ResizeMode.Stretch if column == 4
+                                        else QHeaderView.ResizeMode.ResizeToContents)
+        self.intel_changes_table.setMinimumHeight(380)
+        changes_layout.addWidget(self.intel_changes_table, 1)
+        tabs.addTab(changes_tab, "Changes")
+
+        watch_tab = QWidget()
+        watch_layout = QVBoxLayout(watch_tab)
+        self.intel_auto = QCheckBox("Collect due watchlist items automatically while CyberLab is open")
+        self.intel_auto.setAccessibleName("Automatic watchlist collection")
+        watch_layout.addWidget(self.intel_auto)
+        watch_layout.addWidget(label("For collection while the app is closed, schedule `networkluki-cyberlab "
+                                     "--intel-collect-due` with a systemd user timer or Task Scheduler. One item is "
+                                     "collected at a time; failed runs wait for their next interval.", "muted", True))
+        self.intel_watch_table = QTableWidget(0, 6)
+        self.intel_watch_table.setHorizontalHeaderLabels(["Seed", "Interval", "Sources", "Enabled", "Last run (UTC)", "Next run (UTC)"])
+        self.intel_watch_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.intel_watch_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.intel_watch_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.intel_watch_table.verticalHeader().setVisible(False)
+        header = self.intel_watch_table.horizontalHeader()
+        for column in range(6):
+            header.setSectionResizeMode(column, QHeaderView.ResizeMode.Stretch if column == 2
+                                        else QHeaderView.ResizeMode.ResizeToContents)
+        self.intel_watch_table.setMinimumHeight(260)
+        watch_layout.addWidget(self.intel_watch_table, 1)
+        watch_actions = QHBoxLayout()
+        toggle = QPushButton("Enable / disable")
+        toggle.clicked.connect(lambda: self._change_intel_watch("toggle"))
+        remove = QPushButton("Remove")
+        remove.clicked.connect(lambda: self._change_intel_watch("remove"))
+        due = QPushButton("Collect next due item now")
+        due.clicked.connect(lambda: self._intel_tick(force=True))
+        for widget in (toggle, remove, due):
+            watch_actions.addWidget(widget)
+        watch_actions.addStretch()
+        watch_layout.addLayout(watch_actions)
+        tabs.addTab(watch_tab, "Watchlist")
+        layout.addWidget(tabs)
+        self._result_area("intel", layout)
+        self.intel_timer = QTimer(self)
+        self.intel_timer.setInterval(60_000)
+        self.intel_timer.timeout.connect(self._intel_tick)
+        self.intel_timer.start()
+        return page
+
+    def _intel_options(self) -> dict:
+        return {"sources": [key for key, box in self.intel_sources.items() if box.isChecked()],
+                "resolver": self.intel_resolver.text().strip()}
+
+    def start_intel_collection(self) -> None:
+        options = self._intel_options()
+        try:
+            intel.normalize_seed(self.intel_seed.text())
+            intel.validate_resolver(options["resolver"])
+            if not options["sources"]:
+                raise ValueError("Select at least one source.")
+        except ValueError as exc:
+            show_message(self, "Check the seed and sources", str(exc), QMessageBox.Icon.Information)
+            return
+        self._start("intel", intel.collect, (self.intel_seed.text(), options))
+
+    def _ingest_intel(self, collection: dict) -> dict:
+        """Merge a collection into the graph on the main thread; history keeps only the run summary."""
+        try:
+            update = self.store.ingest_intel(self.active_project, collection)
+            self.intel_focus = update.get("seed_entity_id")
+        except Exception as exc:
+            LOGGER.exception("Could not merge intelligence collection")
+            update = {"error": str(exc)}
+            show_message(self, "Graph not updated", str(exc))
+        summary = intel.run_summary(collection, update)
+        if self.active_watch is not None:
+            summary["watchlist_item"] = self.active_watch["id"]
+        return summary
+
+    def add_intel_watch(self) -> None:
+        if self.worker is not None:
+            return
+        options = self._intel_options()
+        try:
+            self.store.add_intel_watch(self.project.text().strip(), self.intel_seed.text(),
+                                       self.intel_interval.currentData(), options["sources"], options["resolver"])
+        except Exception as exc:
+            show_message(self, "Could not add watch", str(exc))
+            return
+        self.refresh_intel()
+        self.intel_tabs.setCurrentIndex(2)
+        self.status.setText("Seed added to watchlist")
+
+    def _change_intel_watch(self, action: str) -> None:
+        row = self.intel_watch_table.currentRow()
+        item = self.intel_watch_table.item(row, 0) if row >= 0 else None
+        if item is None or self.worker is not None:
+            return
+        watch = item.data(Qt.ItemDataRole.UserRole)
+        try:
+            if action == "remove":
+                self.store.update_intel_watch(watch["project"], watch["id"], remove=True)
+            else:
+                self.store.update_intel_watch(watch["project"], watch["id"], enabled=not watch["enabled"])
+        except Exception as exc:
+            show_message(self, "Could not update watchlist", str(exc))
+            return
+        self.refresh_intel()
+
+    def _intel_tick(self, force: bool = False) -> None:
+        if self.worker is not None or (not force and not self.intel_auto.isChecked()):
+            return
+        project = self.project.text().strip()
+        if not project:
+            return
+        try:
+            due = self.store.list_intel_watches(project, due_before=datetime.now(timezone.utc).isoformat())
+        except Exception:
+            LOGGER.exception("Could not read watchlist")
+            return
+        if not due:
+            if force:
+                self.status.setText("No watchlist item is due")
+            return
+        watch = due[0]
+        self._start("intel", intel.collect, (watch["value"], watch["options"]))
+        if self.worker is not None:
+            self.active_watch = watch
+
+    def refresh_intel(self, graph: bool = True) -> None:
+        if not hasattr(self, "intel_view"):
+            return
+        project = self.project.text().strip()
+        self.intel_changes_table.setRowCount(0)
+        self.intel_watch_table.setRowCount(0)
+        if not project or self.intel_graph_data.get("project") not in (None, project):
+            self.intel_view.scene().clear()
+            self.intel_graph_data = {"nodes": [], "edges": []}
+            self.intel_details.clear()
+            self.intel_pivots.clear()
+        if not project:
+            return
+        try:
+            changes = self.store.intel_changes(project, limit=200)
+            watches = self.store.list_intel_watches(project)
+        except Exception as exc:
+            LOGGER.exception("Could not read intelligence data")
+            self.intel_pivots.setPlainText(f"Could not read intelligence data: {exc}")
+            return
+        self.intel_changes_table.setRowCount(len(changes))
+        for row, change in enumerate(changes):
+            detail = change["change"]
+            kind = detail.get("type", "")
+            text = (f"{detail.get('relation')} → {detail.get('other_kind')}:{detail.get('other_value')}"
+                    if kind.startswith("relation") else
+                    "; ".join([f"+ {v}" for v in detail.get("added", [])[:4]] + [f"− {v}" for v in detail.get("removed", [])[:4]]
+                              + [f"~ {v}" for v in detail.get("changed", [])[:4]]))
+            for column, value in enumerate((change["detected_at"][:19], f"{change['kind']}:{change['value']}",
+                                            change["provenance"], kind.replace("_", " "), text)):
+                self.intel_changes_table.setItem(row, column, QTableWidgetItem(str(value)))
+        self.intel_watch_table.setRowCount(len(watches))
+        names = dict((minutes, title) for title, minutes in WATCH_INTERVALS)
+        for row, watch in enumerate(watches):
+            values = (watch["value"], names.get(watch["interval_minutes"], f"{watch['interval_minutes']} min"),
+                      ", ".join(watch["options"]["sources"]), "yes" if watch["enabled"] else "no",
+                      (watch["last_run_at"] or "—")[:19], watch["next_run_at"][:19])
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(str(value))
+                if column == 0:
+                    item.setData(Qt.ItemDataRole.UserRole, watch)
+                self.intel_watch_table.setItem(row, column, item)
+        if graph:
+            self.show_intel_graph(self.intel_focus)
+
+    def show_intel_graph(self, focus: int | None) -> None:
+        project = self.project.text().strip()
+        if not project:
+            return
+        try:
+            graph = self.store.intel_graph(project, focus, depth=self.intel_depth.value(), limit=200)
+        except Exception as exc:
+            LOGGER.exception("Could not build graph")
+            self.intel_pivots.setPlainText(f"Could not build graph: {exc}")
+            return
+        self.intel_focus = focus
+        self.intel_graph_data = {**graph, "project": project}
+        self.intel_view.show_graph(graph, self.show_intel_graph)
+        shared = intel.pivots(graph)
+        lines = [f"[{item['strength']}] {item['relation']}: {item['pivot']} — {item['count']} domains "
+                 f"({', '.join(item['domains'][:6])}" + (", …" if item["count"] > 6 else "") + ")" for item in shared]
+        suffix = "\nView truncated at 200 entities; focus on an entity to explore further." if graph.get("truncated") else ""
+        self.intel_pivots.setPlainText(("\n".join(lines) if lines else
+                                        "No infrastructure shared by two or more domains in this view.") + suffix)
+        if not graph["nodes"]:
+            self.intel_details.setPlainText("No intelligence collected in this project yet.")
+
+    def focus_intel_search(self) -> None:
+        try:
+            found = self.store.intel_find(self.project.text().strip(), self.intel_search.text())
+        except Exception as exc:
+            show_message(self, "Search failed", str(exc))
+            return
+        if found is None:
+            self.status.setText("No matching entity")
+            return
+        self.show_intel_graph(found)
+
+    def _intel_selection(self) -> None:
+        try:
+            entity_id = self.intel_view.selected_entity()
+        except RuntimeError:  # the scene can emit selectionChanged while the view is being destroyed
+            return
+        if entity_id is None:
+            return
+        try:
+            detail = self.store.intel_entity(self.project.text().strip(), entity_id)
+        except Exception as exc:
+            self.intel_details.setPlainText(f"Could not load entity: {exc}")
+            return
+        lines = [f"{detail['kind'].upper()}  {detail['value']}", f"first seen {detail['first_seen'][:19]}  ·  last seen "
+                 f"{detail['last_seen'][:19]}"]
+        validation = detail["snapshots"].get("dns", {}).get("payload", {}).get("dnssec")
+        if validation:
+            lines.append(f"DNSSEC {validation['status'].upper()} · zone {validation.get('zone', '?')}"
+                         + (f" · {validation['reason']}" if validation.get("reason") else ""))
+            bad = [f"{name}: {item.get('reason', '')}" for name, item in sorted(validation.get("rrsets", {}).items())
+                   if item.get("status") in ("bogus", "indeterminate")]
+            lines += [f"  ! {line}" for line in bad[:8]]
+        lines.append("")
+        for provenance, snapshot in sorted(detail["snapshots"].items()):
+            lines.append(f"[{provenance}] collected {snapshot['collected_at'][:19]}, unchanged until "
+                         f"{snapshot['confirmed_at'][:19]}, {snapshot['versions']} version(s)")
+            lines += ["  " + line for line in json.dumps(snapshot["payload"], ensure_ascii=False, indent=1).splitlines()[:60]]
+        lines += ["", "RELATIONS"]
+        for relation in detail["relations"][:80]:
+            arrow = "→" if relation["direction"] == "out" else "←"
+            ended = f"  ENDED {relation['ended_at'][:10]}" if relation["ended_at"] else ""
+            lines.append(f"  {arrow} {relation['relation']} {relation['other_kind']}:{relation['other_value']} "
+                         f"[{relation['provenance']}, {relation['first_seen'][:10]}..{relation['last_seen'][:10]}]{ended}")
+        if detail["changes"]:
+            lines += ["", "CHANGES"]
+            lines += [f"  {change['detected_at'][:19]} [{change['provenance']}] {change['change'].get('type')}"
+                      for change in detail["changes"][:30]]
+        self.intel_details.setPlainText("\n".join(lines))
+
+    def export_intel_graph(self) -> None:
+        if self.worker is not None:
+            return
+        project = self.project.text().strip()
+        scope = self.intel_export_scope.currentData()
+        try:
+            if scope == "view":
+                graph, positions = self.intel_graph_data, {
+                    node_id: (item.pos().x(), item.pos().y()) for node_id, item in self.intel_view.nodes.items()}
+            else:
+                graph, positions = self.store.intel_export(project), None
+        except Exception as exc:
+            show_message(self, "Could not read the graph", str(exc))
+            return
+        if not graph.get("nodes"):
+            show_message(self, "Nothing to export", "Collect a seed or show a graph before exporting.",
+                         QMessageBox.Icon.Information)
+            return
+        safe = "".join(char if char.isalnum() or char in "-_" else "-" for char in project)[:60] or "project"
+        path, selected = QFileDialog.getSaveFileName(self, "Export graph", f"intel-{safe}-{scope}.graphml",
+                                                     "GraphML (*.graphml);;JSON (*.json)")
+        if not path:
+            return
+        as_json = path.lower().endswith(".json") or (selected.startswith("JSON") and not path.lower().endswith(".graphml"))
+        suffix = ".json" if as_json else ".graphml"
+        if not path.lower().endswith(suffix):
+            path += suffix
+            # The dialog confirmed overwriting the name it returned, not the name with the added suffix.
+            if Path(path).exists() and QMessageBox.question(
+                    self, "Replace file?", f"{Path(path).name} already exists. Replace it?") \
+                    != QMessageBox.StandardButton.Yes:
+                return
+        try:
+            render = intel.graph_to_json if as_json else intel.graph_to_graphml
+            self.store.export_text_report(render(project, graph, scope, positions), Path(path),
+                                          max_bytes=MAX_GRAPH_EXPORT_BYTES)
+        except Exception as exc:
+            LOGGER.exception("Could not export graph")
+            show_message(self, "Export failed", str(exc))
+            return
+        self.status.setText(f"Exported {len(graph['nodes'])} entities and {len(graph['edges'])} relations")
+
+    def prepare_intel_ai(self) -> None:
+        if self.worker is not None:
+            return
+        project = self.project.text().strip()
+        graph = self.intel_graph_data
+        if not graph.get("nodes"):
+            show_message(self, "No graph", "Collect a seed or focus on an entity before asking for an analysis.",
+                         QMessageBox.Icon.Information)
+            return
+        try:
+            changes = self.store.intel_changes(project, limit=100)
+        except Exception as exc:
+            show_message(self, "Could not prepare AI input", str(exc))
+            return
+        node_ids = {node["id"] for node in graph["nodes"]}
+        brief = intel.relationship_brief(project, graph, intel.pivots(graph),
+                                         [change for change in changes if change["entity_id"] in node_ids])
+        self.ai_consent.setChecked(False)
+        self.ai_evidence.setPlainText(brief)
+        self.ai_question.setPlainText(intel.RELATIONSHIP_QUESTION)
+        self.navigation.setCurrentRow(9)
+        self.status.setText("Review AI input")
+
     def _project_changed(self, text: str) -> None:
         project = text.strip()
         if project == self.visible_project:
@@ -769,6 +1613,11 @@ class MainWindow(QMainWindow):
         self.ai_consent.setChecked(False)
         self.network_authorized.setChecked(False)
         self.web_authorized.setChecked(False)
+        self.lab_expected_hash.clear()
+        self.custody_evidence.clear()
+        self.custody_note.clear()
+        self.intel_seed.clear()
+        self.intel_focus = None
         self.refresh_history()
 
     def add_task(self) -> None:
@@ -935,6 +1784,10 @@ class MainWindow(QMainWindow):
                 self.refresh_history()
             elif index == 6:
                 self.refresh_tasks()
+            elif index == LAB_PAGE:
+                self.refresh_custody()
+            elif index == INTEL_PAGE:
+                self.refresh_intel()
 
     def choose_file(self, field: QLineEdit) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Choose a file for read-only analysis")
@@ -1008,6 +1861,7 @@ class MainWindow(QMainWindow):
             return
         self.active_module = module
         self.active_project = project
+        self.active_examiner = self.lab_examiner.text().strip()
         self.project.setText(project)
         if module == "models":
             self.ai_model_status.setText("Loading the selected Ollama service's models…")
@@ -1053,6 +1907,8 @@ class MainWindow(QMainWindow):
             self.ai_model_status.setText(f"{len(result['models'])} model(s) available. Select a downloaded local model; no evidence was sent.")
             self.ai_consent.setChecked(False)
             return
+        if module == "intel":
+            result = self._ingest_intel(result)
         record = {"project": self.active_project, "module": module, "result": result}
         saved = False
         try:
@@ -1063,6 +1919,8 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             LOGGER.exception("Could not save analysis")
             show_message(self, "Could not save the result", str(exc))
+        # Record custody before the project-view guard so a saved lab result always gets its entry.
+        custody_note = self._record_custody(module, record, saved)
         # The UI normally locks the project field during a job. Still guard
         # programmatic changes so a completed result cannot cross project views.
         if self.project.text().strip() != self.active_project:
@@ -1088,10 +1946,21 @@ class MainWindow(QMainWindow):
         else:
             self.result_views[module].setPlainText(json.dumps(result, ensure_ascii=False, indent=2))
             qualifier = "Review required" if module == "code_review" and result.get("findings") else "Complete"
+            if module == "evidence" and result.get("outcome") == "mismatch":
+                qualifier = "HASH MISMATCH"
+            if module == "intel" and (result.get("dnssec") or {}).get("status") in ("bogus", "indeterminate"):
+                qualifier = f"DNSSEC {result['dnssec']['status'].upper()} for {result['dnssec']['domain']}"
             self.result_summaries[module].setText(
-                f"{qualifier} · saved to project {self.active_project}." if saved
-                else f"{qualifier} · this result is only available in this window. Export it to keep a copy."
+                (f"{qualifier} · saved to project {self.active_project}." if saved
+                 else f"{qualifier} · this result is only available in this window. Export it to keep a copy.")
+                + custody_note
             )
+            if module == "evidence" and result.get("operation") == "acquisition":
+                self.lab_expected_hash.setText(str(result.get("sha256", "")))
+            if module == "evidence" and result.get("outcome") == "mismatch":
+                show_message(self, "Evidence hash mismatch",
+                             "The recomputed SHA-256 does not match the expected baseline. Preserve both copies "
+                             "and investigate before relying on this evidence.")
         self.export_buttons[module].setEnabled(True)
         self.refresh_history()
 
@@ -1108,6 +1977,13 @@ class MainWindow(QMainWindow):
     def _finished(self) -> None:
         worker = self.worker
         self.worker = None
+        watch, self.active_watch = self.active_watch, None
+        if watch is not None:
+            # Advance the schedule even after a failure, so a broken source is not retried every minute.
+            try:
+                self.store.update_intel_watch(watch["project"], watch["id"], ran_at=datetime.now(timezone.utc))
+            except Exception:
+                LOGGER.exception("Could not update watchlist schedule")
         if worker is not None:
             worker.deleteLater()
         self._set_busy(False)
@@ -1126,6 +2002,8 @@ class MainWindow(QMainWindow):
         self.history.setRowCount(0)
         self.history.blockSignals(False)
         self.refresh_tasks()
+        self.refresh_custody()
+        self.refresh_intel(graph=self.pages.currentIndex() == INTEL_PAGE)
         if not self.project.text().strip():
             self.history_count.setText("Enter a project name to show its history.")
             self.stat_results.setText("0")
@@ -1154,7 +2032,8 @@ class MainWindow(QMainWindow):
         self.history_count.setText(f"{len(records)} results · {self.project.text().strip() or 'no project'}")
         self.stat_results.setText(str(len(records)))
         self.stat_network.setText(str(sum(item.get("module") in ("network", "web", "system", "logs", "code_review") for item in records)))
-        self.stat_files.setText(str(sum(item.get("module") in ("forensics", "binary", "project", "source", "utilities") for item in records)))
+        self.stat_files.setText(str(sum(item.get("module") in ("forensics", "binary", "project", "source", "utilities",
+                                                               *forensic_lab.LAB_MODULES) for item in records)))
 
     def _select_history(self) -> None:
         row = self.history.currentRow()

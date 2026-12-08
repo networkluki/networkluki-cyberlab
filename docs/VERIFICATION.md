@@ -1,5 +1,63 @@
 # Verification
 
+## DNSSEC validation
+
+Executed on 2026-12-08 in the Ubuntu 24.04.5 LTS x86_64 container with Python 3.13.18 and PySide6-Essentials 6.12.0:
+
+- `python -m unittest discover -s tests -v`: **226 tests passed**, no skips (23 added for DNSSEC).
+- **Cryptography against OpenSSL 3.0.13.** In a one-off check, 30 random messages per case were signed by OpenSSL for RSA-1024/2048 with SHA-256, RSA-2048/4096 with SHA-512, ECDSA P-256 and P-384, and Ed25519. All 210 valid signatures were accepted and all modified messages, signatures and keys were rejected. The unit tests repeat a smaller version of this when `openssl` is installed. RFC 8032 test vector 1 passes, and a non-canonical S is rejected. The curve generators lie on their curves, and n·G is the point at infinity.
+- **Independent oracle (BIND 9.18.39).** `tests/fixtures/dnssec_bind_hierarchy.sh` builds a private root with zones signed by `dnssec-signzone`, serves them from an authoritative `named`, and runs a validating recursive `named` that trusts only the test root key. Across 18 cases, CyberLab's verdict matched BIND's in 16:
+  - secure zones for all five algorithms
+  - NSEC and NSEC3 NODATA and NXDOMAIN
+  - an empty non-terminal
+  - wildcard answers and wildcard NODATA
+  - unsigned delegations proven by NSEC, by NSEC3 and by NSEC3 opt-out
+  - a DS that matches no DNSKEY
+  - expired signatures
+  - a record changed after signing
+
+  The two remaining cases are deliberate policy differences: RSASHA1 is insecure for CyberLab and secure for BIND, and NSEC3 with 120 iterations is insecure for CyberLab (RFC 9276 limit 100) and secure for BIND (limit 150). The first comparison found a real defect: empty non-terminals and wildcard NODATA were misclassified as bogus. It was fixed before the fixture was recorded.
+- **Recorded fixture.** `tests/fixtures/dnssec_bind.json` holds 174 responses recorded with DO+CD from that resolver, plus BIND's verdicts. The tests replay them at the recording time, and add:
+  - a modified signature
+  - a stripped DS without proof (bogus, not insecure)
+  - stripped record signatures
+  - wrong and real-root trust anchors
+  - validation 90 days later and 30 days earlier
+  - a mismatched response
+  - global signature and query limits
+  - 15 keys sharing one key tag (KeyTrap bound)
+  - forced TCP fallback
+  - checks that queries carry DO and CD
+- `--smoke-test` passed with the added `dnssec_crypto` check.
+
+Not verified: validation of real internet zones. This environment's resolver filtering returns NXDOMAIN without signatures for the root and most names, so the built-in IANA trust anchors were checked against Ubuntu `dns-root-data` 2024071801, not against a live root DNSKEY RRset. Also not verified: IPv6 resolvers, resolvers that strip DNSSEC data (which should yield bogus), and native Windows/macOS performance.
+
+## Infrastructure intel
+
+Executed on 2026-12-08 in the same Ubuntu 24.04.5 LTS x86_64 container with Python 3.13.18 and PySide6-Essentials 6.12.0 (Qt offscreen):
+
+- `python -m unittest discover -s tests -v`: **197 tests passed**, no skips. 29 added tests cover seed and resolver validation; the DNS client against a local UDP/TCP server (record types, name compression, spoofed-ID datagram ignored, TCP fallback on truncation, compression loops, timeout, cancellation); HTTPS allowlist, redirect, rate-limit, content-type, non-finite JSON and budget enforcement; the real pinned HTTPS path against a local TLS server (verified request, untrusted certificate and host-name mismatch refused, size limit); refusal of non-public source addresses; a full domain collection against fixtures (relations, RDAP minimization, certificate deduplication, source failure isolation); ended and restored relations, unchanged snapshots, project isolation, pivot strength and false-pivot regressions, deterministic layout, brief size, ingest validation, watchlist scheduling and `collect_due`; the headless `--intel-collect-due` command without site packages; and six offscreen GUI tests.
+- `--smoke-test` passed with the added offline `intel_graph_history` check.
+- The DNS client was used against a real resolver (`9.9.9.9`) from this container: a CNAME-plus-A answer for an allowed name parsed correctly. This environment's network policy answers NXDOMAIN for most names and blocks `data.iana.org`, RDAP servers, `crt.sh` and `stat.ripe.net`, so **no live RDAP, Team Cymru, Certificate Transparency or RIPEstat response was tested**. Their parsers are verified only against fixtures written from the RFC 9083/9224 structures and the documented response formats.
+- Layout of a 200-node, 400-edge graph took 0.13 s. The populated graph page was visually inspected as a Qt offscreen render at 1280 × 1000.
+
+Graph export (added later the same day): GraphML and JSON exports of a full fixture collection were loaded with NetworkX 3.7, installed only in the verification environment and not a project dependency. `read_graphml` returned a directed graph with all 19 nodes and 20 relations and typed attributes (`active` as boolean), and `node_link_graph` built a `MultiDiGraph` with 19 nodes and 20 relations from the JSON. A first JSON version omitted `multigraph` and lost a parallel relation in that check; it is fixed and covered by a test. Gephi, yEd and Cytoscape were not tested.
+
+Not verified: live responses from the six external sources, behavior under real rate limiting, the systemd/Task Scheduler examples, IPv6 resolvers, native Windows/macOS behavior, and AI relationship-analysis quality with a real model.
+
+## Digital Forensics Intelligence Lab
+
+Executed on 2026-12-08 in an Ubuntu 24.04.5 LTS x86_64 container with Python 3.13.18 and PySide6-Essentials 6.12.0 (Qt offscreen):
+
+- `python -m unittest discover -s tests -v`: **168 tests passed**, no skips. 32 added tests cover evidence baselines and constant-time verification, GPT (including CRC mismatch), MBR with a looping extended chain, unpartitioned NTFS, E01 identification, memory indicators with redaction and exact counting across chunk boundaries, LiME and ELF core parsing, JPEG/PNG/PDF/OOXML metadata including DTD rejection and malformed inputs, MACB timelines with link skipping and escaped names, custody-chain edit/deletion detection and validation, report escaping, time normalization, and seven offscreen GUI tests of the lab page.
+- `--smoke-test` passed with the added `evidence_integrity`, `custody_chain` and `case_report` checks.
+- Disk parsing was compared with real tools: a GPT image created with `sfdisk` and partitions formatted with `mkfs.ext4`, `mkfs.vfat`, `mkfs.ntfs`, `mkfs.xfs` and `mkfs.btrfs`, plus an MBR image with an extended partition, FAT32 and swap. Partition offsets, types and names matched `sfdisk`; filesystem types, labels and UUIDs/serials matched `blkid -p` for all five filesystems. The NTFS label lives in the `$Volume` MFT record and is intentionally not reported.
+- Metadata was compared with ExifTool on JPEG and TIFF files (make, model, software, artist, `DateTimeOriginal`, offset, GPS), PNG text chunks and an ImageMagick PDF (Info dictionary): all values matched.
+- Memory scan throughput, measured locally: about 120 MiB/s on random data and 105 MiB/s on dense ASCII text, about 24 MiB/s on synthetic data containing an indicator every 64 bytes. A 1 GiB scan therefore takes on the order of seconds to a minute on comparable hardware.
+- The lab page and overview card were visually inspected as Qt offscreen renders at 1240 × 900.
+
+Not verified: native Windows/macOS behavior of the lab page, real disk images from physical media, real memory captures (LiME/WinPmem/crash dumps from live systems), Office documents produced by Microsoft Office, and AI hypothesis quality with a real model.
+
 ## 0.2.0 unified workspace preview
 
 Executed on 2026-11-15 with Linux x86_64, Python 3.12.14 and PySide6 6.12.0:

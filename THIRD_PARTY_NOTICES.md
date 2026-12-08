@@ -17,6 +17,10 @@ Primary references, checked **2026-11-14**:
 - [Qt licensing](https://doc.qt.io/qt-6/licensing.html)
 - [Python license](https://docs.python.org/3/license.html)
 
+## Algorithms implemented from specifications
+
+`networkluki_cyberlab/dnssec.py` implements DNSSEC signature verification with the Python standard library. The Ed25519 verification follows the algorithm and structure of the reference implementation in [RFC 8032](https://www.rfc-editor.org/rfc/rfc8032) section 6. Code Components extracted from IETF documents are licensed by the IETF Trust under the Revised BSD License; see the [IETF Trust Legal Provisions](https://trustee.ietf.org/documents/trust-legal-provisions/). The RSA (RFC 3110/8017 PKCS#1 v1.5) and ECDSA P-256/P-384 (FIPS 186, RFC 6605) verification code and the published curve and root trust-anchor parameters are original implementations of public specifications. No third-party library is bundled for DNSSEC.
+
 ## Planned integrations
 
 Nmap, TShark, YARA, and Ghidra are mentioned in the roadmap only. They are not bundled, required, or executed by the 0.2.0 workspace preview. Their dependency, licensing, and distribution requirements must be reviewed before an integration is released.

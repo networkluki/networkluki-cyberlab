@@ -24,6 +24,10 @@ def smoke_test(report_path: Path) -> int:
     from .ui import MainWindow
     from .operations import collect_system_snapshot
     from .development import inspect_project, inspect_source
+    from .forensic_lab import acquire_evidence, case_report, verify_evidence
+    from .intel import pivots
+    from . import dnssec
+    from .ui import PAGE_NAMES
 
     report = {"ok": False, "version": __version__}
     app = QApplication.instance() or QApplication([])
@@ -35,7 +39,7 @@ def smoke_test(report_path: Path) -> int:
             window = MainWindow(store)
             window.show()
             app.processEvents()
-            if window.pages.count() != 12 or window.worker is not None:
+            if window.pages.count() != len(PAGE_NAMES) or window.worker is not None:
                 raise RuntimeError("Unexpected initial desktop state")
             if window.footer_author.text() != "Skapat av Luki Hackwell":
                 raise RuntimeError("Author footer mismatch")
@@ -72,6 +76,37 @@ def smoke_test(report_path: Path) -> int:
                 raise RuntimeError("Packaged JSON formatting failed")
             if not compare_text("before\n", "after\n")["changed"]:
                 raise RuntimeError("Packaged text comparison failed")
+            baseline = acquire_evidence(str(source))
+            if verify_evidence(str(source), baseline["sha256"])["outcome"] != "match":
+                raise RuntimeError("Packaged evidence verification failed")
+            lab_id = store.add_result("Packaging verification", "evidence", baseline)
+            store.add_custody_event("Packaging verification", "acquired", "smoke test", str(source),
+                                    baseline["sha256"], "baseline", lab_id)
+            chain = store.verify_custody_chain("Packaging verification")
+            if not chain["valid"] or chain["events"] != 1:
+                raise RuntimeError("Packaged custody chain failed")
+            if chain["head_hash"] not in case_report("Packaging verification", "smoke test",
+                                                     store.list_results("Packaging verification"),
+                                                     store.list_custody_events("Packaging verification"), chain):
+                raise RuntimeError("Packaged case report failed")
+            for addresses in (["192.0.2.10"], ["192.0.2.20"]):  # offline: no source is contacted
+                store.ingest_intel("Packaging verification", {
+                    "seed": {"kind": "domain", "value": "example.com"},
+                    "observations": [{"kind": "domain", "value": "example.com", "provenance": "dns",
+                                      "payload": {"records": {"A": addresses}}}],
+                    "edges": [{"source": ["domain", name], "relation": "resolves_to", "target": ["ip", addresses[0]],
+                               "provenance": "dns"} for name in ("example.com", "example.net")],
+                    "coverage": [{"kind": "domain", "value": "example.com", "provenance": "dns", "direction": "out"}]})
+            graph = store.intel_graph("Packaging verification")
+            if not any(edge["ended_at"] for edge in graph["edges"]) or not pivots(graph) \
+                    or len(store.intel_changes("Packaging verification")) < 2:
+                raise RuntimeError("Packaged infrastructure graph failed")
+            # RFC 8032 test 1 and a rejected forgery exercise the bundled pure-Python verifier.
+            vector_key = bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+            vector_sig = bytes.fromhex("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+                                       "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")
+            if not dnssec.ed25519_verify(vector_key, vector_sig, b"") or dnssec.ed25519_verify(vector_key, vector_sig, b"x"):
+                raise RuntimeError("Packaged DNSSEC verification failed")
             window.close()
             window.deleteLater()
             QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
@@ -79,7 +114,8 @@ def smoke_test(report_path: Path) -> int:
             report.update({"ok": True, "qt_version": qVersion(), "platform": app.platformName(),
                            "checks": ["desktop", "footer", "hashing", "sqlite", "json_export",
                                       "tasks", "system_snapshot", "development", "code_review",
-                                      "json_formatting", "text_comparison"],
+                                      "json_formatting", "text_comparison", "evidence_integrity",
+                                      "custody_chain", "case_report", "intel_graph_history", "dnssec_crypto"],
                            "ollama_inference_tested": False})
     except Exception as exc:
         report["error"] = str(exc)
@@ -104,9 +140,21 @@ def main() -> int:
                         help="Run isolated runtime checks and write a new JSON report")
     commands.add_argument("--collect-snapshot", type=Path, metavar="NEW_REPORT_JSON",
                           help="Write a read-only system snapshot without starting the GUI")
+    commands.add_argument("--intel-collect-due", action="store_true",
+                          help="Collect due infrastructure-intel watchlist items without starting the GUI")
     args = parser.parse_args()
     if args.smoke_test is not None:
         return smoke_test(args.smoke_test)
+    if args.intel_collect_due:
+        from .intel import collect_due
+        from .storage import Store
+        try:
+            store = Store()
+        except (OSError, ValueError) as exc:
+            print(f"Could not open the CyberLab data directory: {exc}", file=sys.stderr)
+            return 1
+        failures = collect_due(store, log=lambda line: print(line, flush=True))
+        return 1 if failures else 0
     if args.collect_snapshot is not None:
         from .operations import collect_system_snapshot
         try:

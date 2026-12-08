@@ -54,7 +54,7 @@ def _snapshot_changes(before: os.stat_result, after: os.stat_result) -> str:
 
 
 @contextmanager
-def _open_regular(path: str) -> Iterator[tuple[Path, BinaryIO, os.stat_result]]:
+def _open_regular(path: str, max_bytes: int | None = None) -> Iterator[tuple[Path, BinaryIO, os.stat_result]]:
     if not isinstance(path, str) or not path or "\x00" in path:
         raise ValueError("Choose a valid file path.")
     # abspath preserves the last component for explicit symlink checks.
@@ -64,8 +64,11 @@ def _open_regular(path: str) -> Iterator[tuple[Path, BinaryIO, os.stat_result]]:
         raise ValueError("Symbolic links are not accepted; select the original file.")
     if not stat.S_ISREG(before.st_mode):
         raise ValueError("Only regular files can be analyzed.")
-    if before.st_size > MAX_FILE_BYTES:
-        raise ValueError("File exceeds the MVP limit of 2 GiB.")
+    if max_bytes is None:
+        if before.st_size > MAX_FILE_BYTES:
+            raise ValueError("File exceeds the MVP limit of 2 GiB.")
+    elif before.st_size > max_bytes:
+        raise ValueError(f"File exceeds the {max_bytes:,}-byte limit for this analysis.")
 
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
     flags |= getattr(os, "O_NOFOLLOW", 0)

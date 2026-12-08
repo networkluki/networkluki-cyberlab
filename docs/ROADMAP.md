@@ -2,7 +2,7 @@
 
 ## Current workspace preview
 
-Version 0.2.0 brings daily tasks, server observations, development review, bounded Python code review, local JSON/text utilities, and an optional AI assistant into the existing English desktop workbench. Network checks, web/TLS observations, file hashing, static binary inspection, project labels, and JSON history remain available. The intended targets are Windows, Linux, and macOS; intended support is distinct from verified behavior.
+Version 0.2.0 brings daily tasks, server observations, development review, bounded Python code review, local JSON/text utilities, a Digital Forensics Intelligence Lab, infrastructure intelligence, and an optional AI assistant into the existing English desktop workbench. Network checks, web/TLS observations, file hashing, static binary inspection, project labels, and JSON history remain available. The intended targets are Windows, Linux, and macOS; intended support is distinct from verified behavior.
 
 The workspace branch builds Windows x64 and Debian 13 amd64 installers as CI artifacts, without automatically publishing a release. The existing published release is 0.1.2 and does not contain the new workspace pages. macOS remains source-only and unverified. See [VERIFICATION.md](VERIFICATION.md) for evidence of actual checks and [BUILDING.md](BUILDING.md) for build mechanics.
 
@@ -10,14 +10,16 @@ The workspace branch builds Windows x64 and Debian 13 amd64 installers as CI art
 
 | Component | Current implementation | Boundary |
 | --- | --- | --- |
-| Interface | Python and PySide6-Essentials; QtCore, QtGui, QtWidgets | Twelve pages share project selection and background job status |
+| Interface | Python and PySide6-Essentials; QtCore, QtGui, QtWidgets | Fourteen pages share project selection and background job status |
 | Daily work | SQLite checklist with due dates, open/done status, optional evidence links | Human-managed tasks; no scheduled actions |
 | Server observations | Standard-library snapshot collector, validated JSON import, bounded log keyword review | No SSH, agents, continuous polling, or server changes |
 | Development | Metadata inventory and bounded Python AST review | No project code, tests, builds, Git configuration, or plugins executed |
 | Code review / utilities | Five-rule Python AST review, strict JSON formatting and bounded text comparison | Review candidates and local transformations only; no source execution or automatic fixes |
 | AI | Optional loopback Ollama API client, explicitly reviewed evidence | External downloaded model with cloud disabled; unverified text only |
 | Background jobs | Worker threads and cooperative cancellation | Core limits remain independent of UI validation |
-| Results | Local SQLite and JSON export; pre-workspace migration backup | Unencrypted observations, not signed reports or a forensic chain of custody |
+| Forensics lab | Standard-library evidence hashing, disk/memory image triage, metadata, MACB timelines, hash-chained custody log, Markdown case reports | Read-only bounded parsers; no file enumeration inside images, process reconstruction, container formats or signatures |
+| Infrastructure intel | Standard-library DNS and HTTPS clients, allow-listed DNS/RDAP/CT/RIPEstat sources, change-based graph history, QGraphicsView graph, watchlist and headless collection | Passive by default, one level deep, rate limited and budgeted; DNSSEC validated for the seed domain only, no passive-DNS history or bulk enumeration |
+| Results | Local SQLite and JSON export; pre-workspace migration backup | Unencrypted observations, not signed reports |
 
 The core and headless snapshot collector use the Python standard library without GUI dependencies. See [WORKSPACE.md](WORKSPACE.md) for implemented limits. Real-model inference has not been tested; AI validation currently uses fixtures.
 
@@ -34,7 +36,9 @@ The following work is **planned**, not implemented:
 | 5 | Deeper development review | Add documented language-specific rules and optional external analyzers, with explicit versions, resource limits, and separate observed findings from verified vulnerabilities |
 | 6 | Persistent scope | Store declared target/port boundaries and enforce them in the analysis core; a scope record does not prove authorization |
 | 7 | Security tool adapters | Start with Nmap XML import, then bounded optional Nmap profiles, YARA analysis, TShark file imports, and Ghidra static-analysis links; no arbitrary shell-command field |
-| 8 | Reviewable reports | Link source hashes, collection context, analyst interpretation, reproduction steps, and comparisons; define a separate forensic handling procedure where required |
+| 8 | Reviewable reports | Case reports with evidence hashes, custody log and timeline exist in the Forensics lab; add signing of reports and custody head hashes, analyst interpretation fields and comparisons |
+| 9 | Deeper forensic parsing | Optional, version-pinned adapters for E01/qcow2 conversion, file-system enumeration (for example The Sleuth Kit) and Volatility 3, with documented resource limits and no arbitrary command field |
+| 10 | Infrastructure intel depth | DNSSEC validation of CNAME targets and related names, updatable root trust anchors (RFC 5011 or signed IANA anchors), configurable source terms acknowledgement, and optional API-key sources (for example passive DNS) through stored credentials with explicit scoping |
 
 Nmap, TShark, YARA, and Ghidra are not bundled or executed. The current binary page displays static signatures, bytes, and strings; it does not disassemble or decompile files.
 
