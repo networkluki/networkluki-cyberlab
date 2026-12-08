@@ -1,0 +1,1262 @@
+"""Digital Forensics Intelligence Lab: bounded, read-only evidence analysis.
+
+Every function opens evidence read-only, never executes or mounts it, and
+discards a result when the evidence observably changes during analysis.
+Results are analyst aids. They do not replace a write blocker, a validated
+forensic suite, or an organization's evidence-handling procedure.
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import struct
+import threading
+import uuid
+import zipfile
+import zlib
+import xml.etree.ElementTree as ElementTree
+
+from . import __version__
+from .development import _DIRECTORY_FDS, _is_link
+from .forensics import CHUNK_BYTES, _check_cancel, _open_regular, _verify_unchanged, detect_type
+
+MAX_EVIDENCE_BYTES = 1 << 40            # 1 TiB per hashed evidence file
+MAX_IMAGE_BYTES = 16 << 40              # Disk images: only headers are read
+MAX_MEMORY_SCAN_BYTES = 1 << 30         # Indicator scan stops after 1 GiB
+MAX_METADATA_FILE_BYTES = 2 << 30
+MAX_GPT_ENTRIES = 256
+MAX_LOGICAL_PARTITIONS = 64
+MAX_FILESYSTEM_PROBES = 64
+MAX_LIME_RANGES = 4096
+MAX_INDICATORS_PER_TYPE = 200
+MAX_TIMELINE_ENTRIES = 1000
+MAX_TIMELINE_DEPTH = 32
+MAX_TEXT_CHARS = 240
+MAX_XML_BYTES = 512 * 1024
+MAX_ZIP_ENTRIES = 10_000
+MAX_REPORT_TIMELINE_ROWS = 500
+MAX_BRIEF_BYTES = 24_000
+SCAN_OVERLAP = 1024
+FS_PROBE_BYTES = 0x10000 + 0x1000
+SHA256_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
+LAB_MODULES = ("evidence", "disk_image", "memory", "metadata", "timeline")
+CUSTODY_ACTIONS = ("acquired", "verified", "analyzed", "transferred", "note")
+
+MBR_TYPES = {
+    0x01: "FAT12", 0x04: "FAT16 (<32 MiB)", 0x05: "Extended (CHS)", 0x06: "FAT16",
+    0x07: "NTFS / exFAT / HPFS", 0x0B: "FAT32 (CHS)", 0x0C: "FAT32 (LBA)", 0x0E: "FAT16 (LBA)",
+    0x0F: "Extended (LBA)", 0x17: "Hidden NTFS", 0x27: "Windows recovery (hidden)",
+    0x82: "Linux swap / Solaris", 0x83: "Linux", 0x85: "Linux extended", 0x8E: "Linux LVM",
+    0xA5: "FreeBSD", 0xA6: "OpenBSD", 0xAF: "Apple HFS/HFS+", 0xEE: "GPT protective",
+    0xEF: "EFI system", 0xFD: "Linux RAID autodetect",
+}
+EXTENDED_TYPES = frozenset({0x05, 0x0F, 0x85})
+GPT_TYPES = {
+    "c12a7328-f81f-11d2-ba4b-00a0c93ec93b": "EFI system",
+    "21686148-6449-6e6f-744e-656564454649": "BIOS boot",
+    "e3c9e316-0b5c-4db8-817d-f92df00215ae": "Microsoft reserved",
+    "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7": "Microsoft basic data",
+    "de94bba4-06d1-4d40-a16a-bfd50179d6ac": "Windows recovery",
+    "0fc63daf-8483-4772-8e79-3d69d8477de4": "Linux filesystem",
+    "4f68bce3-e8cd-4db1-96e7-fbcaf984b709": "Linux root (x86-64)",
+    "933ac7e1-2eb4-4f13-b844-0e14e2aef915": "Linux /home",
+    "0657fd6d-a4ab-43c4-84e5-0933c84b4f4f": "Linux swap",
+    "e6d6d379-f507-44c2-a23c-238f2a3df928": "Linux LVM",
+    "a19d880f-05fc-4d3b-a006-743f0f84911e": "Linux RAID",
+    "ca7d7ccb-63ed-4c53-861c-1742536059cc": "Linux LUKS",
+    "48465300-0000-11aa-aa11-00306543ecac": "Apple HFS+",
+    "7c3457ef-0000-11aa-aa11-00306543ecac": "Apple APFS",
+}
+CONTAINER_SIGNATURES = (
+    (b"EVF\x09\x0d\x0a\xff\x00", "EnCase E01 (EWF)"),
+    (b"EVF2\x0d\x0a\x81\x00", "EnCase Ex01 (EWF2)"),
+    (b"QFI\xfb", "QEMU qcow/qcow2"),
+    (b"KDMV", "VMware VMDK (sparse)"),
+    (b"# Disk DescriptorFile", "VMware VMDK descriptor"),
+    (b"vhdxfile", "Hyper-V VHDX"),
+    (b"<<< Oracle VM VirtualBox Disk Image >>>", "VirtualBox VDI"),
+)
+# Patterns start with a literal so the regex engine can skip ahead quickly; keyword
+# patterns run against a lower-cased copy, and boundary checks are done in Python.
+MEMORY_KEYWORDS = {
+    "powershell_encoded_command": (re.compile(rb"powershell(?:\.exe)?[^\x00\r\n]{0,64}?\s-(?:e|enc|encodedcommand)\s"),),
+    "invoke_expression": (re.compile(rb"invoke-expression"), re.compile(rb"iex\s{0,8}\(")),
+    "mimikatz": (re.compile(rb"mimikatz"), re.compile(rb"sekurlsa::")),
+    "bash_dev_tcp": (re.compile(rb"/dev/tcp/[0-9a-z.-]{1,253}/\d{1,5}"),),
+    "netcat_exec": (re.compile(rb"nc(?:at)?(?:\.exe)?\s+[^\x00\r\n]{0,64}?-e\s"),),
+}
+_URL = re.compile(rb"https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]{4,500}")
+_URL_UTF16 = re.compile(rb"h\x00t\x00t\x00p\x00(?:s\x00)?:\x00/\x00/\x00(?:[\x21-\x7e]\x00){4,250}")
+# Anchored on the second octet's dot; the first octet is read backwards in Python.
+_IPV4_TAIL = re.compile(rb"\.\d{1,3}\.\d{1,3}\.\d{1,3}(?![0-9.])")
+# Anchored on "@"; the local part is read backwards. ":" and "/" before it mark URL
+# userinfo (user:password@host), which must not be reported as an e-mail address.
+_EMAIL_DOMAIN = re.compile(rb"@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\.[A-Za-z]{2,24}(?![A-Za-z])")
+_DIGITS = frozenset(b"0123456789")
+_WORD = frozenset(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
+_EMAIL_LOCAL = frozenset(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._%+-")
+_EMAIL_BLOCKERS = _EMAIL_LOCAL | frozenset(b":/")
+SCAN_CONTEXT = 80
+_PRIVATE_KEY = re.compile(rb"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----")
+
+
+# --------------------------------------------------------------------------- helpers
+
+def _clean(value: object, limit: int = MAX_TEXT_CHARS) -> str:
+    """Escape controls and lone surrogates so untrusted text cannot forge report lines."""
+    text = value if isinstance(value, str) else str(value)
+    escaped = "".join(
+        char if char.isprintable() and not 0xD800 <= ord(char) <= 0xDFFF else f"\\u{ord(char):04x}"
+        for char in text[:limit * 2]
+    )
+    return escaped if len(escaped) <= limit and len(text) <= limit * 2 else escaped[:limit] + " [truncated]"
+
+
+def _iso(seconds: float | int | None) -> str | None:
+    if seconds is None or seconds <= 0:
+        return None
+    try:
+        return datetime.fromtimestamp(seconds, timezone.utc).isoformat()
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _iso_ns(nanoseconds: int | None) -> str | None:
+    if nanoseconds is None:
+        return None
+    try:
+        moment = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=nanoseconds // 1000)
+    except OverflowError:
+        return None
+    return moment.isoformat()
+
+
+def _identity(source: Path, info: os.stat_result) -> dict:
+    return {"source_path": _clean(str(source), 1024), "name": _clean(source.name, 255),
+            "size_bytes": info.st_size, "modified_utc": _iso_ns(info.st_mtime_ns)}
+
+
+def _read_at(stream, offset: int, size: int, total: int) -> bytes:
+    if offset < 0 or size <= 0 or offset >= total:
+        return b""
+    stream.seek(offset)
+    return stream.read(min(size, total - offset))
+
+
+def _hash_stream(stream, size: int, cancel: threading.Event | None) -> tuple[str, bytes]:
+    digest = hashlib.sha256()
+    count = 0
+    prefix = b""
+    while True:
+        _check_cancel(cancel)
+        chunk = stream.read(CHUNK_BYTES)
+        if not chunk:
+            break
+        count += len(chunk)
+        if count > size:
+            raise RuntimeError("Evidence grew during hashing; result discarded.")
+        if not prefix:
+            prefix = chunk[:4096]
+        digest.update(chunk)
+    if count != size:
+        raise RuntimeError("Evidence size changed during hashing; result discarded.")
+    return digest.hexdigest(), prefix
+
+
+def normalize_sha256(value: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError("Enter the expected SHA-256 value as 64 hexadecimal characters.")
+    candidate = value.strip().lower()
+    if SHA256_PATTERN.fullmatch(candidate) is None:
+        raise ValueError("Enter the expected SHA-256 value as 64 hexadecimal characters.")
+    return candidate
+
+
+# --------------------------------------------------------------------------- evidence
+
+def acquire_evidence(path: str, cancel: threading.Event | None = None) -> dict:
+    """Record a SHA-256 baseline of an evidence file without modifying it."""
+    _check_cancel(cancel)
+    with _open_regular(path, MAX_EVIDENCE_BYTES) as (source, stream, before):
+        sha256, prefix = _hash_stream(stream, before.st_size, cancel)
+        _check_cancel(cancel)
+        _verify_unchanged(source, stream, before)
+    result = _identity(source, before)
+    result.update({
+        "operation": "acquisition", "sha256": sha256, "bytes_hashed": before.st_size,
+        "detected_type": detect_type(prefix), "acquired_at": datetime.now(timezone.utc).isoformat(),
+        "limitations": ["The baseline describes this file as read now; it does not prove how the file was "
+                        "collected or that it matches the original source medium.",
+                        "Use a hardware or software write blocker when imaging original media."],
+    })
+    return result
+
+
+def verify_evidence(path: str, expected_sha256: str, cancel: threading.Event | None = None) -> dict:
+    """Recompute SHA-256 and compare it with a recorded baseline in constant time."""
+    expected = normalize_sha256(expected_sha256)
+    _check_cancel(cancel)
+    with _open_regular(path, MAX_EVIDENCE_BYTES) as (source, stream, before):
+        actual, prefix = _hash_stream(stream, before.st_size, cancel)
+        _check_cancel(cancel)
+        _verify_unchanged(source, stream, before)
+    matched = hmac.compare_digest(actual, expected)
+    result = _identity(source, before)
+    result.update({
+        "operation": "verification", "sha256": actual, "expected_sha256": expected,
+        "outcome": "match" if matched else "mismatch", "bytes_hashed": before.st_size,
+        "detected_type": detect_type(prefix), "verified_at": datetime.now(timezone.utc).isoformat(),
+        "interpretation": ("The file content is bit-identical to the recorded baseline." if matched else
+                           "MISMATCH: the content differs from the recorded baseline. Preserve both and investigate "
+                           "before relying on this evidence."),
+    })
+    return result
+
+
+# --------------------------------------------------------------------------- disk images
+
+def _ascii(raw: bytes) -> str:
+    return _clean(raw.split(b"\x00", 1)[0].decode("ascii", "replace").strip(), 64)
+
+
+def _probe_filesystem(block: bytes) -> dict | None:
+    """Identify a filesystem from boot sector/superblock signatures."""
+    def u16(offset, order="<"):
+        return struct.unpack_from(order + "H", block, offset)[0] if len(block) >= offset + 2 else None
+
+    def u32(offset, order="<"):
+        return struct.unpack_from(order + "I", block, offset)[0] if len(block) >= offset + 4 else None
+
+    if block[3:11] == b"NTFS    " and len(block) >= 80:
+        bytes_per_sector, per_cluster = u16(11), block[13]
+        return {"filesystem": "NTFS", "bytes_per_sector": bytes_per_sector,
+                "cluster_bytes": bytes_per_sector * per_cluster if per_cluster < 0x80 else bytes_per_sector << (256 - per_cluster),
+                "total_sectors": struct.unpack_from("<Q", block, 40)[0],
+                "mft_cluster": struct.unpack_from("<Q", block, 48)[0],
+                "volume_serial": f"{struct.unpack_from('<Q', block, 72)[0]:016X}"}
+    if block[3:11] == b"-FVE-FS-":
+        return {"filesystem": "BitLocker encrypted volume", "note": "Content is encrypted; analysis requires lawful key recovery."}
+    if block[3:11] == b"EXFAT   ":
+        return {"filesystem": "exFAT", "volume_serial": f"{u32(100):08X}" if u32(100) is not None else None}
+    if block[82:90] == b"FAT32   ":
+        return {"filesystem": "FAT32", "oem_name": _ascii(block[3:11]), "volume_label": _ascii(block[71:82]),
+                "volume_serial": f"{u32(67):08X}"}
+    if block[54:62] in (b"FAT12   ", b"FAT16   ", b"FAT     "):
+        return {"filesystem": _ascii(block[54:62]) or "FAT", "oem_name": _ascii(block[3:11]),
+                "volume_label": _ascii(block[43:54]), "volume_serial": f"{u32(39):08X}"}
+    if block[0:6] == b"LUKS\xba\xbe":
+        return {"filesystem": "LUKS encrypted container", "version": u16(6, ">"),
+                "note": "Content is encrypted; analysis requires lawful key recovery."}
+    if block[0:4] == b"XFSB" and len(block) >= 120:
+        return {"filesystem": "XFS", "block_bytes": u32(4, ">"), "uuid": str(uuid.UUID(bytes=bytes(block[32:48]))),
+                "volume_label": _ascii(block[108:120])}
+    if len(block) >= 1024 + 264 and u16(1024 + 56) == 0xEF53:
+        sb = block[1024:2048]
+        compat, incompat = struct.unpack_from("<I", sb, 92)[0], struct.unpack_from("<I", sb, 96)[0]
+        variant = "ext4" if incompat & (0x40 | 0x80 | 0x200) else "ext3" if compat & 0x4 else "ext2"
+        log_block = struct.unpack_from("<I", sb, 24)[0]
+        return {"filesystem": variant, "block_bytes": 1024 << log_block if log_block <= 16 else None,
+                "inodes": struct.unpack_from("<I", sb, 0)[0], "blocks": struct.unpack_from("<I", sb, 4)[0],
+                "uuid": str(uuid.UUID(bytes=bytes(sb[104:120]))), "volume_label": _ascii(sb[120:136]),
+                "last_mounted_path": _ascii(sb[136:200]),
+                "last_mount_utc": _iso(struct.unpack_from("<I", sb, 44)[0]),
+                "last_write_utc": _iso(struct.unpack_from("<I", sb, 48)[0]),
+                "last_check_utc": _iso(struct.unpack_from("<I", sb, 64)[0]),
+                "created_utc": _iso(struct.unpack_from("<I", sb, 264)[0]) if len(sb) >= 268 else None,
+                "mount_count": struct.unpack_from("<H", sb, 52)[0],
+                "state": "clean" if struct.unpack_from("<H", sb, 58)[0] & 1 else "not cleanly unmounted"}
+    if block[1024:1026] in (b"H+", b"HX"):
+        return {"filesystem": "HFS+" if block[1024:1026] == b"H+" else "HFSX"}
+    if block[32:36] == b"NXSB":
+        return {"filesystem": "APFS container"}
+    if len(block) > 0x8006 and block[0x8001:0x8006] == b"CD001":
+        return {"filesystem": "ISO 9660", "volume_label": _ascii(block[0x8028:0x8048])}
+    if len(block) >= 0x10048 and block[0x10040:0x10048] == b"_BHRfS_M":
+        return {"filesystem": "Btrfs", "uuid": str(uuid.UUID(bytes=bytes(block[0x10020:0x10030]))),
+                "volume_label": _ascii(block[0x1012B:0x1022B])}
+    if block[4086:4096] in (b"SWAPSPACE2", b"SWAP-SPACE"):
+        return {"filesystem": "Linux swap"}
+    if block[512:520] == b"LABELONE" and block[536:544] == b"LVM2 001":
+        return {"filesystem": "LVM2 physical volume"}
+    return None
+
+
+def _parse_gpt(stream, total: int, sector: int, cancel) -> dict | None:
+    header = _read_at(stream, sector, sector, total)
+    if len(header) < 92 or header[:8] != b"EFI PART":
+        return None
+    header_size = struct.unpack_from("<I", header, 12)[0]
+    problems = []
+    if not 92 <= header_size <= sector:
+        return {"sector_bytes": sector, "valid": False, "problems": ["GPT header size is out of range."], "partitions": []}
+    stored_crc = struct.unpack_from("<I", header, 16)[0]
+    computed = zlib.crc32(header[:16] + b"\x00\x00\x00\x00" + header[20:header_size]) & 0xFFFFFFFF
+    if computed != stored_crc:
+        problems.append("GPT header CRC32 does not match.")
+    entries_lba, count, entry_size = struct.unpack_from("<QII", header, 72)
+    entries_crc = struct.unpack_from("<I", header, 88)[0]
+    if entry_size < 128 or entry_size > 4096 or entry_size % 8:
+        return {"sector_bytes": sector, "valid": False, "problems": problems + ["GPT entry size is invalid."], "partitions": []}
+    truncated = count > MAX_GPT_ENTRIES
+    table = _read_at(stream, entries_lba * sector, min(count, MAX_GPT_ENTRIES) * entry_size, total)
+    if not truncated and (zlib.crc32(table) & 0xFFFFFFFF) != entries_crc:
+        problems.append("GPT partition entry array CRC32 does not match.")
+    partitions = []
+    for index in range(len(table) // entry_size):
+        _check_cancel(cancel)
+        entry = table[index * entry_size:(index + 1) * entry_size]
+        if entry[:16] == b"\x00" * 16:
+            continue
+        type_guid = str(uuid.UUID(bytes_le=bytes(entry[:16])))
+        first, last, attributes = struct.unpack_from("<QQQ", entry, 32)
+        name = entry[56:128].decode("utf-16-le", "replace").split("\x00", 1)[0]
+        partitions.append({"index": index + 1, "type_guid": type_guid, "type": GPT_TYPES.get(type_guid, "Unknown"),
+                           "unique_guid": str(uuid.UUID(bytes_le=bytes(entry[16:32]))), "name": _clean(name, 72),
+                           "first_lba": first, "last_lba": last, "start_offset": first * sector,
+                           "size_bytes": max(0, last - first + 1) * sector, "attributes": f"0x{attributes:016x}",
+                           "beyond_image_end": (last + 1) * sector > total})
+    disk_guid = str(uuid.UUID(bytes_le=bytes(header[56:72])))
+    backup_lba = struct.unpack_from("<Q", header, 32)[0]
+    return {"sector_bytes": sector, "valid": not problems, "problems": problems, "disk_guid": disk_guid,
+            "backup_header_lba": backup_lba, "backup_header_within_image": (backup_lba + 1) * sector <= total,
+            "entries_declared": count, "entries_truncated": truncated, "partitions": partitions}
+
+
+def _parse_mbr(stream, mbr: bytes, total: int, cancel) -> list[dict]:
+    partitions = []
+    for slot in range(4):
+        entry = mbr[446 + slot * 16:462 + slot * 16]
+        kind = entry[4]
+        start, sectors = struct.unpack_from("<II", entry, 8)
+        if kind == 0 or sectors == 0:
+            continue
+        partitions.append({"slot": slot + 1, "bootable": entry[0] == 0x80, "type_id": f"0x{kind:02X}",
+                           "type": MBR_TYPES.get(kind, "Unknown"), "first_lba": start, "sectors": sectors,
+                           "start_offset": start * 512, "size_bytes": sectors * 512,
+                           "beyond_image_end": (start + sectors) * 512 > total, "logical": False})
+        if kind in EXTENDED_TYPES:
+            base, current, visited = start, start, set()
+            while current and len(visited) < MAX_LOGICAL_PARTITIONS:
+                _check_cancel(cancel)
+                if current in visited:
+                    break
+                visited.add(current)
+                ebr = _read_at(stream, current * 512, 512, total)
+                if len(ebr) < 512 or ebr[510:512] != b"\x55\xaa":
+                    break
+                logical = ebr[446:462]
+                l_start, l_sectors = struct.unpack_from("<II", logical, 8)
+                if logical[4] and l_sectors:
+                    absolute = current + l_start
+                    partitions.append({"slot": f"logical {len(visited)}", "bootable": logical[0] == 0x80,
+                                       "type_id": f"0x{logical[4]:02X}", "type": MBR_TYPES.get(logical[4], "Unknown"),
+                                       "first_lba": absolute, "sectors": l_sectors, "start_offset": absolute * 512,
+                                       "size_bytes": l_sectors * 512,
+                                       "beyond_image_end": (absolute + l_sectors) * 512 > total, "logical": True})
+                link = ebr[462:478]
+                current = base + struct.unpack_from("<I", link, 8)[0] if link[4] in EXTENDED_TYPES else 0
+    return partitions
+
+
+def analyze_disk_image(path: str, cancel: threading.Event | None = None) -> dict:
+    """Parse MBR/GPT layouts and filesystem headers of a raw image; never mount it."""
+    _check_cancel(cancel)
+    with _open_regular(path, MAX_IMAGE_BYTES) as (source, stream, before):
+        total = before.st_size
+        head = _read_at(stream, 0, FS_PROBE_BYTES, total)
+        container = next((name for magic, name in CONTAINER_SIGNATURES if head.startswith(magic)), None)
+        if container is None and total >= 512 and _read_at(stream, total - 512, 8, total) == b"conectix":
+            container = "Microsoft VHD (fixed)"
+        result = _identity(source, before)
+        result.update({"operation": "disk_image", "image_format": container or "raw (assumed)",
+                       "partition_scheme": "none detected", "partitions": [], "gpt": None, "mbr_signature": False,
+                       "filesystems": []})
+        if container:
+            result["note"] = (f"{container} is a container format. Convert it to a raw image with a validated tool "
+                              "(for example ewfexport or qemu-img) and analyze the raw copy.")
+        else:
+            result["mbr_signature"] = head[510:512] == b"\x55\xaa"
+            gpt = None
+            for sector in (512, 4096):
+                gpt = _parse_gpt(stream, total, sector, cancel)
+                if gpt is not None:
+                    break
+            if gpt is not None:
+                result.update(partition_scheme="GPT", gpt=gpt, partitions=gpt["partitions"])
+            elif result["mbr_signature"]:
+                partitions = _parse_mbr(stream, head[:512], total, cancel)
+                if partitions and not _probe_filesystem(head):
+                    result.update(partition_scheme="MBR", partitions=partitions)
+            offsets = [("whole image", 0)] if result["partition_scheme"] == "none detected" else []
+            offsets += [(f"partition {p.get('index', p.get('slot'))}", p["start_offset"])
+                        for p in result["partitions"]
+                        if not (p.get("type_id") and int(p["type_id"], 16) in EXTENDED_TYPES and not p["logical"])]
+            for label, offset in offsets[:MAX_FILESYSTEM_PROBES]:
+                _check_cancel(cancel)
+                found = _probe_filesystem(_read_at(stream, offset, FS_PROBE_BYTES, total))
+                result["filesystems"].append({"location": label, "offset": offset,
+                                              **(found or {"filesystem": "not recognized"})})
+            result["filesystem_probes_truncated"] = len(offsets) > MAX_FILESYSTEM_PROBES
+        _check_cancel(cancel)
+        _verify_unchanged(source, stream, before)
+    result["limitations"] = [
+        "Only partition tables and filesystem headers were read; files inside filesystems are not enumerated.",
+        "To review file-level activity, mount a verified copy read-only (ro,noexec,nodev,nosuid) and run Timeline.",
+        "Header timestamps are values recorded by the filesystem and can be wrong or manipulated.",
+    ]
+    return result
+
+
+# --------------------------------------------------------------------------- memory images
+
+def _memory_format(stream, head: bytes, total: int, cancel) -> dict:
+    if head[:4] == b"EMiL":
+        ranges, offset, covered = [], 0, 0
+        while offset + 32 <= total and len(ranges) < MAX_LIME_RANGES:
+            _check_cancel(cancel)
+            header = _read_at(stream, offset, 32, total)
+            if len(header) < 32 or header[:4] != b"EMiL":
+                break
+            version, start, end = struct.unpack_from("<IQQ", header, 4)
+            if end < start:
+                return {"format": "LiME", "valid": False, "problem": f"Invalid range at offset {offset}."}
+            length = end - start + 1
+            ranges.append({"physical_start": f"0x{start:x}", "physical_end": f"0x{end:x}", "file_offset": offset + 32})
+            covered += length
+            offset += 32 + length
+        return {"format": "LiME", "version": version if ranges else None, "ranges": ranges[:64],
+                "range_count": len(ranges), "ranges_truncated": len(ranges) >= MAX_LIME_RANGES,
+                "physical_bytes_described": covered, "valid": offset == total}
+    if head[:4] == b"\x7fELF" and len(head) >= 64:
+        order = "<" if head[5] == 1 else ">"
+        e_type = struct.unpack_from(order + "H", head, 16)[0]
+        if head[4] == 2:
+            phoff = struct.unpack_from(order + "Q", head, 32)[0]
+            phentsize, phnum = struct.unpack_from(order + "HH", head, 54)
+        else:
+            phoff = struct.unpack_from(order + "I", head, 28)[0]
+            phentsize, phnum = struct.unpack_from(order + "HH", head, 42)
+        loads = notes = 0
+        if phentsize >= 8 and phnum * phentsize <= 4 * 1024 * 1024:
+            table = _read_at(stream, phoff, phnum * phentsize, total)
+            for index in range(len(table) // phentsize):
+                kind = struct.unpack_from(order + "I", table, index * phentsize)[0]
+                loads += kind == 1
+                notes += kind == 4
+        return {"format": "ELF core dump" if e_type == 4 else "ELF (not a core dump)", "class": "64-bit" if head[4] == 2 else "32-bit",
+                "byte_order": "little" if order == "<" else "big", "pt_load_segments": loads, "pt_note_segments": notes}
+    if head[:8] in (b"PAGEDU64", b"PAGEDUMP"):
+        return {"format": "Windows crash dump", "architecture": "64-bit" if head[:8] == b"PAGEDU64" else "32-bit"}
+    if head[:4] in (b"hibr", b"HIBR", b"wake", b"WAKE", b"RSTR"):
+        return {"format": "Windows hibernation file", "note": "Compressed; requires a dedicated memory framework."}
+    if len(head) >= 4 and struct.unpack_from("<I", head, 0)[0] in (0xBED2BED0, 0xBAD1BAD1, 0xBED2BED2, 0xBED3BED3):
+        return {"format": "VMware suspend/snapshot state candidate"}
+    return {"format": "raw or unknown", "note": "No container header recognized; treated as raw physical memory."}
+
+
+class _IndicatorSet:
+    def __init__(self):
+        self.values: dict[str, dict] = {}
+        self.omitted = 0
+
+    def add(self, value: str, offset: int, **extra) -> None:
+        entry = self.values.get(value)
+        if entry is not None:
+            entry["count"] += 1
+        elif len(self.values) < MAX_INDICATORS_PER_TYPE:
+            self.values[value] = {"value": value, "first_offset": offset, "count": 1, **extra}
+        else:
+            self.omitted += 1
+
+    def export(self) -> dict:
+        items = sorted(self.values.values(), key=lambda item: (-item["count"], item["first_offset"]))
+        return {"unique": len(self.values), "omitted_occurrences": self.omitted, "items": items}
+
+
+def _redact_url(raw: str) -> str:
+    """Drop fragments, queries and userinfo, which commonly carry secrets."""
+    base = raw.split("#", 1)[0]
+    if "?" in base:
+        base = base.split("?", 1)[0] + "?[query redacted]"
+    scheme, _, rest = base.partition("://")
+    authority, slash, path = rest.partition("/")
+    if "@" in authority:
+        authority = "[credentials redacted]@" + authority.rsplit("@", 1)[1]
+    return _clean(f"{scheme}://{authority}{slash}{path}", 300)
+
+
+def analyze_memory_image(path: str, cancel: threading.Event | None = None) -> dict:
+    """Identify a memory image format and extract bounded indicator candidates."""
+    _check_cancel(cancel)
+    with _open_regular(path, MAX_EVIDENCE_BYTES) as (source, stream, before):
+        total = before.st_size
+        head = _read_at(stream, 0, 4096, total)
+        image = _memory_format(stream, head, total, cancel)
+        sets = {name: _IndicatorSet() for name in ("urls", "ipv4", "emails")}
+        keywords: Counter[str] = Counter()
+        keyword_offsets: dict[str, int] = {}
+        key_markers: list[int] = []
+        scan_limit = min(total, MAX_MEMORY_SCAN_BYTES)
+        stream.seek(0)
+        position, carry, owned_from = 0, b"", 0
+        while position < scan_limit:
+            _check_cancel(cancel)
+            chunk = stream.read(min(CHUNK_BYTES * 4, scan_limit - position))
+            if not chunk:
+                raise RuntimeError("Memory image shrank during analysis; result discarded.")
+            buffer = carry + chunk
+            base = position - len(carry)
+            position += len(chunk)
+            # Each buffer owns matches whose anchor lies in [owned_from, owned_to). The
+            # overlap lets matches that start before owned_to finish inside this buffer,
+            # and the extra context lets backward reads see bytes before owned_from.
+            owned_to = position if position >= scan_limit else max(owned_from, position - SCAN_OVERLAP)
+            low_start, low_end = owned_from - base, owned_to - base
+
+            def anchors(pattern, data=buffer):
+                for match in pattern.finditer(data, low_start):
+                    if match.start() >= low_end:
+                        break
+                    yield match
+
+            for match in anchors(_URL):
+                sets["urls"].add(_redact_url(match.group().decode("ascii")), base + match.start(), encoding="ascii")
+            for match in anchors(_URL_UTF16):
+                sets["urls"].add(_redact_url(match.group().decode("utf-16-le")), base + match.start(), encoding="utf-16le")
+            for match in anchors(_IPV4_TAIL):
+                first = match.start()
+                while first > 0 and match.start() - first < 3 and buffer[first - 1] in _DIGITS:
+                    first -= 1
+                if first == match.start() or (first > 0 and (buffer[first - 1] in _DIGITS or buffer[first - 1] == 0x2E)):
+                    continue
+                try:
+                    address = ipaddress.IPv4Address(buffer[first:match.end()].decode("ascii"))
+                except ValueError:
+                    continue
+                if address.is_unspecified:
+                    continue
+                scope = ("loopback" if address.is_loopback else "private" if address.is_private else
+                         "multicast" if address.is_multicast else "reserved" if address.is_reserved else "public")
+                sets["ipv4"].add(str(address), base + first, scope=scope)
+            for match in anchors(_EMAIL_DOMAIN):
+                first = match.start()
+                while first > 0 and match.start() - first < 64 and buffer[first - 1] in _EMAIL_LOCAL:
+                    first -= 1
+                if first == match.start() or (first > 0 and buffer[first - 1] in _EMAIL_BLOCKERS):
+                    continue
+                address = buffer[first:match.end()].decode("ascii").lower()
+                sets["emails"].add(_clean(address, 254), base + first)
+            lowered = buffer.lower()
+            for name, patterns in MEMORY_KEYWORDS.items():
+                for pattern in patterns:
+                    for match in anchors(pattern, lowered):
+                        if match.start() > 0 and lowered[match.start() - 1] in _WORD and name != "bash_dev_tcp":
+                            continue
+                        keywords[name] += 1
+                        keyword_offsets[name] = min(keyword_offsets.get(name, base + match.start()), base + match.start())
+            for match in anchors(_PRIVATE_KEY):
+                if len(key_markers) < 50:
+                    key_markers.append(base + match.start())
+            owned_from = owned_to
+            carry = buffer[max(0, owned_to - base - SCAN_CONTEXT):]
+        _check_cancel(cancel)
+        _verify_unchanged(source, stream, before)
+    result = _identity(source, before)
+    result.update({
+        "operation": "memory_image", "image": image, "bytes_scanned": scan_limit,
+        "scan_truncated": total > scan_limit, "indicators": {name: item.export() for name, item in sets.items()},
+        "review_signals": [{"signal": name, "count": keywords[name], "first_offset": keyword_offsets[name]}
+                           for name in sorted(keywords)],
+        "private_key_markers": {"offsets": key_markers,
+                                "note": "Only offsets are recorded; key material is never copied into results."},
+        "limitations": [
+            "This is a byte-level indicator scan, not structure-aware memory analysis: no processes, "
+            "network connections, handles or kernel objects are reconstructed.",
+            "Use a dedicated framework such as Volatility 3 on a verified copy for process-level analysis.",
+            "Indicators are candidates: IPv4 matches include version numbers and stale freed memory.",
+            "URL queries, fragments and embedded credentials are redacted in results.",
+            f"Only the first {MAX_MEMORY_SCAN_BYTES:,} bytes are scanned.",
+        ],
+    })
+    return result
+
+
+# --------------------------------------------------------------------------- metadata
+
+_EXIF_TYPES = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 7: 1, 9: 4, 10: 8}
+_EXIF_TAGS = {
+    0x010E: "image_description", 0x010F: "camera_make", 0x0110: "camera_model", 0x0131: "software",
+    0x0132: "modified", 0x013B: "artist", 0x8298: "copyright", 0x9003: "date_time_original",
+    0x9004: "date_time_digitized", 0x9010: "offset_time", 0x9011: "offset_time_original",
+    0xA420: "image_unique_id", 0xA431: "body_serial_number", 0xA434: "lens_model",
+}
+_GPS_TAGS = {1: "lat_ref", 2: "lat", 3: "lon_ref", 4: "lon", 6: "altitude", 7: "time", 0x1D: "date"}
+
+
+def _parse_tiff(data: bytes) -> dict:
+    if len(data) < 8 or data[:2] not in (b"II", b"MM"):
+        return {}
+    order = "<" if data[:2] == b"II" else ">"
+    if struct.unpack_from(order + "H", data, 2)[0] != 42:
+        return {}
+    found: dict = {}
+    gps: dict = {}
+    visited: set[int] = set()
+
+    def value(kind, count, raw):
+        if kind == 2:
+            return _clean(raw.split(b"\x00", 1)[0].decode("utf-8", "replace").strip(), 120)
+        if kind == 3:
+            return [struct.unpack_from(order + "H", raw, i * 2)[0] for i in range(min(count, 8))]
+        if kind in (4, 9):
+            return [struct.unpack_from(order + ("I" if kind == 4 else "i"), raw, i * 4)[0] for i in range(min(count, 8))]
+        if kind in (5, 10):
+            fmt = order + ("II" if kind == 5 else "ii")
+            pairs = [struct.unpack_from(fmt, raw, i * 8) for i in range(min(count, 8))]
+            return [numerator / denominator if denominator else None for numerator, denominator in pairs]
+        if kind == 1:
+            return list(raw[:8])
+        return None
+
+    def walk(offset, tags, target):
+        if offset in visited or not 8 <= offset <= len(data) - 2 or len(visited) > 16:
+            return
+        visited.add(offset)
+        count = struct.unpack_from(order + "H", data, offset)[0]
+        for index in range(min(count, 512)):
+            entry = offset + 2 + index * 12
+            if entry + 12 > len(data):
+                break
+            tag, kind, number, inline = struct.unpack_from(order + "HHI", data, entry) + (entry + 8,)
+            size = _EXIF_TYPES.get(kind, 0) * number
+            if not size or size > 65536:
+                continue
+            start = inline if size <= 4 else struct.unpack_from(order + "I", data, inline)[0]
+            if start + size > len(data):
+                continue
+            raw = data[start:start + size]
+            if target is found and tag in (0x8769, 0x8825):
+                pointer = value(4 if kind == 4 else kind, 1, raw)
+                if pointer:
+                    walk(pointer[0], _EXIF_TAGS if tag == 0x8769 else _GPS_TAGS, found if tag == 0x8769 else gps)
+            elif tag in tags:
+                target[tags[tag]] = value(kind, number, raw)
+
+    walk(struct.unpack_from(order + "I", data, 4)[0], _EXIF_TAGS, found)
+    coordinates = (gps.get("lat"), gps.get("lon"))
+    if all(isinstance(axis, list) and len(axis) == 3 and all(isinstance(part, float) for part in axis)
+           for axis in coordinates):
+        latitude = gps["lat"][0] + gps["lat"][1] / 60 + gps["lat"][2] / 3600
+        longitude = gps["lon"][0] + gps["lon"][1] / 60 + gps["lon"][2] / 3600
+        found["gps"] = {"latitude": round(-latitude if gps.get("lat_ref") == "S" else latitude, 6),
+                        "longitude": round(-longitude if gps.get("lon_ref") == "W" else longitude, 6),
+                        "gps_date": gps.get("date")}
+    return found
+
+
+def _jpeg_metadata(head: bytes) -> dict:
+    result: dict = {}
+    position = 2
+    while position + 4 <= len(head):
+        if head[position] != 0xFF:
+            break
+        marker = head[position + 1]
+        if marker == 0xFF:
+            position += 1
+            continue
+        if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+            position += 2
+            continue
+        if marker in (0xDA, 0xD9):
+            break
+        length = struct.unpack_from(">H", head, position + 2)[0]
+        segment = head[position + 4:position + 2 + length]
+        if marker == 0xE1 and segment.startswith(b"Exif\x00\x00"):
+            result.update(_parse_tiff(segment[6:]))
+        elif marker == 0xFE:
+            result["comment"] = _clean(segment.decode("utf-8", "replace"))
+        position += 2 + length
+    return result
+
+
+def _png_metadata(stream, total: int) -> dict:
+    stream.seek(8)
+    text, result, read = [], {}, 8
+    for _ in range(4096):
+        header = stream.read(8)
+        if len(header) < 8 or read > 8 * 1024 * 1024:
+            break
+        length, kind = struct.unpack(">I4s", header)
+        read += 12 + length
+        if read > total:
+            break
+        if kind in (b"tEXt", b"zTXt", b"iTXt", b"tIME", b"eXIf") and length <= 1024 * 1024:
+            data = stream.read(length)
+            stream.seek(4, os.SEEK_CUR)
+            if kind == b"tIME" and length == 7:
+                year, month, day, hour, minute, second = struct.unpack(">HBBBBB", data)
+                result["png_modified_utc"] = f"{year:04d}-{month:02d}-{day:02d}T{hour:02d}:{minute:02d}:{second:02d}+00:00"
+            elif kind == b"eXIf":
+                result.update(_parse_tiff(data))
+            elif len(text) < 64 and b"\x00" in data:
+                key, body = data.split(b"\x00", 1)
+                try:
+                    if kind == b"zTXt":
+                        body = zlib.decompressobj().decompress(body[1:], 65536)
+                    elif kind == b"iTXt":
+                        compressed, rest = body[0], body[2:]
+                        body = rest.split(b"\x00", 2)[-1]
+                        if compressed:
+                            body = zlib.decompressobj().decompress(body, 65536)
+                except (zlib.error, IndexError):
+                    continue
+                encoding = "utf-8" if kind == b"iTXt" else "latin-1"
+                text.append({"key": _clean(key.decode("latin-1"), 79), "value": _clean(body.decode(encoding, "replace"), 1000)})
+        else:
+            stream.seek(length + 4, os.SEEK_CUR)
+        if kind == b"IEND":
+            break
+    if text:
+        result["text_chunks"] = text
+    return result
+
+
+def _pdf_string(data: bytes, start: int) -> str | None:
+    while start < len(data) and data[start] in b" \t\r\n":
+        start += 1
+    if start >= len(data):
+        return None
+    if data[start:start + 1] == b"(":
+        depth, out, index = 1, bytearray(), start + 1
+        while index < len(data) and len(out) < 1024:
+            byte = data[index]
+            if byte == 0x5C and index + 1 < len(data):
+                nxt = data[index + 1]
+                mapping = {0x6E: 10, 0x72: 13, 0x74: 9, 0x62: 8, 0x66: 12}
+                if nxt in mapping:
+                    out.append(mapping[nxt])
+                    index += 2
+                elif 0x30 <= nxt <= 0x37:
+                    digits = re.match(rb"[0-7]{1,3}", data[index + 1:index + 4]).group()
+                    out.append(int(digits, 8) & 0xFF)
+                    index += 1 + len(digits)
+                else:
+                    out.append(nxt)
+                    index += 2
+                continue
+            if byte == 0x28:
+                depth += 1
+            elif byte == 0x29:
+                depth -= 1
+                if depth == 0:
+                    break
+            out.append(byte)
+            index += 1
+        raw = bytes(out)
+    elif data[start:start + 1] == b"<" and data[start:start + 2] != b"<<":
+        end = data.find(b">", start)
+        if end < 0:
+            return None
+        digits = re.sub(rb"\s", b"", data[start + 1:end])[:2048]
+        try:
+            raw = bytes.fromhex((digits + b"0" * (len(digits) % 2)).decode("ascii"))
+        except ValueError:
+            return None
+    else:
+        return None
+    decoded = raw[2:].decode("utf-16-be", "replace") if raw.startswith(b"\xfe\xff") else raw.decode("latin-1")
+    return _clean(decoded)
+
+
+_PDF_KEYS = ("Title", "Author", "Subject", "Keywords", "Creator", "Producer", "CreationDate", "ModDate")
+_PDF_SIGNALS = ("JavaScript", "JS", "OpenAction", "AA", "Launch", "EmbeddedFile", "URI", "AcroForm", "XFA", "ObjStm", "Encrypt")
+
+
+def _pdf_metadata(regions: list[bytes]) -> dict:
+    info = {}
+    for key in _PDF_KEYS:
+        pattern = re.compile(rb"/" + key.encode() + rb"(?![A-Za-z0-9])")
+        for region in reversed(regions):
+            hits = list(pattern.finditer(region))
+            if hits:
+                value = _pdf_string(region, hits[-1].end())
+                if value is not None:
+                    info[key.lower()] = value
+                    break
+    signals = {}
+    for name in _PDF_SIGNALS:
+        pattern = re.compile(rb"/" + name.encode() + rb"(?![A-Za-z0-9])")
+        count = sum(len(pattern.findall(region)) for region in regions)
+        if count:
+            signals[name] = count
+    return {"pdf_info": info, "pdf_signals": signals,
+            "pdf_note": "Info dictionary values from the latest uncompressed occurrence; values inside compressed object "
+                        "streams and XMP packets are not decoded. Signals are name counts in examined regions only."}
+
+
+def _xml_fields(data: bytes) -> dict:
+    if len(data) > MAX_XML_BYTES or re.search(rb"<!(?:DOCTYPE|ENTITY)", data, re.IGNORECASE):
+        return {"_rejected": "XML is oversized or declares a DTD/entity; not parsed."}
+    try:
+        root = ElementTree.fromstring(data)
+    except ElementTree.ParseError:
+        return {"_rejected": "XML is malformed."}
+    fields = {}
+    for element in root.iter():
+        name = element.tag.rsplit("}", 1)[-1]
+        if element.text and element.text.strip() and len(fields) < 40 and name not in fields:
+            fields[name] = _clean(element.text.strip(), 200)
+    return fields
+
+
+def _zip_metadata(stream) -> dict:
+    result: dict = {}
+    try:
+        with zipfile.ZipFile(stream) as archive:
+            entries = archive.infolist()
+            result["zip_entries"] = len(entries)
+            if len(entries) > MAX_ZIP_ENTRIES:
+                result["zip_note"] = "Too many entries; document properties were not parsed."
+                return result
+            names = {entry.filename: entry for entry in entries}
+            result["zip_encrypted_entries"] = sum(bool(entry.flag_bits & 0x1) for entry in entries)
+            signals = {}
+            if any(name.endswith("vbaProject.bin") for name in names):
+                signals["vba_macro_project"] = True
+            embedded = sum("/embeddings/" in name or "oleObject" in name for name in names)
+            if embedded:
+                signals["embedded_objects"] = embedded
+            if any("externalLink" in name for name in names):
+                signals["external_links"] = True
+            if signals:
+                result["document_signals"] = signals
+            for member, label in (("docProps/core.xml", "core_properties"), ("docProps/app.xml", "app_properties"),
+                                  ("meta.xml", "odf_meta")):
+                entry = names.get(member)
+                if entry is None or entry.flag_bits & 0x1:
+                    continue
+                if entry.file_size > MAX_XML_BYTES:
+                    result[label] = {"_rejected": "Declared size exceeds the XML limit."}
+                    continue
+                with archive.open(entry) as member_stream:
+                    result[label] = _xml_fields(member_stream.read(MAX_XML_BYTES + 1))
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, NotImplementedError, RuntimeError, EOFError, zlib.error,
+            ValueError, struct.error) as exc:
+        result["zip_error"] = _clean(f"{type(exc).__name__}: {exc}")
+    return result
+
+
+def extract_metadata(path: str, cancel: threading.Event | None = None) -> dict:
+    """Hash a file and extract filesystem and embedded document/image metadata."""
+    _check_cancel(cancel)
+    with _open_regular(path, MAX_METADATA_FILE_BYTES) as (source, stream, before):
+        sha256, _ = _hash_stream(stream, before.st_size, cancel)
+        head = _read_at(stream, 0, 1024 * 1024, before.st_size)
+        kind = detect_type(head)
+        if head[:4] in (b"II*\x00", b"MM\x00*"):
+            kind = "TIFF"
+        embedded: dict = {}
+        if kind == "JPEG":
+            embedded = _jpeg_metadata(head)
+        elif kind == "TIFF":
+            embedded = _parse_tiff(head)
+        elif kind == "PNG":
+            embedded = _png_metadata(stream, before.st_size)
+        elif kind == "PDF":
+            regions = [head]
+            if before.st_size > len(head):
+                regions.append(_read_at(stream, max(len(head), before.st_size - 1024 * 1024), 1024 * 1024, before.st_size))
+            embedded = _pdf_metadata(regions)
+        elif kind == "ZIP container":
+            stream.seek(0)
+            embedded = _zip_metadata(stream)
+        _check_cancel(cancel)
+        _verify_unchanged(source, stream, before)
+    filesystem = {"mode": stat.filemode(before.st_mode), "inode": before.st_ino, "links": before.st_nlink,
+                  "modified_utc": _iso_ns(before.st_mtime_ns), "accessed_utc": _iso_ns(before.st_atime_ns)}
+    if os.name == "posix":
+        filesystem.update(uid=before.st_uid, gid=before.st_gid, metadata_changed_utc=_iso_ns(before.st_ctime_ns))
+    birth = getattr(before, "st_birthtime_ns", None)
+    if birth:
+        filesystem["created_utc"] = _iso_ns(birth)
+    result = _identity(source, before)
+    result.update({"operation": "metadata", "sha256": sha256, "detected_type": kind,
+                   "filesystem_metadata": filesystem, "embedded_metadata": embedded,
+                   "limitations": ["Embedded metadata is author-controlled and trivially edited; corroborate it with "
+                                   "independent sources.",
+                                   "EXIF/PDF times often lack a timezone; they are reported as recorded.",
+                                   "Filesystem times describe this copy, which may differ from the original medium."]})
+    return result
+
+
+# --------------------------------------------------------------------------- timeline
+
+def build_timeline(path: str, cancel: threading.Event | None = None) -> dict:
+    """Build a MACB timeline from directory metadata without opening any file."""
+    _check_cancel(cancel)
+    if not isinstance(path, str) or not path or "\x00" in path:
+        raise ValueError("Choose a valid evidence directory.")
+    root = Path(os.path.abspath(os.path.expanduser(path)))
+    info = root.lstat()
+    if _is_link(info) or not stat.S_ISDIR(info.st_mode):
+        raise ValueError("Choose an ordinary directory, not a symbolic link or junction.")
+    if any(_is_link(parent.lstat()) for parent in root.parents):
+        raise ValueError("Evidence directory parents cannot be symbolic links or junctions.")
+    rows: list[dict] = []
+    skipped: Counter[str] = Counter()
+    state = {"entries": 0, "truncated": False}
+
+    def record(relative: str, entry: os.stat_result) -> None:
+        stamps: dict[int, list[str]] = {}
+        stamps.setdefault(entry.st_mtime_ns, []).append("M")
+        stamps.setdefault(entry.st_atime_ns, []).append("A")
+        if os.name == "posix":
+            stamps.setdefault(entry.st_ctime_ns, []).append("C")
+        birth = getattr(entry, "st_birthtime_ns", None)
+        if birth:
+            stamps.setdefault(birth, []).append("B")
+        kind = "directory" if stat.S_ISDIR(entry.st_mode) else "file" if stat.S_ISREG(entry.st_mode) else "other"
+        for nanoseconds, flags in stamps.items():
+            iso = _iso_ns(nanoseconds)
+            if iso is None:
+                continue
+            macb = "".join(flag if flag in flags else "." for flag in "MACB")
+            rows.append({"time": iso, "macb": macb, "path": _clean(relative, 512), "kind": kind,
+                         "size_bytes": entry.st_size if kind == "file" else None})
+
+    def visit(directory: Path, relative: str, depth: int, descriptor: int | None) -> None:
+        _check_cancel(cancel)
+        with os.scandir(descriptor if descriptor is not None else directory) as entries:
+            for entry in entries:
+                _check_cancel(cancel)
+                if state["entries"] >= MAX_TIMELINE_ENTRIES:
+                    state["truncated"] = True
+                    return
+                child = directory / entry.name
+                try:
+                    entry_info = entry.stat(follow_symlinks=False) if descriptor is not None else child.lstat()
+                except OSError:
+                    skipped["unreadable_entries"] += 1
+                    continue
+                if _is_link(entry_info):
+                    skipped["links_or_junctions"] += 1
+                    continue
+                state["entries"] += 1
+                item = f"{relative}/{entry.name}" if relative else entry.name
+                record(item, entry_info)
+                if not stat.S_ISDIR(entry_info.st_mode):
+                    continue
+                if depth >= MAX_TIMELINE_DEPTH:
+                    skipped["depth_limit_directories"] += 1
+                    state["truncated"] = True
+                    continue
+                child_fd = None
+                try:
+                    if descriptor is not None:
+                        child_fd = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=descriptor)
+                        opened = os.fstat(child_fd)
+                    else:
+                        opened = child.lstat()
+                    if (opened.st_dev, opened.st_ino) != (entry_info.st_dev, entry_info.st_ino) or _is_link(opened):
+                        skipped["changed_directories"] += 1
+                        continue
+                    visit(child, item, depth + 1, child_fd)
+                except OSError:
+                    skipped["unreadable_directories"] += 1
+                finally:
+                    if child_fd is not None:
+                        os.close(child_fd)
+
+    root_fd = None
+    try:
+        if _DIRECTORY_FDS:
+            root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            opened = os.fstat(root_fd)
+            if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                raise RuntimeError("Evidence directory changed before analysis; select it again.")
+        visit(root, "", 0, root_fd)
+    finally:
+        if root_fd is not None:
+            os.close(root_fd)
+    rows.sort(key=lambda row: (row["time"], row["path"]))
+    by_day = Counter(row["time"][:10] for row in rows)
+    result = {"operation": "timeline", "source_path": _clean(str(root), 1024), "name": _clean(root.name, 255),
+              "entries_examined": state["entries"], "truncated": state["truncated"], "skipped": dict(skipped),
+              "event_rows": len(rows), "earliest_utc": rows[0]["time"] if rows else None,
+              "latest_utc": rows[-1]["time"] if rows else None,
+              "busiest_days": [{"date": day, "rows": count} for day, count in by_day.most_common(15)],
+              "timeline": rows,
+              "legend": "MACB: M=content modified, A=accessed, C=metadata changed (POSIX), B=created/birth where available.",
+              "limitations": ["Only filesystem metadata was read; file contents were not opened.",
+                              "Access times are often disabled or coarse (noatime/relatime) and listing directories "
+                              "can update them on writable mounts. Mount evidence read-only.",
+                              "Times of a copy reflect the copy operation unless the tool preserved them.",
+                              f"At most {MAX_TIMELINE_ENTRIES:,} entries and {MAX_TIMELINE_DEPTH} directory levels."]}
+    _check_cancel(cancel)
+    return result
+
+
+# --------------------------------------------------------------------------- reporting
+
+def _cell(value: object, limit: int = 120) -> str:
+    text = "—" if value is None or value == "" else _clean(value, limit)
+    return text.replace("\\", "\\\\").replace("|", "\\|").replace("`", "\\`")
+
+
+_EXIF_TIME = re.compile(r"(\d{4}):(\d{2}):(\d{2}) (\d{2}):(\d{2}):(\d{2})\Z")
+_PDF_TIME = re.compile(r"D:(\d{4})(\d{2})?(\d{2})?(\d{2})?(\d{2})?(\d{2})?(?:(Z)|([+-])(\d{2})'?(\d{2})?'?)?\Z")
+
+
+def _normalize_time(value: object) -> tuple[str, bool] | None:
+    """Return a sortable ISO time and whether its zone is known (UTC if so)."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    exif = _EXIF_TIME.match(text)
+    if exif:
+        year, month, day, hour, minute, second = exif.groups()
+        return f"{year}-{month}-{day}T{hour}:{minute}:{second}", False
+    pdf = _PDF_TIME.match(text)
+    if pdf:
+        year, month, day, hour, minute, second, zulu, sign, off_h, off_m = pdf.groups()
+        try:
+            moment = datetime(int(year), int(month or 1), int(day or 1), int(hour or 0), int(minute or 0), int(second or 0))
+        except ValueError:
+            return text, False
+        if zulu or sign:
+            offset = timedelta(hours=int(off_h or 0), minutes=int(off_m or 0)) * (-1 if sign == "-" else 1)
+            return (moment.replace(tzinfo=timezone(offset))).astimezone(timezone.utc).isoformat(), True
+        return moment.isoformat(), False
+    try:
+        moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return text, False
+    if moment.tzinfo is None:
+        return moment.isoformat(), False
+    return moment.astimezone(timezone.utc).isoformat(), True
+
+
+def consolidated_timeline(records: list[dict], custody: list[dict]) -> list[dict]:
+    """Merge times recorded by lab results and custody events into one ordered list."""
+    events: list[dict] = []
+
+    def add(time: object, source: str, description: str, reference: str) -> None:
+        normalized = _normalize_time(time)
+        if normalized:
+            events.append({"time": normalized[0], "source": source, "description": _clean(description, 300),
+                           "reference": reference, "timezone_known": normalized[1]})
+
+    for record in records:
+        result, ref = record.get("result", {}), f"result #{record.get('id', '?')}"
+        module = record.get("module")
+        if module == "timeline":
+            for row in result.get("timeline", [])[:MAX_REPORT_TIMELINE_ROWS]:
+                add(row.get("time"), "filesystem", f"{row.get('macb')} {row.get('path')}", ref)
+        elif module == "disk_image":
+            for fs in result.get("filesystems", []):
+                for field, text in (("created_utc", "filesystem created"), ("last_mount_utc", "last mounted"),
+                                    ("last_write_utc", "last written"), ("last_check_utc", "last checked")):
+                    add(fs.get(field), "disk image", f"{fs.get('filesystem')} at {fs.get('location')} {text}", ref)
+        elif module == "metadata":
+            embedded = result.get("embedded_metadata", {})
+            for field, offset_field in (("date_time_original", "offset_time_original"),
+                                        ("date_time_digitized", None), ("modified", "offset_time")):
+                value, offset = embedded.get(field), embedded.get(offset_field) if offset_field else None
+                if isinstance(value, str) and isinstance(offset, str) and _EXIF_TIME.match(value.strip()) \
+                        and re.fullmatch(r"[+-]\d{2}:\d{2}", offset):
+                    value = value.strip().replace(":", "-", 2).replace(" ", "T") + offset
+                add(value, "embedded EXIF", f"{result.get('name')} {field}", ref)
+            for field in ("creationdate", "moddate"):
+                add(embedded.get("pdf_info", {}).get(field), "embedded PDF", f"{result.get('name')} {field}", ref)
+            for field in ("created", "modified", "lastPrinted", "creation-date", "date"):
+                for group in ("core_properties", "odf_meta"):
+                    add(embedded.get(group, {}).get(field), "document properties", f"{result.get('name')} {field}", ref)
+            add(embedded.get("png_modified_utc"), "embedded PNG", f"{result.get('name')} tIME", ref)
+        elif module == "evidence":
+            add(result.get("acquired_at") or result.get("verified_at"), "examination",
+                f"{result.get('operation')} of {result.get('name')} ({result.get('outcome', 'baseline')})", ref)
+    for event in custody:
+        add(event.get("created_at"), "custody", f"{event.get('action')} by {event.get('examiner')}: {event.get('evidence')}",
+            f"custody #{event.get('sequence')}")
+    events.sort(key=lambda item: item["time"])
+    return events
+
+
+def _evidence_register(records: list[dict]) -> list[dict]:
+    register: dict[str, dict] = {}
+    for record in sorted(records, key=lambda item: item.get("id", 0)):
+        result = record.get("result", {})
+        if record.get("module") != "evidence" or not isinstance(result.get("sha256"), str):
+            continue
+        key = result.get("expected_sha256") if result.get("operation") == "verification" else result["sha256"]
+        entry = register.setdefault(key, {"sha256": key, "name": result.get("name"), "size_bytes": result.get("size_bytes"),
+                                          "baseline_record": None, "verifications": []})
+        if result.get("operation") == "acquisition":
+            entry.update(name=result.get("name"), size_bytes=result.get("size_bytes"), baseline_record=record.get("id"),
+                         acquired_at=result.get("acquired_at"), source_path=result.get("source_path"))
+        else:
+            entry["verifications"].append({"record": record.get("id"), "outcome": result.get("outcome"),
+                                           "at": result.get("verified_at"), "actual_sha256": result.get("sha256")})
+    return list(register.values())
+
+
+def _finding_lines(record: dict) -> list[str]:
+    result, module = record.get("result", {}), record.get("module")
+    if module == "disk_image":
+        lines = [f"Format: {_cell(result.get('image_format'))}; scheme: {_cell(result.get('partition_scheme'))}; "
+                 f"partitions: {len(result.get('partitions', []))}"]
+        lines += [f"{_cell(fs.get('location'))}: {_cell(fs.get('filesystem'))}"
+                  + (f" (label {_cell(fs.get('volume_label'))})" if fs.get("volume_label") else "")
+                  for fs in result.get("filesystems", [])[:16]]
+        if result.get("gpt") and result["gpt"].get("problems"):
+            lines += [f"GPT problem: {_cell(problem)}" for problem in result["gpt"]["problems"]]
+        return lines
+    if module == "memory":
+        indicators = result.get("indicators", {})
+        lines = [f"Format: {_cell(result.get('image', {}).get('format'))}; scanned {result.get('bytes_scanned', 0):,} bytes"
+                 + (" (truncated)" if result.get("scan_truncated") else "")]
+        for name in ("urls", "ipv4", "emails"):
+            group = indicators.get(name, {})
+            top = ", ".join(_cell(item.get("value"), 80) for item in group.get("items", [])[:5])
+            lines.append(f"{name}: {group.get('unique', 0)} unique" + (f" — top: {top}" if top else ""))
+        lines += [f"Review signal {_cell(item['signal'])}: {item['count']} (first offset {item['first_offset']})"
+                  for item in result.get("review_signals", [])]
+        markers = result.get("private_key_markers", {}).get("offsets", [])
+        if markers:
+            lines.append(f"Private key markers at {len(markers)} offset(s); key material not copied.")
+        return lines
+    if module == "metadata":
+        embedded = result.get("embedded_metadata", {})
+        interesting = {key: value for key, value in embedded.items()
+                       if key in ("camera_make", "camera_model", "software", "artist", "date_time_original", "gps",
+                                  "pdf_info", "pdf_signals", "core_properties", "app_properties", "document_signals", "odf_meta")}
+        return [f"{_cell(result.get('name'))} ({_cell(result.get('detected_type'))}), SHA-256 `{result.get('sha256')}`"] + [
+            f"{key}: {_cell(json.dumps(value, ensure_ascii=False, sort_keys=True), 300)}" for key, value in interesting.items()]
+    if module == "timeline":
+        return [f"{result.get('entries_examined', 0)} entries, {result.get('event_rows', 0)} MACB rows, "
+                f"{_cell(result.get('earliest_utc'))} → {_cell(result.get('latest_utc'))}"
+                + (" (truncated)" if result.get("truncated") else ""),
+                "Busiest days: " + ", ".join(f"{_cell(day['date'])} ({day['rows']})" for day in result.get("busiest_days", [])[:5])]
+    return []
+
+
+def case_report(project: str, examiner: str, records: list[dict], custody: list[dict], chain: dict) -> str:
+    """Render a Markdown case report from saved results and the custody log."""
+    generated = datetime.now(timezone.utc).isoformat()
+    lab = [record for record in records if record.get("module") in LAB_MODULES[1:]]
+    drafts = [record for record in records if record.get("module") == "assistant"]
+    lines = [f"# Case report — {_cell(project, 100)}", "",
+             f"- Generated (UTC): {generated}",
+             f"- Examiner: {_cell(examiner, 100)}",
+             f"- Tool: NetworkLuki CyberLab {__version__} — Digital Forensics Intelligence Lab",
+             f"- Custody chain: {'VALID' if chain.get('valid') else 'INVALID — see problems below'} "
+             f"({chain.get('events', 0)} events)",
+             f"- Custody head hash: `{chain.get('head_hash') or 'none'}`", "",
+             "> Record the custody head hash outside this computer (for example in a signed case note). "
+             "Anyone with write access to the local database can rebuild the chain; the external copy is what makes "
+             "later tampering detectable.", "",
+             "## 1. Evidence register", ""]
+    register = _evidence_register(records)
+    if register:
+        lines += ["| Evidence | Size (bytes) | SHA-256 baseline | Baseline record | Verifications |",
+                  "| --- | ---: | --- | --- | --- |"]
+        for item in register:
+            checks = "; ".join(f"#{check['record']} {check['outcome']}" for check in item["verifications"]) or "none"
+            lines.append(f"| {_cell(item.get('name'))} | {item.get('size_bytes') if item.get('size_bytes') is not None else '—'} | "
+                         f"`{item['sha256']}` | {('#' + str(item['baseline_record'])) if item['baseline_record'] else 'not recorded'} | {_cell(checks)} |")
+        if any(check["outcome"] == "mismatch" for item in register for check in item["verifications"]):
+            lines += ["", "**WARNING: at least one verification did not match its baseline.**"]
+    else:
+        lines.append("No evidence baseline has been recorded for this case.")
+    lines += ["", "## 2. Analyses", ""]
+    if not lab:
+        lines += ["No disk, memory, metadata or timeline analysis has been saved.", ""]
+    for record in sorted(lab, key=lambda item: item.get("id", 0)):
+        lines += [f"### Result #{record.get('id')} — {_cell(record.get('module'))} — {_cell(record.get('created_at'))}",
+                  f"Source: `{_cell(record.get('result', {}).get('source_path'), 300)}`", ""]
+        lines += [f"- {line}" for line in _finding_lines(record)] + [""]
+    lines += ["## 3. Reconstructed timeline", "",
+              "Times marked * were recorded without a timezone and are shown as found.", ""]
+    events = consolidated_timeline(records, custody)
+    if events:
+        lines += ["| Time | Source | Event | Reference |", "| --- | --- | --- | --- |"]
+        for event in events[:MAX_REPORT_TIMELINE_ROWS]:
+            lines.append(f"| {_cell(event['time'], 40)}{'' if event['timezone_known'] else ' *'} | {_cell(event['source'])} | "
+                         f"{_cell(event['description'], 200)} | {_cell(event['reference'])} |")
+        if len(events) > MAX_REPORT_TIMELINE_ROWS:
+            lines.append(f"\n{len(events) - MAX_REPORT_TIMELINE_ROWS} later rows omitted; see the saved results.")
+    else:
+        lines.append("No timestamped events are available.")
+    lines += ["", "## 4. Chain of custody", ""]
+    if custody:
+        lines += ["| # | Time (UTC) | Action | Examiner | Evidence | SHA-256 | Note | Entry hash |",
+                  "| ---: | --- | --- | --- | --- | --- | --- | --- |"]
+        for event in custody:
+            lines.append(f"| {event['sequence']} | {_cell(event['created_at'], 40)} | {_cell(event['action'])} | "
+                         f"{_cell(event['examiner'])} | {_cell(event['evidence'], 160)} | "
+                         f"{('`' + event['evidence_sha256'] + '`') if event.get('evidence_sha256') else '—'} | "
+                         f"{_cell(event.get('note'), 200)} | `{event['entry_hash'][:16]}…` |")
+    else:
+        lines.append("No custody events recorded.")
+    for problem in chain.get("problems", []):
+        lines.append(f"- Chain problem: {_cell(problem, 200)}")
+    lines += ["", "## 5. AI-assisted hypotheses (unverified)", ""]
+    if drafts:
+        for record in sorted(drafts, key=lambda item: item.get("id", 0))[-5:]:
+            result = record.get("result", {})
+            lines += [f"### Draft #{record.get('id')} — model {_cell(result.get('model'))}, input SHA-256 "
+                      f"`{_cell(result.get('input_sha256'), 64)}`", ""]
+            lines += ["> " + _cell(line, 400) for line in str(result.get("response", "")).splitlines()[:80]] + [""]
+    else:
+        lines.append("No AI drafts are stored for this case.")
+    lines += ["", "## 6. Limitations", "",
+              "- Results are observations produced by bounded, read-only parsers; they are not a validated forensic suite.",
+              "- AI drafts are hypotheses to test, not findings. Verify every claim against the original evidence.",
+              "- The custody log is hash-chained but not signed. Preserve the head hash externally.",
+              "- Local results are stored unencrypted. Handle this report according to the case's confidentiality.", ""]
+    return "\n".join(lines)
+
+
+def hypothesis_brief(project: str, records: list[dict], custody: list[dict], chain: dict) -> str:
+    """Compact, reviewable case summary for the AI assistant's evidence field."""
+    sections = [f"CASE: {_clean(project, 100)}",
+                f"CUSTODY CHAIN: {'valid' if chain.get('valid') else 'INVALID'}; {chain.get('events', 0)} events"]
+    register = _evidence_register(records)
+    if register:
+        sections.append("EVIDENCE:")
+        sections += [f"- {_clean(item.get('name'))} sha256={item['sha256']} baseline=#{item['baseline_record']} "
+                     f"verifications={[check['outcome'] for check in item['verifications']]}" for item in register]
+    for record in sorted((r for r in records if r.get("module") in LAB_MODULES[1:]), key=lambda r: r.get("id", 0)):
+        sections.append(f"RESULT #{record.get('id')} ({record.get('module')}):")
+        sections += [f"  {line}" for line in _finding_lines(record)]
+    events = consolidated_timeline(records, custody)
+    if events:
+        sections.append("TIMELINE (first and last events, * = timezone unknown):")
+        selected = events if len(events) <= 60 else events[:30] + [{"time": "…", "source": "", "description":
+                                                                     f"{len(events) - 60} events omitted", "reference": "",
+                                                                     "timezone_known": True}] + events[-30:]
+        sections += [f"  {event['time']}{'' if event['timezone_known'] else '*'} [{event['source']}] "
+                     f"{_clean(event['description'], 160)} ({event['reference']})" for event in selected]
+    text = "\n".join(sections)
+    encoded = text.encode("utf-8")
+    if len(encoded) > MAX_BRIEF_BYTES:
+        marker = "\n[brief truncated to the AI evidence limit; review saved results for the rest]"
+        text = encoded[:MAX_BRIEF_BYTES - len(marker.encode("utf-8"))].decode("utf-8", "ignore") + marker
+    return text
+
+
+HYPOTHESIS_QUESTION = (
+    "Propose up to three competing hypotheses for the sequence of events in this case. For each hypothesis, "
+    "list supporting observations and contradicting or missing observations with their result IDs, offsets or "
+    "timestamps, state what evidence would falsify it, and suggest the next verification steps. Label every "
+    "statement as observed fact or hypothesis, and do not treat indicators as confirmed compromise."
+)

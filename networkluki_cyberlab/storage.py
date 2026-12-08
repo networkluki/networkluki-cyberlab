@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,12 @@ MAX_HISTORY_BYTES = 16 * 1024 * 1024
 MAX_TASKS_PER_PROJECT = 1000
 TASK_CATEGORIES = frozenset({"daily", "server", "development"})
 TASK_STATUSES = frozenset({"open", "done"})
+CUSTODY_ACTIONS = frozenset({"acquired", "verified", "analyzed", "transferred", "note"})
+MAX_CUSTODY_EVENTS_PER_PROJECT = 10_000
+MAX_REPORT_BYTES = 8 * 1024 * 1024
+CUSTODY_GENESIS = "0" * 64
+_CUSTODY_FIELDS = ("project", "sequence", "created_at", "action", "examiner", "evidence",
+                   "evidence_sha256", "note", "record_id", "previous_hash")
 
 
 def _invalid_constant(value: str) -> None:
@@ -56,6 +63,13 @@ def _positive_id(value: int, label: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 2**63 - 1:
         raise ValueError(f"{label} must be a positive integer")
     return value
+
+
+def _custody_hash(event: dict) -> str:
+    """Hash a canonical encoding of every custody field, including the previous hash."""
+    canonical = json.dumps({field: event[field] for field in _CUSTODY_FIELDS}, sort_keys=True,
+                           ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(b"cyberlab-custody-v1\n" + canonical.encode("utf-8")).hexdigest()
 
 
 def _task_due_date(value: str | None) -> str | None:
@@ -129,6 +143,22 @@ class Store:
                     created_at TEXT NOT NULL
                 )""")
                 connection.execute("CREATE INDEX IF NOT EXISTS tasks_project_id ON tasks(project, id)")
+                # Additive table; existing results and tasks are not modified.
+                connection.execute("""CREATE TABLE IF NOT EXISTS custody_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    project TEXT NOT NULL,
+                    sequence INTEGER NOT NULL CHECK(sequence >= 1),
+                    created_at TEXT NOT NULL,
+                    action TEXT NOT NULL CHECK(action IN ('acquired', 'verified', 'analyzed', 'transferred', 'note')),
+                    examiner TEXT NOT NULL,
+                    evidence TEXT NOT NULL,
+                    evidence_sha256 TEXT,
+                    note TEXT NOT NULL,
+                    record_id INTEGER REFERENCES results(id),
+                    previous_hash TEXT NOT NULL,
+                    entry_hash TEXT NOT NULL,
+                    UNIQUE(project, sequence)
+                )""")
         finally:
             connection.close()
         if os.name == "posix":
@@ -254,6 +284,94 @@ class Store:
         finally:
             connection.close()
 
+    def add_custody_event(self, project: str, action: str, examiner: str, evidence: str,
+                          evidence_sha256: str | None = None, note: str = "",
+                          record_id: int | None = None) -> dict:
+        """Append one hash-chained custody event; events are never updated or deleted."""
+        project = _task_text(project, "Project", 100)
+        if not isinstance(action, str) or action not in CUSTODY_ACTIONS:
+            raise ValueError("Custody action must be acquired, verified, analyzed, transferred or note")
+        examiner = _task_text(examiner, "Examiner", 100)
+        evidence = _task_text(evidence, "Evidence description", 1024)
+        if evidence_sha256 is not None:
+            if not isinstance(evidence_sha256, str) or len(evidence_sha256) != 64 or any(
+                    c not in "0123456789abcdef" for c in evidence_sha256):
+                raise ValueError("Evidence SHA-256 must be 64 lowercase hexadecimal characters")
+        if not isinstance(note, str):
+            raise ValueError("Custody note must be text")
+        note = note.strip()
+        if note and not note.isprintable() or len(note) > 2000:
+            raise ValueError("Custody note must be at most 2,000 printable characters")
+        if record_id is not None:
+            record_id = _positive_id(record_id, "Result record ID")
+        connection = self._connect()
+        try:
+            with connection:
+                # Serialize sequence allocation across application instances.
+                connection.execute("BEGIN IMMEDIATE")
+                if record_id is not None and connection.execute(
+                    "SELECT id FROM results WHERE id = ? AND project = ?", (record_id, project)
+                ).fetchone() is None:
+                    raise ValueError("Result record does not belong to the selected project")
+                last = connection.execute(
+                    "SELECT sequence, entry_hash FROM custody_events WHERE project = ? ORDER BY sequence DESC LIMIT 1",
+                    (project,)).fetchone()
+                sequence = 1 if last is None else int(last["sequence"]) + 1
+                if sequence > MAX_CUSTODY_EVENTS_PER_PROJECT:
+                    raise ValueError(f"A project can contain at most {MAX_CUSTODY_EVENTS_PER_PROJECT} custody events")
+                event = {"project": project, "sequence": sequence,
+                         "created_at": datetime.now(timezone.utc).isoformat(), "action": action,
+                         "examiner": examiner, "evidence": evidence, "evidence_sha256": evidence_sha256,
+                         "note": note, "record_id": record_id,
+                         "previous_hash": CUSTODY_GENESIS if last is None else str(last["entry_hash"])}
+                event["entry_hash"] = _custody_hash(event)
+                connection.execute(
+                    "INSERT INTO custody_events(project, sequence, created_at, action, examiner, evidence, "
+                    "evidence_sha256, note, record_id, previous_hash, entry_hash) "
+                    "VALUES (:project, :sequence, :created_at, :action, :examiner, :evidence, "
+                    ":evidence_sha256, :note, :record_id, :previous_hash, :entry_hash)", event)
+                return event
+        finally:
+            connection.close()
+
+    def list_custody_events(self, project: str) -> list[dict]:
+        project = _task_text(project, "Project", 100)
+        connection = self._connect()
+        try:
+            rows = connection.execute(
+                "SELECT project, sequence, created_at, action, examiner, evidence, evidence_sha256, note, "
+                "record_id, previous_hash, entry_hash FROM custody_events WHERE project = ? "
+                "ORDER BY sequence ASC LIMIT ?", (project, MAX_CUSTODY_EVENTS_PER_PROJECT + 1))
+            return [dict(row) for row in rows]
+        finally:
+            connection.close()
+
+    def verify_custody_chain(self, project: str) -> dict:
+        """Recompute every entry hash and link. Tail truncation needs an external head hash."""
+        events = self.list_custody_events(project)
+        problems: list[str] = []
+        previous = CUSTODY_GENESIS
+        for expected, event in enumerate(events, 1):
+            if len(problems) >= 20:
+                problems.append("Further problems omitted.")
+                break
+            if event["sequence"] != expected:
+                problems.append(f"Sequence gap or reordering at event {expected} (found {event['sequence']}).")
+            if event["previous_hash"] != previous:
+                problems.append(f"Event {event['sequence']} does not link to the previous entry hash.")
+            try:
+                recomputed = _custody_hash(event)
+            except (KeyError, TypeError, ValueError):
+                recomputed = ""
+            if recomputed != event["entry_hash"]:
+                problems.append(f"Event {event['sequence']} content does not match its entry hash.")
+            previous = event["entry_hash"]
+        return {"project": project, "valid": not problems, "events": len(events),
+                "head_hash": events[-1]["entry_hash"] if events else None, "problems": problems,
+                "verified_at": datetime.now(timezone.utc).isoformat(),
+                "note": "Hash chaining detects edits, insertions and deletions inside the log. Deleting the newest "
+                        "events or rebuilding the whole chain is only detectable against an externally kept head hash."}
+
     def add_result(self, project: str, module: str, result: dict) -> int:
         project = _text(project, "Project", 100)
         module = _text(module, "Module", 50)
@@ -305,6 +423,37 @@ class Store:
             return records
         finally:
             connection.close()
+
+    def _export_destination(self, path: Path) -> Path:
+        path = Path(path).absolute()
+        if path.is_symlink() or path.resolve().is_relative_to(self.directory.resolve()):
+            raise ValueError("Choose a report path outside the application data directory and symbolic links")
+        if path.exists() and not path.is_file():
+            raise ValueError("Export destination must be a regular file")
+        return path
+
+    def _atomic_write(self, path: Path, encoded: bytes) -> None:
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="wb", dir=path.parent, prefix=".cyberlab-", suffix=".tmp", delete=False) as stream:
+                temporary = Path(stream.name)
+                stream.write(encoded)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
+    def export_text_report(self, text: str, path: Path) -> None:
+        """Atomically write a generated text report; GUI confirms overwrites."""
+        path = self._export_destination(path)
+        if not isinstance(text, str):
+            raise ValueError("Report must be text")
+        encoded = text.encode("utf-8")
+        if len(encoded) > MAX_REPORT_BYTES:
+            raise ValueError("Report exceeds the 8 MiB export limit")
+        self._atomic_write(path, encoded)
 
     def export_result(self, record: dict, path: Path) -> None:
         """Atomically replace a user-selected export; GUI confirms overwrites."""

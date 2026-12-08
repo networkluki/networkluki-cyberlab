@@ -24,6 +24,8 @@ def smoke_test(report_path: Path) -> int:
     from .ui import MainWindow
     from .operations import collect_system_snapshot
     from .development import inspect_project, inspect_source
+    from .forensic_lab import acquire_evidence, case_report, verify_evidence
+    from .ui import PAGE_NAMES
 
     report = {"ok": False, "version": __version__}
     app = QApplication.instance() or QApplication([])
@@ -35,7 +37,7 @@ def smoke_test(report_path: Path) -> int:
             window = MainWindow(store)
             window.show()
             app.processEvents()
-            if window.pages.count() != 12 or window.worker is not None:
+            if window.pages.count() != len(PAGE_NAMES) or window.worker is not None:
                 raise RuntimeError("Unexpected initial desktop state")
             if window.footer_author.text() != "Skapat av Luki Hackwell":
                 raise RuntimeError("Author footer mismatch")
@@ -72,6 +74,19 @@ def smoke_test(report_path: Path) -> int:
                 raise RuntimeError("Packaged JSON formatting failed")
             if not compare_text("before\n", "after\n")["changed"]:
                 raise RuntimeError("Packaged text comparison failed")
+            baseline = acquire_evidence(str(source))
+            if verify_evidence(str(source), baseline["sha256"])["outcome"] != "match":
+                raise RuntimeError("Packaged evidence verification failed")
+            lab_id = store.add_result("Packaging verification", "evidence", baseline)
+            store.add_custody_event("Packaging verification", "acquired", "smoke test", str(source),
+                                    baseline["sha256"], "baseline", lab_id)
+            chain = store.verify_custody_chain("Packaging verification")
+            if not chain["valid"] or chain["events"] != 1:
+                raise RuntimeError("Packaged custody chain failed")
+            if chain["head_hash"] not in case_report("Packaging verification", "smoke test",
+                                                     store.list_results("Packaging verification"),
+                                                     store.list_custody_events("Packaging verification"), chain):
+                raise RuntimeError("Packaged case report failed")
             window.close()
             window.deleteLater()
             QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
@@ -79,7 +94,8 @@ def smoke_test(report_path: Path) -> int:
             report.update({"ok": True, "qt_version": qVersion(), "platform": app.platformName(),
                            "checks": ["desktop", "footer", "hashing", "sqlite", "json_export",
                                       "tasks", "system_snapshot", "development", "code_review",
-                                      "json_formatting", "text_comparison"],
+                                      "json_formatting", "text_comparison", "evidence_integrity",
+                                      "custody_chain", "case_report"],
                            "ollama_inference_tested": False})
     except Exception as exc:
         report["error"] = str(exc)

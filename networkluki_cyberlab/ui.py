@@ -24,18 +24,21 @@ from .code_review import review_python
 from .network import tcp_scan, web_probe
 from .storage import Store
 from .utilities import compare_text, format_json
-from . import ai, development, operations
+from . import ai, development, forensic_lab, operations
 from . import __version__
 
 LOGGER = logging.getLogger(__name__)
 PAGE_NAMES = ("Overview", "Network", "Web & TLS", "File forensics", "Binary analysis",
               "History", "Daily tasks", "Servers", "Development", "AI assistant",
-              "Code review", "Utilities")
+              "Code review", "Utilities", "Forensics lab")
+LAB_PAGE = PAGE_NAMES.index("Forensics lab")
 MODULE_NAMES = {
     "network": "Network", "web": "Web & TLS", "forensics": "File forensics",
     "binary": "Binary analysis", "system": "Server snapshot", "logs": "Log review",
     "project": "Project inspection", "source": "Python source review", "assistant": "AI draft",
     "code_review": "Code review", "utilities": "Utilities",
+    "evidence": "Evidence integrity", "disk_image": "Disk image", "memory": "Memory image",
+    "metadata": "Metadata", "timeline": "Timeline",
 }
 
 STYLESHEET = """
@@ -172,6 +175,7 @@ class MainWindow(QMainWindow):
         self.history_record: dict | None = None
         self.task_record: dict | None = None
         self.visible_project = "Local lab"
+        self.active_examiner = ""
         self.context_fields: list[QLineEdit] = []
         self.setWindowTitle(f"NetworkLuki CyberLab · v{__version__} MVP")
         self.resize(1240, 850)
@@ -243,6 +247,7 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(scrollable(self._assistant_page()))
         self.pages.addWidget(scrollable(self._code_review_page()))
         self.pages.addWidget(scrollable(self._utilities_page()))
+        self.pages.addWidget(scrollable(self._lab_page()))
         body.addWidget(self.pages, 1)
         footer = QWidget()
         footer_layout = QHBoxLayout(footer)
@@ -306,7 +311,7 @@ class MainWindow(QMainWindow):
         self.stat_files = label("0", "stat")
         for value, caption in ((self.stat_results, "Project results shown"),
                                (self.stat_network, "Network and web results"),
-                               (self.stat_files, "File and binary results")):
+                               (self.stat_files, "File, forensic and binary results")):
             frame, content = card()
             content.addWidget(value)
             content.addWidget(label(caption, "muted", True))
@@ -322,6 +327,8 @@ class MainWindow(QMainWindow):
             ("04  /  BINARY ANALYSIS", "Strings / hex", "Inspect signatures, strings and hex without running the file.", 4),
             ("05  /  CODE REVIEW", "Python AST review", "Find five bounded risky-code patterns without executing source.", 10),
             ("06  /  UTILITIES", "JSON / text comparison", "Format strict JSON and compare bounded text locally.", 11),
+            ("07  /  FORENSICS LAB", "Digital Forensics Intelligence Lab",
+             "Evidence hashing, disk and memory images, metadata, timelines, custody log and case reports.", LAB_PAGE),
         )
         for index, (eyebrow, title, description, destination) in enumerate(tools):
             frame, content = card()
@@ -744,6 +751,287 @@ class MainWindow(QMainWindow):
         self.result_views["assistant"].setPlaceholderText("Unverified AI draft. Review its claims against the original evidence.")
         return page
 
+    def _lab_path_tab(self, tabs: QTabWidget, title: str, module: str, caption: str, description: str,
+                      button_text: str, function: Callable, *, directory: bool = False) -> None:
+        tab = QWidget()
+        tab_layout = QVBoxLayout(tab)
+        frame, content = card()
+        field = self._path_field(content, caption, directory=directory)
+        content.addWidget(label(description, "muted", True))
+        content.addWidget(self._run_button(button_text, lambda: self._start_lab(module, function, field)),
+                          0, Qt.AlignmentFlag.AlignLeft)
+        tab_layout.addWidget(frame)
+        self.input_widgets.append(frame)
+        self._result_area(module, tab_layout)
+        tabs.addTab(tab, title)
+
+    def _lab_page(self) -> QWidget:
+        page, layout = self._page(
+            "DIGITAL FORENSICS INTELLIGENCE LAB", "Forensics lab",
+            "A read-only workstation for incident investigation: evidence hashing, disk and memory images, "
+            "metadata, timeline reconstruction, a hash-chained custody log and case reports. Evidence is never "
+            "executed, mounted or modified; results are analyst aids, not a validated forensic suite.",
+        )
+        frame, content = card()
+        content.addWidget(label("Examiner · recorded in every custody entry this page creates", "muted", True))
+        self.lab_examiner = QLineEdit()
+        self.lab_examiner.setMaxLength(100)
+        self.lab_examiner.setPlaceholderText("Examiner name or ID")
+        self.lab_examiner.setAccessibleName("Examiner name")
+        content.addWidget(self.lab_examiner)
+        layout.addWidget(frame)
+        self.input_widgets.append(frame)
+        tabs = QTabWidget()
+        self.lab_tabs = tabs
+
+        evidence_tab = QWidget()
+        evidence_layout = QVBoxLayout(evidence_tab)
+        frame, content = card()
+        self.lab_evidence_path = self._path_field(content, "Evidence file")
+        content.addWidget(label("Records a SHA-256 baseline (up to 1 TiB) and a custody entry. Verification recomputes "
+                                "the hash and compares it with the baseline in constant time.", "muted", True))
+        row = QHBoxLayout()
+        row.addWidget(self._run_button("Record SHA-256 baseline", self.start_evidence_acquisition))
+        row.addStretch()
+        content.addLayout(row)
+        content.addWidget(label("Expected SHA-256 · filled in after a baseline, or paste a recorded value", "muted", True))
+        self.lab_expected_hash = QLineEdit()
+        self.lab_expected_hash.setMaxLength(80)
+        self.lab_expected_hash.setFont(QFont("monospace", 10))
+        self.lab_expected_hash.setAccessibleName("Expected SHA-256")
+        content.addWidget(self.lab_expected_hash)
+        content.addWidget(self._run_button("Verify against baseline", self.start_evidence_verification),
+                          0, Qt.AlignmentFlag.AlignLeft)
+        evidence_layout.addWidget(frame)
+        self.input_widgets.append(frame)
+        self._result_area("evidence", evidence_layout)
+        tabs.addTab(evidence_tab, "Evidence integrity")
+
+        self._lab_path_tab(tabs, "Disk image", "disk_image", "Raw disk image (dd/img/raw)",
+                           "Parses MBR/GPT partition tables (with CRC32 checks) and identifies NTFS, FAT, exFAT, ext2/3/4, "
+                           "XFS, Btrfs, HFS+, APFS, ISO 9660, LUKS, BitLocker and swap headers. E01/VMDK/qcow2 "
+                           "containers are identified but must be converted to raw first.",
+                           "Analyze disk image", forensic_lab.analyze_disk_image)
+        self._lab_path_tab(tabs, "Memory", "memory", "Memory image (raw, LiME, ELF core, crash dump)",
+                           "Identifies the image format and scans the first 1 GiB for URL, IPv4 and e-mail indicators, "
+                           "selected review signals and private-key markers (offsets only). No process reconstruction.",
+                           "Analyze memory image", forensic_lab.analyze_memory_image)
+        self._lab_path_tab(tabs, "Metadata", "metadata", "Document or image file",
+                           "Hashes the file and extracts filesystem times plus EXIF/GPS (JPEG, TIFF, PNG), PDF Info "
+                           "and risk names, and Office/OpenDocument properties and macro indicators.",
+                           "Extract metadata", forensic_lab.extract_metadata)
+        self._lab_path_tab(tabs, "Timeline", "timeline", "Evidence directory (mount images read-only)",
+                           "Builds a MACB timeline from metadata of up to 1,000 entries without opening files. "
+                           "Symbolic links are skipped, not followed.",
+                           "Build timeline", forensic_lab.build_timeline, directory=True)
+
+        custody_tab = QWidget()
+        custody_layout = QVBoxLayout(custody_tab)
+        frame, content = card()
+        content.addWidget(label("Chain of custody", "section"))
+        content.addWidget(label("Tools above append entries automatically. Record transfers and observations here. "
+                                "Entries are hash-chained and cannot be edited from the application.", "muted", True))
+        row = QHBoxLayout()
+        self.custody_action = QComboBox()
+        for title, value in (("Note", "note"), ("Transfer", "transferred")):
+            self.custody_action.addItem(title, value)
+        self.custody_action.setAccessibleName("Custody action")
+        self.custody_evidence = QLineEdit()
+        self.custody_evidence.setMaxLength(1024)
+        self.custody_evidence.setPlaceholderText("Evidence item, e.g. laptop disk image, bag 12")
+        self.custody_evidence.setAccessibleName("Custody evidence description")
+        row.addWidget(self.custody_action)
+        row.addWidget(self.custody_evidence, 1)
+        content.addLayout(row)
+        self.custody_note = QLineEdit()
+        self.custody_note.setMaxLength(2000)
+        self.custody_note.setPlaceholderText("Note, e.g. transferred from A to B, sealed, stored in safe 3")
+        self.custody_note.setAccessibleName("Custody note")
+        content.addWidget(self.custody_note)
+        actions = QHBoxLayout()
+        add_button = QPushButton("Add custody entry")
+        add_button.clicked.connect(self.add_custody_entry)
+        verify_button = QPushButton("Verify chain")
+        verify_button.clicked.connect(self.verify_custody)
+        report_button = QPushButton("Generate case report…")
+        report_button.setObjectName("primary")
+        report_button.clicked.connect(self.generate_case_report)
+        hypothesis_button = QPushButton("Prepare AI hypotheses")
+        hypothesis_button.clicked.connect(self.prepare_hypotheses)
+        for button in (add_button, verify_button, report_button, hypothesis_button):
+            actions.addWidget(button)
+        actions.addStretch()
+        content.addLayout(actions)
+        custody_layout.addWidget(frame)
+        self.input_widgets.append(frame)
+        self.custody_status = label("No custody entries yet.", "muted", True)
+        custody_layout.addWidget(self.custody_status)
+        self.custody_table = QTableWidget(0, 7)
+        self.custody_table.setHorizontalHeaderLabels(["#", "Time (UTC)", "Action", "Examiner", "Evidence", "SHA-256", "Note"])
+        self.custody_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.custody_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.custody_table.setAlternatingRowColors(True)
+        self.custody_table.verticalHeader().setVisible(False)
+        header = self.custody_table.horizontalHeader()
+        for column in range(7):
+            header.setSectionResizeMode(column, QHeaderView.ResizeMode.Stretch if column in (4, 6)
+                                        else QHeaderView.ResizeMode.ResizeToContents)
+        self.custody_table.setMinimumHeight(260)
+        custody_layout.addWidget(self.custody_table, 1)
+        tabs.addTab(custody_tab, "Custody && report")
+        layout.addWidget(tabs)
+        return page
+
+    def _start_lab(self, module: str, function: Callable, field: QLineEdit, *extra) -> None:
+        if not self.lab_examiner.text().strip():
+            show_message(self, "Examiner required", "Enter the examiner name; it is recorded in the chain of custody.")
+            self.lab_examiner.setFocus()
+            return
+        if not field.text():
+            show_message(self, "Choose an input", "Choose the evidence file or folder before starting.",
+                         QMessageBox.Icon.Information)
+            return
+        self._start(module, function, (field.text(), *extra))
+
+    def start_evidence_acquisition(self) -> None:
+        self._start_lab("evidence", forensic_lab.acquire_evidence, self.lab_evidence_path)
+
+    def start_evidence_verification(self) -> None:
+        try:
+            expected = forensic_lab.normalize_sha256(self.lab_expected_hash.text())
+        except ValueError as exc:
+            show_message(self, "Expected hash required", str(exc), QMessageBox.Icon.Information)
+            return
+        self._start_lab("evidence", forensic_lab.verify_evidence, self.lab_evidence_path, expected)
+
+    def _record_custody(self, module: str, record: dict, saved: bool) -> str:
+        """Append the automatic custody entry for a saved lab result; report failures visibly."""
+        if module not in forensic_lab.LAB_MODULES:
+            return ""
+        if not saved:
+            return " Custody entry NOT recorded because the result was not saved."
+        result = record["result"]
+        operation = result.get("operation")
+        action = {"acquisition": "acquired", "verification": "verified"}.get(operation, "analyzed")
+        if operation == "verification":
+            note = ("SHA-256 matches baseline" if result.get("outcome") == "match"
+                    else f"MISMATCH against expected {result.get('expected_sha256')}")
+        else:
+            note = f"{MODULE_NAMES.get(module, module)} result #{record['id']}"
+        digest = result.get("sha256")
+        try:
+            self.store.add_custody_event(self.active_project, action, self.active_examiner or "unspecified",
+                                         str(result.get("source_path", "unknown")),
+                                         digest if isinstance(digest, str) and len(digest) == 64 else None,
+                                         note, record["id"])
+        except Exception as exc:
+            LOGGER.exception("Could not record custody entry")
+            show_message(self, "Custody entry not recorded", str(exc))
+            return " Custody entry NOT recorded."
+        return " Custody entry recorded."
+
+    def refresh_custody(self) -> None:
+        if not hasattr(self, "custody_table"):
+            return
+        self.custody_table.setRowCount(0)
+        project = self.project.text().strip()
+        if not project:
+            self.custody_status.setText("Enter a project name to show its custody log.")
+            return
+        try:
+            events = self.store.list_custody_events(project)
+        except Exception as exc:
+            LOGGER.exception("Could not read custody log")
+            self.custody_status.setText(f"Could not read custody log: {exc}")
+            return
+        self.custody_table.setRowCount(len(events))
+        for row, event in enumerate(events):
+            values = (event["sequence"], event["created_at"], event["action"], event["examiner"], event["evidence"],
+                      (event["evidence_sha256"] or "—")[:16] + ("…" if event["evidence_sha256"] else ""), event["note"])
+            for column, value in enumerate(values):
+                self.custody_table.setItem(row, column, QTableWidgetItem(str(value)))
+        self.custody_status.setText(f"{len(events)} custody entries · run Verify chain to check integrity."
+                                    if events else "No custody entries yet.")
+
+    def add_custody_entry(self) -> None:
+        if self.worker is not None:
+            return
+        try:
+            self.store.add_custody_event(self.project.text().strip(), self.custody_action.currentData(),
+                                         self.lab_examiner.text(), self.custody_evidence.text(),
+                                         note=self.custody_note.text())
+        except Exception as exc:
+            show_message(self, "Could not add custody entry", str(exc))
+            return
+        self.custody_evidence.clear()
+        self.custody_note.clear()
+        self.refresh_custody()
+        self.status.setText("Custody entry added")
+
+    def verify_custody(self) -> None:
+        if self.worker is not None:
+            return
+        try:
+            chain = self.store.verify_custody_chain(self.project.text().strip())
+        except Exception as exc:
+            show_message(self, "Could not verify custody chain", str(exc))
+            return
+        if chain["valid"]:
+            self.custody_status.setText(f"Chain VALID · {chain['events']} entries · head hash {chain['head_hash'] or 'none'}. "
+                                        "Record the head hash outside this computer.")
+        else:
+            self.custody_status.setText("Chain INVALID · " + " ".join(chain["problems"]))
+            show_message(self, "Custody chain invalid", "\n".join(chain["problems"]))
+
+    def _case_material(self) -> tuple[str, list[dict], list[dict], dict]:
+        project = self.project.text().strip()
+        records = self.store.list_results(project, limit=1000)
+        custody = self.store.list_custody_events(project)
+        return project, records, custody, self.store.verify_custody_chain(project)
+
+    def generate_case_report(self) -> None:
+        if self.worker is not None:
+            return
+        examiner = self.lab_examiner.text().strip()
+        if not examiner:
+            show_message(self, "Examiner required", "Enter the examiner name before generating a report.")
+            return
+        try:
+            project, records, custody, chain = self._case_material()
+            report = forensic_lab.case_report(project, examiner, records, custody, chain)
+        except Exception as exc:
+            LOGGER.exception("Could not build case report")
+            show_message(self, "Could not build case report", str(exc))
+            return
+        safe = "".join(char if char.isalnum() or char in "-_" else "-" for char in project)[:60] or "case"
+        path, _ = QFileDialog.getSaveFileName(self, "Save case report", f"case-report-{safe}.md", "Markdown (*.md)")
+        if not path:
+            return
+        try:
+            self.store.export_text_report(report, Path(path))
+        except Exception as exc:
+            LOGGER.exception("Could not export case report")
+            show_message(self, "Export failed", str(exc))
+            return
+        self.custody_status.setText(f"Case report saved · chain {'VALID' if chain['valid'] else 'INVALID'} · "
+                                    f"head hash {chain['head_hash'] or 'none'}.")
+        self.status.setText("Report exported")
+
+    def prepare_hypotheses(self) -> None:
+        if self.worker is not None:
+            return
+        try:
+            brief = forensic_lab.hypothesis_brief(*self._case_material())
+        except Exception as exc:
+            LOGGER.exception("Could not build hypothesis brief")
+            show_message(self, "Could not prepare AI input", str(exc))
+            return
+        self.ai_consent.setChecked(False)
+        self.ai_evidence.setPlainText(brief)
+        self.ai_question.setPlainText(forensic_lab.HYPOTHESIS_QUESTION)
+        self.navigation.setCurrentRow(9)
+        self.status.setText("Review AI input")
+
     def _project_changed(self, text: str) -> None:
         project = text.strip()
         if project == self.visible_project:
@@ -769,6 +1057,9 @@ class MainWindow(QMainWindow):
         self.ai_consent.setChecked(False)
         self.network_authorized.setChecked(False)
         self.web_authorized.setChecked(False)
+        self.lab_expected_hash.clear()
+        self.custody_evidence.clear()
+        self.custody_note.clear()
         self.refresh_history()
 
     def add_task(self) -> None:
@@ -935,6 +1226,8 @@ class MainWindow(QMainWindow):
                 self.refresh_history()
             elif index == 6:
                 self.refresh_tasks()
+            elif index == LAB_PAGE:
+                self.refresh_custody()
 
     def choose_file(self, field: QLineEdit) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Choose a file for read-only analysis")
@@ -1008,6 +1301,7 @@ class MainWindow(QMainWindow):
             return
         self.active_module = module
         self.active_project = project
+        self.active_examiner = self.lab_examiner.text().strip()
         self.project.setText(project)
         if module == "models":
             self.ai_model_status.setText("Loading the selected Ollama service's models…")
@@ -1063,6 +1357,8 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             LOGGER.exception("Could not save analysis")
             show_message(self, "Could not save the result", str(exc))
+        # Record custody before the project-view guard so a saved lab result always gets its entry.
+        custody_note = self._record_custody(module, record, saved)
         # The UI normally locks the project field during a job. Still guard
         # programmatic changes so a completed result cannot cross project views.
         if self.project.text().strip() != self.active_project:
@@ -1088,10 +1384,19 @@ class MainWindow(QMainWindow):
         else:
             self.result_views[module].setPlainText(json.dumps(result, ensure_ascii=False, indent=2))
             qualifier = "Review required" if module == "code_review" and result.get("findings") else "Complete"
+            if module == "evidence" and result.get("outcome") == "mismatch":
+                qualifier = "HASH MISMATCH"
             self.result_summaries[module].setText(
-                f"{qualifier} · saved to project {self.active_project}." if saved
-                else f"{qualifier} · this result is only available in this window. Export it to keep a copy."
+                (f"{qualifier} · saved to project {self.active_project}." if saved
+                 else f"{qualifier} · this result is only available in this window. Export it to keep a copy.")
+                + custody_note
             )
+            if module == "evidence" and result.get("operation") == "acquisition":
+                self.lab_expected_hash.setText(str(result.get("sha256", "")))
+            if module == "evidence" and result.get("outcome") == "mismatch":
+                show_message(self, "Evidence hash mismatch",
+                             "The recomputed SHA-256 does not match the expected baseline. Preserve both copies "
+                             "and investigate before relying on this evidence.")
         self.export_buttons[module].setEnabled(True)
         self.refresh_history()
 
@@ -1126,6 +1431,7 @@ class MainWindow(QMainWindow):
         self.history.setRowCount(0)
         self.history.blockSignals(False)
         self.refresh_tasks()
+        self.refresh_custody()
         if not self.project.text().strip():
             self.history_count.setText("Enter a project name to show its history.")
             self.stat_results.setText("0")
@@ -1154,7 +1460,8 @@ class MainWindow(QMainWindow):
         self.history_count.setText(f"{len(records)} results · {self.project.text().strip() or 'no project'}")
         self.stat_results.setText(str(len(records)))
         self.stat_network.setText(str(sum(item.get("module") in ("network", "web", "system", "logs", "code_review") for item in records)))
-        self.stat_files.setText(str(sum(item.get("module") in ("forensics", "binary", "project", "source", "utilities") for item in records)))
+        self.stat_files.setText(str(sum(item.get("module") in ("forensics", "binary", "project", "source", "utilities",
+                                                               *forensic_lab.LAB_MODULES) for item in records)))
 
     def _select_history(self) -> None:
         row = self.history.currentRow()

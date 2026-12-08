@@ -1,5 +1,18 @@
 # Verification
 
+## Digital Forensics Intelligence Lab
+
+Executed on 2026-12-08 in an Ubuntu 24.04.5 LTS x86_64 container with Python 3.13.18 and PySide6-Essentials 6.12.0 (Qt offscreen):
+
+- `python -m unittest discover -s tests -v`: **168 tests passed**, no skips. 32 added tests cover evidence baselines and constant-time verification, GPT (including CRC mismatch), MBR with a looping extended chain, unpartitioned NTFS, E01 identification, memory indicators with redaction and exact counting across chunk boundaries, LiME and ELF core parsing, JPEG/PNG/PDF/OOXML metadata including DTD rejection and malformed inputs, MACB timelines with link skipping and escaped names, custody-chain edit/deletion detection and validation, report escaping, time normalization, and seven offscreen GUI tests of the lab page.
+- `--smoke-test` passed with the added `evidence_integrity`, `custody_chain` and `case_report` checks.
+- Disk parsing was compared with real tools: a GPT image created with `sfdisk` and partitions formatted with `mkfs.ext4`, `mkfs.vfat`, `mkfs.ntfs`, `mkfs.xfs` and `mkfs.btrfs`, plus an MBR image with an extended partition, FAT32 and swap. Partition offsets, types and names matched `sfdisk`; filesystem types, labels and UUIDs/serials matched `blkid -p` for all five filesystems. The NTFS label lives in the `$Volume` MFT record and is intentionally not reported.
+- Metadata was compared with ExifTool on JPEG and TIFF files (make, model, software, artist, `DateTimeOriginal`, offset, GPS), PNG text chunks and an ImageMagick PDF (Info dictionary): all values matched.
+- Memory scan throughput, measured locally: about 120 MiB/s on random data and 105 MiB/s on dense ASCII text, about 24 MiB/s on synthetic data containing an indicator every 64 bytes. A 1 GiB scan therefore takes on the order of seconds to a minute on comparable hardware.
+- The lab page and overview card were visually inspected as Qt offscreen renders at 1240 × 900.
+
+Not verified: native Windows/macOS behavior of the lab page, real disk images from physical media, real memory captures (LiME/WinPmem/crash dumps from live systems), Office documents produced by Microsoft Office, and AI hypothesis quality with a real model.
+
 ## 0.2.0 unified workspace preview
 
 Executed on 2026-11-15 with Linux x86_64, Python 3.12.14 and PySide6 6.12.0:

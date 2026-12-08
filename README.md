@@ -4,7 +4,7 @@
 
 ![NetworkLuki CyberLab overview](docs/overview.png)
 
-An open-source desktop workspace with an English interface for **daily tasks, server observations, development review, bounded Python code review, and local JSON/text utilities**, with an optional AI assistant. Scoped network checks, web/TLS inspection, file hashing, static binary inspection, and project-based JSON history remain available.
+An open-source desktop workspace with an English interface for **daily tasks, server observations, development review, bounded Python code review, local JSON/text utilities, and a Digital Forensics Intelligence Lab**, with an optional AI assistant. Scoped network checks, web/TLS inspection, file hashing, static binary inspection, and project-based JSON history remain available.
 
 The intended desktop targets are **Windows, Linux, and macOS**, using Python and Qt for Python. This is a bounded workspace preview, not a complete penetration-testing suite or a claim of being the “most advanced” security tool. The `codex/workspace-0.2.0` branch is configured to build Windows x64 and Debian 13 amd64 installers as CI artifacts; it does not automatically publish a release. macOS remains a source-only target without platform verification. See the [verification notes](docs/VERIFICATION.md) for checks actually performed.
 
@@ -31,8 +31,9 @@ The footer displays `Skapat av Luki Hackwell` on the left and `Powered by networ
 | Code review | Five bounded Python AST checks with source hash, locations and remediation guidance | UTF-8 `.py`/`.pyw` files up to 256 KiB; findings require review and are not confirmed vulnerabilities; source is never executed |
 | Utilities | Strict JSON validation/formatting and bounded text comparison | 128 KiB per input; duplicate JSON keys rejected; diff input capped at 1,000 lines and output at 256 KiB; no source files are modified |
 | AI assistant | Explanation of evidence explicitly reviewed and sent to an optional Ollama service | Loopback endpoint only, downloaded local model required, cloud features must be disabled; output is unverified and never executes actions |
+| Forensics lab | SHA-256 evidence baselines and verification, raw disk-image partition/filesystem identification, memory-image format and indicator scan, EXIF/PDF/Office metadata, MACB timelines, hash-chained custody log, Markdown case reports, AI hypothesis brief | Read-only bounded parsers; evidence up to 1 TiB for hashing; memory scan limited to the first 1 GiB; no file enumeration inside images, process reconstruction or container (E01/VMDK) parsing; custody log is hash-chained but not signed |
 
-[Workspace guide](docs/WORKSPACE.md) covers daily work, server collection, development review and AI setup. [Combined workbench guide](docs/WORKBENCH.md) documents the dedicated code-review and JSON/text utility pages and their exact limits. AI integration has been checked with fixtures; inference with a real model has not been tested.
+[Workspace guide](docs/WORKSPACE.md) covers daily work, server collection, development review and AI setup. The [Forensics lab guide](docs/FORENSICS_LAB.md) documents the investigation workflow, exact limits, read-only mounting and the custody-chain threat model. [Combined workbench guide](docs/WORKBENCH.md) documents the dedicated code-review and JSON/text utility pages and their exact limits. AI integration has been checked with fixtures; inference with a real model has not been tested.
 
 | Security module | Available behavior | Boundaries |
 | --- | --- | --- |
@@ -40,7 +41,7 @@ The footer displays `Skapat av Luki Hackwell` on the left and `Powered by networ
 | Web / TLS | One HTTP `HEAD` request, response headers, contextual security-header observations, verified HTTPS metadata | No redirects, body analysis, proxy inheritance, authentication, or `GET` fallback; first validated DNS address is pinned for the connection |
 | File analysis | SHA-256 and SHA-512, size, modification time, file-type signature hints | Regular files up to 2 GiB; detectable changes during inspection discard the result |
 | Static binary inspection | Signature hints, initial hex preview, printable ASCII strings and offsets | First 4 MiB examined, at most 200 strings of at least 6 characters, 240-character string previews, first 512 bytes as hex; no execution or disassembly |
-| Results | Local SQLite history, project labels, JSON export | History displays the latest 200 entries, with a combined 16 MiB payload limit; local observations, not signed reports or a forensic chain of custody |
+| Results | Local SQLite history, project labels, JSON export | History displays the latest 200 entries, with a combined 16 MiB payload limit; local observations, not signed reports. Custody records for the Forensics lab are described in its guide |
 
 An open port is not proof of a vulnerability. A header's presence or absence does not establish whether an application's configuration is secure. File signatures identify possible formats; they do not validate a file or establish that it is safe.
 
@@ -73,7 +74,7 @@ The Python interpreter must provide `venv` and `pip`. On Linux, Qt also needs th
 ## Use
 
 1. Set the project label to keep tasks and evidence together.
-2. Use **Daily tasks**, **Servers**, **Development**, **Code review**, or **Utilities**, or select a security module for a scoped check. Network operations require confirmation that the target is within your authorized scope.
+2. Use **Daily tasks**, **Servers**, **Development**, **Code review**, **Utilities**, or **Forensics lab**, or select a security module for a scoped check. Network operations require confirmation that the target is within your authorized scope.
 3. Review observations and their limitations. Completed results are stored locally in **History**.
 4. In History, **Create review task** explicitly adds a linked checklist item; it does not apply a fix. **Use in AI** copies a result into an editable preview; it does not send it.
 5. Export a selected result as JSON, or review and redact the AI preview before explicitly generating an explanation.
@@ -90,7 +91,7 @@ The database filename is `results.sqlite3` under:
 | macOS | `~/Library/Application Support/NetworkLuki-CyberLab` |
 | Linux | `$XDG_DATA_HOME/NetworkLuki-CyberLab` when `XDG_DATA_HOME` is absolute; otherwise `~/.local/share/NetworkLuki-CyberLab` |
 
-Results, tasks, backups, and exports are **not encrypted**. They can contain target addresses, host metrics, log excerpts, URL paths, response headers, file paths, and extracted strings. Successful AI results store the exact reviewed `input_evidence`, `question`, and `response`, plus an evidence hash. Stored URL query data is redacted. `Location` and `Content-Location` additionally have embedded credentials and fragments redacted; cookie-setting and selected authentication headers are also redacted. Arbitrary headers, logs, paths, and other text can still contain secrets. This redaction affects recorded results, not the request sent to the target. Inspect evidence before sending it to AI or sharing exports.
+Results, tasks, custody events, backups, and exports are **not encrypted**. They can contain target addresses, host metrics, log excerpts, URL paths, response headers, file paths, and extracted strings. Successful AI results store the exact reviewed `input_evidence`, `question`, and `response`, plus an evidence hash. Stored URL query data is redacted. `Location` and `Content-Location` additionally have embedded credentials and fragments redacted; cookie-setting and selected authentication headers are also redacted. Arbitrary headers, logs, paths, and other text can still contain secrets. This redaction affects recorded results, not the request sent to the target. Inspect evidence before sending it to AI or sharing exports.
 
 Before adding workspace task storage to an existing results database, the app creates `results.pre-workspace.sqlite3` in the same data directory. This is a SQLite backup, including committed WAL data, created with private POSIX permissions (`0600`). It never overwrites an existing backup: a collision stops migration so you can preserve or move the previous backup first. Existing results are retained. Back up the whole data directory while the application is closed before trying a preview or restoring older data; see [the workspace guide](docs/WORKSPACE.md#upgrading-an-existing-installation).
 
