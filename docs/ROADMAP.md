@@ -1,10 +1,10 @@
 # NetworkLuki CyberLab — development roadmap
 
-## Current workspace preview
+## Current release
 
 Version 0.2.0 brings daily tasks, server observations, development review, bounded Python code review, local JSON/text utilities, a Digital Forensics Intelligence Lab, infrastructure intelligence, and an optional AI assistant into the existing English desktop workbench. Network checks, web/TLS observations, file hashing, static binary inspection, project labels, and JSON history remain available. The intended targets are Windows, Linux, and macOS; intended support is distinct from verified behavior.
 
-The workspace branch builds Windows x64 and Debian 13 amd64 installers as CI artifacts, without automatically publishing a release. The existing published release is 0.1.2 and does not contain the new workspace pages. macOS remains source-only and unverified. See [VERIFICATION.md](VERIFICATION.md) for evidence of actual checks and [BUILDING.md](BUILDING.md) for build mechanics.
+Version 0.2.0 is distributed as Windows x64 and Debian 13 amd64 installers that the release workflow tests, installs and smoke-tests before publishing. The previous 0.1.2 release does not contain the workspace pages. macOS remains source-only and unverified. See [VERIFICATION.md](VERIFICATION.md) for evidence of actual checks and [BUILDING.md](BUILDING.md) for build mechanics.
 
 ## Architecture
 

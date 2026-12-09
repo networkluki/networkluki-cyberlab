@@ -1,8 +1,8 @@
-# Workspace guide — 0.2.0 preview
+# Workspace guide — 0.2.0
 
 The workspace brings daily work, server observations, and development review into one project context. The existing Network, Web / TLS, File analysis, Binary analysis, and History pages remain available. The interface is English; the footer retains `Skapat av Luki Hackwell` and `Powered by networkluki.com`.
 
-This guide describes the preview source and its configured CI builds. The published 0.1.2 release does not contain these workspace features. Check [VERIFICATION.md](VERIFICATION.md) and the relevant CI reports for actual validation status.
+This guide describes CyberLab 0.2.0. Releases up to 0.1.2 do not contain these workspace features. Check [VERIFICATION.md](VERIFICATION.md) and the verification reports attached to each release for actual validation status. The Forensics lab and Infrastructure intel pages have their own guides: [FORENSICS_LAB.md](FORENSICS_LAB.md) and [INFRASTRUCTURE_INTEL.md](INFRASTRUCTURE_INTEL.md).
 
 ## Daily tasks
 
@@ -88,9 +88,9 @@ Successful AI results save the exact `input_evidence`, `question`, `response`, m
 
 ## Upgrading an existing installation
 
-Close CyberLab and preserve a copy of its application-data directory before trying the preview. On the first open of an existing results-only database, the app creates **`results.pre-workspace.sqlite3`** before adding the tasks table. The backup uses SQLite's backup API, includes committed WAL data, and has private POSIX permissions (`0600`). Existing results remain in the active database.
+Close CyberLab and preserve a copy of its application-data directory before upgrading to 0.2.0. In-place upgrades of an installed 0.1.2 package have not been tested. On the first open of an existing results-only database, the app creates **`results.pre-workspace.sqlite3`** before adding the tasks table. The backup uses SQLite's backup API, includes committed WAL data, and has private POSIX permissions (`0600`). Existing results remain in the active database.
 
-The backup name is reserved and never overwritten. If that path already exists, migration stops; preserve or move the earlier backup while the app is closed, then retry. A failure to create the backup also stops migration. New databases and already-migrated databases do not create another pre-workspace backup.
+The backup name is reserved and never overwritten. If that path already exists, migration stops; preserve or move the earlier backup while the app is closed, then retry. A failure to create the backup also stops migration. New databases and already-migrated databases do not create another pre-workspace backup. The Forensics lab custody table and the Infrastructure intel tables are added later with `CREATE TABLE IF NOT EXISTS`; this does not modify existing results or tasks, and no separate backup is made for it.
 
 This backup is unencrypted and predates subsequent tasks/results. To roll back, close all app instances, preserve the current data directory separately, and restore the pre-workspace database into a clean application-data directory without carrying over the newer SQLite companion files. This discards later workspace data from the restored active database; retain your copy if you need it. An automatic rollback or merge is not implemented.
 

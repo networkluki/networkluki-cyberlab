@@ -73,10 +73,14 @@ class FakeDNS:
             except OSError:
                 continue
             response = self.answer(query)
-            if self.spoof_first:
-                self.spoof_first = False
-                self.udp.sendto(bytes([response[0] ^ 0xFF]) + response[1:], peer)
-            self.udp.sendto(response, peer)
+            try:
+                if self.spoof_first:
+                    self.spoof_first = False
+                    self.udp.sendto(bytes([response[0] ^ 0xFF]) + response[1:], peer)
+                self.udp.sendto(response, peer)
+            except OSError:  # the socket is closed when the test ends (Windows raises WinError 10038)
+                if self.stop.is_set():
+                    return
 
     def _serve_tcp(self):
         self.tcp.settimeout(0.1)
@@ -86,10 +90,13 @@ class FakeDNS:
             except OSError:
                 continue
             with connection:
-                length = struct.unpack(">H", connection.recv(2))[0]
-                query = connection.recv(length)
-                response = self.answer(query, tcp=True)
-                connection.sendall(struct.pack(">H", len(response)) + response)
+                try:
+                    length = struct.unpack(">H", connection.recv(2))[0]
+                    query = connection.recv(length)
+                    response = self.answer(query, tcp=True)
+                    connection.sendall(struct.pack(">H", len(response)) + response)
+                except (OSError, struct.error):  # client gave up or the test is ending
+                    continue
 
     def close(self):
         self.stop.set()

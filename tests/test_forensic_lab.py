@@ -1,5 +1,6 @@
 """Digital Forensics Intelligence Lab tests with generated fixtures only."""
 
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -456,12 +457,16 @@ class CustodyAndReportTests(unittest.TestCase):
         chain = self.store.verify_custody_chain("Case")
         self.assertTrue(chain["valid"])
         self.assertEqual(chain["events"], 3)
-        with sqlite3.connect(self.store.path) as connection:
+        # closing() is required: sqlite3's own context manager commits but leaves the file open,
+        # which Windows then refuses to delete during temporary-directory cleanup.
+        with closing(sqlite3.connect(self.store.path)) as connection, connection:
             connection.execute("UPDATE custody_events SET note = 'edited' WHERE sequence = 2")
         chain = self.store.verify_custody_chain("Case")
         self.assertFalse(chain["valid"])
         self.assertTrue(any("content does not match" in problem for problem in chain["problems"]))
-        with sqlite3.connect(self.store.path) as connection:
+        # closing() is required: sqlite3's own context manager commits but leaves the file open,
+        # which Windows then refuses to delete during temporary-directory cleanup.
+        with closing(sqlite3.connect(self.store.path)) as connection, connection:
             connection.execute("DELETE FROM custody_events WHERE sequence = 2")
         problems = " ".join(self.store.verify_custody_chain("Case")["problems"])
         self.assertIn("Sequence gap", problems)

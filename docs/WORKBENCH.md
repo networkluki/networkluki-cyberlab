@@ -1,8 +1,7 @@
 # Security, utilities and AI in one workspace
 
-This guide describes the Code review and Utilities additions integrated into the
-0.2.0 workspace preview. The published 0.1.2 installers do not include these
-pages. The interface remains English and the author/powered-by footer is unchanged.
+This guide describes the Code review and Utilities pages in CyberLab 0.2.0.
+Releases up to 0.1.2 do not include these pages. The interface remains English and the author/powered-by footer is unchanged.
 
 ## One connected workflow
 

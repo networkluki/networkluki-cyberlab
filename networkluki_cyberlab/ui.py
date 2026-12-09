@@ -67,7 +67,7 @@ QLabel#stat { font-size: 34px; font-weight: 700; color: #63decb; }
 QLabel#status { color: #71dfca; background: #14332f; border-radius: 8px; padding: 7px 12px; }
 QLabel#footer { color: #8398b0; font-size: 11px; }
 QListWidget#navigation { background: transparent; border: none; outline: none; }
-QListWidget#navigation::item { padding: 10px 12px; margin: 2px 0; border-radius: 7px;
+QListWidget#navigation::item { padding: 5px 12px; margin: 1px 0; border-radius: 7px;
                               color: #a8bbcf; }
 QListWidget#navigation::item:selected { background: #173849; color: #87f2de; }
 QListWidget#navigation::item:hover { background: #192b40; }
@@ -284,7 +284,7 @@ class MainWindow(QMainWindow):
         self.intel_graph_data: dict = {"nodes": [], "edges": []}
         self.intel_focus: int | None = None
         self.context_fields: list[QLineEdit] = []
-        self.setWindowTitle(f"NetworkLuki CyberLab · v{__version__} MVP")
+        self.setWindowTitle(f"NetworkLuki CyberLab · v{__version__}")
         self.resize(1240, 850)
         self.setMinimumSize(960, 700)
         self.setStyleSheet(STYLESHEET)
@@ -300,7 +300,7 @@ class MainWindow(QMainWindow):
         sidebar.setObjectName("sidebar")
         sidebar.setFixedWidth(224)
         side = QVBoxLayout(sidebar)
-        side.setContentsMargins(20, 28, 20, 20)
+        side.setContentsMargins(20, 22, 20, 16)
         brand = label("NL", "logo")
         brand.setFixedSize(49, 49)
         brand.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -308,14 +308,14 @@ class MainWindow(QMainWindow):
         side.addSpacing(13)
         side.addWidget(label("NetworkLuki", "wordmark"))
         side.addWidget(label("CYBERLAB", "eyebrow"))
-        side.addSpacing(24)
+        side.addSpacing(14)
         self.navigation = QListWidget()
         self.navigation.setObjectName("navigation")
         for name in PAGE_NAMES:
             self.navigation.addItem(QListWidgetItem(name))
         self.navigation.currentRowChanged.connect(self._navigate)
         side.addWidget(self.navigation, 1)
-        side.addWidget(label(f"v{__version__}  ·  MVP", "eyebrow"))
+        side.addWidget(label(f"v{__version__}", "eyebrow"))
         side.addWidget(label("Local results\nNo administrator privileges required", "footer", True))
         outer.addWidget(sidebar)
 
@@ -385,8 +385,31 @@ class MainWindow(QMainWindow):
     def _overview_page(self) -> QWidget:
         page, layout = self._page(
             "YOUR UNIFIED WORKSPACE", "Plan. Inspect. Understand.",
-            "Daily work, server observations and development reviews — connected by project, evidence and optional AI assistance.",
+            "Digital forensics, infrastructure intelligence, daily work, server observations and development reviews — "
+            "connected by project, evidence and optional AI assistance.",
         )
+        investigation = QHBoxLayout()
+        self.overview_investigation_buttons: dict[int, QPushButton] = {}
+        for eyebrow, title, description, button_text, destination in (
+            ("FORENSICS / EVIDENCE", "Digital Forensics Intelligence Lab",
+             "Hash and verify evidence, analyze disk and memory images, extract metadata, rebuild timelines and keep a "
+             "hash-chained chain of custody with case reports.", "Open Forensics lab", LAB_PAGE),
+            ("INTELLIGENCE / PUBLIC INFRASTRUCTURE", "Infrastructure intel",
+             "Map domains, IP addresses, AS numbers and certificates from DNS, RDAP and CT with DNSSEC validation, "
+             "history, a knowledge graph and watchlists.", "Open Infrastructure intel", INTEL_PAGE),
+        ):
+            frame, content = card()
+            frame.setMinimumWidth(0)
+            content.addWidget(label(eyebrow, "eyebrow"))
+            content.addWidget(label(title, "section"))
+            content.addWidget(label(description, "muted", True))
+            button = QPushButton(button_text)
+            button.setObjectName("primary")
+            button.clicked.connect(lambda checked=False, row=destination: self.navigation.setCurrentRow(row))
+            content.addWidget(button, 0, Qt.AlignmentFlag.AlignLeft)
+            self.overview_investigation_buttons[destination] = button
+            investigation.addWidget(frame, 1)
+        layout.addLayout(investigation)
         focus = QHBoxLayout()
         for eyebrow, title, description, destination in (
             ("01 / EVERYDAY", "Daily tasks", "Track work, due dates and review tasks linked to evidence.", 6),
@@ -435,10 +458,6 @@ class MainWindow(QMainWindow):
             ("04  /  BINARY ANALYSIS", "Strings / hex", "Inspect signatures, strings and hex without running the file.", 4),
             ("05  /  CODE REVIEW", "Python AST review", "Find five bounded risky-code patterns without executing source.", 10),
             ("06  /  UTILITIES", "JSON / text comparison", "Format strict JSON and compare bounded text locally.", 11),
-            ("07  /  FORENSICS LAB", "Digital Forensics Intelligence Lab",
-             "Evidence hashing, disk and memory images, metadata, timelines, custody log and case reports.", LAB_PAGE),
-            ("08  /  INFRASTRUCTURE INTEL", "Internet infrastructure graph",
-             "DNS, RDAP, ASN and certificate relations with history, a knowledge graph and watchlists.", INTEL_PAGE),
         )
         for index, (eyebrow, title, description, destination) in enumerate(tools):
             frame, content = card()
@@ -450,7 +469,7 @@ class MainWindow(QMainWindow):
             content.addWidget(button)
             grid.addWidget(frame, index // 2, index % 2)
         layout.addLayout(grid)
-        layout.addWidget(label("MVP · Observations support further analysis; they do not certify that a system is secure.", "muted", True))
+        layout.addWidget(label("Observations support further analysis; they do not certify that a system is secure.", "muted", True))
         layout.addStretch()
         return page
 

@@ -18,6 +18,11 @@ if QT_AVAILABLE:
     from networkluki_cyberlab.ui import MainWindow, PAGE_NAMES
 
 
+def ui_button_type():
+    from PySide6.QtWidgets import QPushButton
+    return QPushButton
+
+
 @unittest.skipUnless(QT_AVAILABLE, "Install project dependencies for GUI tests")
 class WorkbenchUiTests(unittest.TestCase):
     @classmethod
@@ -57,8 +62,50 @@ class WorkbenchUiTests(unittest.TestCase):
         for index in (9, 10, 11):
             self.window.navigation.setCurrentRow(index)
             self.assertEqual(self.window.pages.currentIndex(), index)
+        from networkluki_cyberlab import __version__
+        self.assertEqual(self.window.windowTitle(), f"NetworkLuki CyberLab · v{__version__}")
         self.assertEqual(self.window.footer_author.text(), "Skapat av Luki Hackwell")
         self.assertEqual(self.window.footer_powered.text(), "Powered by networkluki.com")
+
+    def test_overview_shows_forensics_and_intel_first(self):
+        from networkluki_cyberlab.ui import INTEL_PAGE, LAB_PAGE
+        buttons = self.window.overview_investigation_buttons
+        self.assertEqual(set(buttons), {LAB_PAGE, INTEL_PAGE})
+        self.window.navigation.setCurrentRow(0)
+        self.app.processEvents()
+        workspace = next(b for b in self.window.pages.widget(0).findChildren(ui_button_type())
+                         if b.text() == "Open workspace")
+        for button in buttons.values():
+            self.assertTrue(button.isVisible())
+            self.assertLess(button.mapToGlobal(button.rect().topLeft()).y(),
+                            workspace.mapToGlobal(workspace.rect().topLeft()).y())
+        for destination, button in buttons.items():
+            self.window.navigation.setCurrentRow(0)
+            button.click()
+            self.assertEqual(self.window.pages.currentIndex(), destination)
+        tools = [b for b in self.window.pages.widget(0).findChildren(ui_button_type()) if b.text() == "Open tool"]
+        self.assertEqual(len(tools), 6)  # the lab and intel are not repeated in the tool grid
+
+    def test_every_page_fits_in_the_sidebar_at_minimum_size(self):
+        target = self.window.minimumSize()
+        self.window.resize(target)
+        navigation = self.window.navigation
+        # Resizing and relayout are asynchronous on some platforms (Windows CI needed more
+        # than one event pass); wait for the real geometry instead of reading stale values.
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            self.app.processEvents()
+            if self.window.size() == target and navigation.viewport().height() > 0:
+                break
+            time.sleep(0.01)
+        self.app.processEvents()
+        available = navigation.viewport().height()
+        needed = sum(navigation.sizeHintForRow(row) for row in range(navigation.count()))
+        details = (f"window {self.window.width()}x{self.window.height()}, viewport "
+                   f"{navigation.viewport().width()}x{available}, rows need {needed}")
+        self.assertEqual(self.window.size(), target, details)
+        self.assertLessEqual(needed, available, details)
+        self.assertEqual(navigation.verticalScrollBar().maximum(), 0, details)
 
     def test_review_uses_selected_source_without_changing_it(self):
         source = self.root / "review.py"
