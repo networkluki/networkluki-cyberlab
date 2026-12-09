@@ -67,7 +67,7 @@ QLabel#stat { font-size: 34px; font-weight: 700; color: #63decb; }
 QLabel#status { color: #71dfca; background: #14332f; border-radius: 8px; padding: 7px 12px; }
 QLabel#footer { color: #8398b0; font-size: 11px; }
 QListWidget#navigation { background: transparent; border: none; outline: none; }
-QListWidget#navigation::item { padding: 10px 12px; margin: 2px 0; border-radius: 7px;
+QListWidget#navigation::item { padding: 5px 12px; margin: 1px 0; border-radius: 7px;
                               color: #a8bbcf; }
 QListWidget#navigation::item:selected { background: #173849; color: #87f2de; }
 QListWidget#navigation::item:hover { background: #192b40; }
@@ -300,7 +300,7 @@ class MainWindow(QMainWindow):
         sidebar.setObjectName("sidebar")
         sidebar.setFixedWidth(224)
         side = QVBoxLayout(sidebar)
-        side.setContentsMargins(20, 28, 20, 20)
+        side.setContentsMargins(20, 22, 20, 16)
         brand = label("NL", "logo")
         brand.setFixedSize(49, 49)
         brand.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -308,7 +308,7 @@ class MainWindow(QMainWindow):
         side.addSpacing(13)
         side.addWidget(label("NetworkLuki", "wordmark"))
         side.addWidget(label("CYBERLAB", "eyebrow"))
-        side.addSpacing(24)
+        side.addSpacing(14)
         self.navigation = QListWidget()
         self.navigation.setObjectName("navigation")
         for name in PAGE_NAMES:

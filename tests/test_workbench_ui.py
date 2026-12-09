@@ -86,6 +86,16 @@ class WorkbenchUiTests(unittest.TestCase):
         tools = [b for b in self.window.pages.widget(0).findChildren(ui_button_type()) if b.text() == "Open tool"]
         self.assertEqual(len(tools), 6)  # the lab and intel are not repeated in the tool grid
 
+    def test_every_page_fits_in_the_sidebar_at_minimum_size(self):
+        self.window.resize(self.window.minimumSize())
+        self.app.processEvents()
+        navigation = self.window.navigation
+        self.assertEqual(navigation.verticalScrollBar().maximum(), 0)
+        viewport = navigation.viewport().rect()
+        for row in range(navigation.count()):
+            with self.subTest(page=navigation.item(row).text()):
+                self.assertTrue(viewport.contains(navigation.visualItemRect(navigation.item(row))))
+
     def test_review_uses_selected_source_without_changing_it(self):
         source = self.root / "review.py"
         original = "value = eval(user_input)\n"
