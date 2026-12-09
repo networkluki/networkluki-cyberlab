@@ -1,6 +1,6 @@
 # NetworkLuki CyberLab
 
-**Version 0.2.0**
+**Version 0.2.0** — released 2026-12-09 · [release page](https://github.com/networkluki/networkluki-cyberlab/releases/tag/v0.2.0)
 
 ![NetworkLuki CyberLab overview](docs/overview.png)
 
@@ -10,14 +10,32 @@ The intended desktop targets are **Windows, Linux, and macOS**, using Python and
 
 ## Native installers
 
-Download installers from [GitHub Releases](https://github.com/networkluki/networkluki-cyberlab/releases). Each release attaches `SHA256SUMS`, `SOURCE_COMMIT.txt` and the installation-verification reports of the workflow run that built it; those reports cover only the checks that run performed. The previous 0.1.2 release, without the workspace pages, remains available there.
+The current release is **[0.2.0](https://github.com/networkluki/networkluki-cyberlab/releases/tag/v0.2.0)**, published on 2026-12-09 from commit `46e4c1d`. Besides the installers, the release attaches:
+- `SHA256SUMS` and `SOURCE_COMMIT.txt`
+- the corresponding Qt/PySide sources
+- the build and installation-verification reports of the workflow run that built it
 
-Native packages include Python and Qt. The Windows installer (`NetworkLuki-CyberLab-0.2.0-Setup-x64.exe`) is unsigned and installs for the current user. The Debian package requires administrator privileges to install, then runs as a normal desktop application:
+In that run, the installed application passed all 16 smoke checks on Windows Server 2025 and Debian 13. The reports cover only the checks that run performed. The previous 0.1.2 release, without the workspace pages, remains available under [GitHub Releases](https://github.com/networkluki/networkluki-cyberlab/releases).
+
+| Platform | File | SHA-256 |
+| --- | --- | --- |
+| Windows x64 | `NetworkLuki-CyberLab-0.2.0-Setup-x64.exe` | `fbaf48f80e8c167b45b7d061b0e37802ad749f46c2774defc9031bc8c8373be0` |
+| Debian 13 amd64 | `networkluki-cyberlab_0.2.0_amd64.deb` | `3739c8234b9201ff96f627b5c55975864f9cba5553eb550ea52e8a9555d766a3` |
+
+Native packages include Python and Qt. The Windows installer is unsigned and installs for the current user without administrator privileges; Windows SmartScreen may warn. The Debian package requires administrator privileges to install, then runs as a normal desktop application:
 
 ```bash
-sha256sum -c --ignore-missing SHA256SUMS
+base=https://github.com/networkluki/networkluki-cyberlab/releases/download/v0.2.0
+curl -fL --remote-name-all "$base/networkluki-cyberlab_0.2.0_amd64.deb" "$base/SHA256SUMS"
+sha256sum -c --ignore-missing SHA256SUMS   # expect: networkluki-cyberlab_0.2.0_amd64.deb: OK
 sudo apt install ./networkluki-cyberlab_0.2.0_amd64.deb
 networkluki-cyberlab
+```
+
+On Windows, check the downloaded installer before running it. The comparison is case-insensitive:
+
+```powershell
+(Get-FileHash .\NetworkLuki-CyberLab-0.2.0-Setup-x64.exe -Algorithm SHA256).Hash -eq 'fbaf48f80e8c167b45b7d061b0e37802ad749f46c2774defc9031bc8c8373be0'
 ```
 
 When upgrading from 0.1.2, close CyberLab and back up its data directory first; see [upgrading](docs/WORKSPACE.md#upgrading-an-existing-installation). In-place upgrades have not been tested.
