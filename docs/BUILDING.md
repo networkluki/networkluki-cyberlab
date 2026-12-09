@@ -23,4 +23,11 @@ Each build executes the bundled application's isolated `--smoke-test NEW_REPORT_
 
 The publishing job requires both installer verification reports, uploads a draft release, and publishes only after all asset uploads succeed. It does not overwrite an existing release. Build artifacts include checksums, the source commit and verification reports. Binaries are not code-signed by this workflow.
 
-The `codex/workspace-0.2.0` preview branch runs the native build and installation checks and uploads `package-windows` and `package-deb` CI artifacts. Its publishing job is deliberately skipped. A workflow run dispatched on `main` can publish the version declared by that checked-out source after both native jobs pass.
+The workflow runs on `workflow_dispatch` (and on pushes to the legacy `codex/release-0.1.2` and `codex/workspace-0.2.0` branches). Every run prepares sources and licenses, tests, builds, smoke-tests and installation-verifies both packages, and uploads `package-windows`, `package-deb`, `third-party-licenses` and `corresponding-sources` artifacts for 14 days.
+
+The `publish` job runs only for `refs/heads/main` (and the legacy `codex/release-0.1.2` branch), after both native jobs succeed. It publishes the version declared in `pyproject.toml` with `packaging/release-notes.md` as the release text. It first creates the tag `v<version>` on the exact built commit and fails if that tag already exists, so each version can be published once. To verify a release candidate without publishing, dispatch the workflow on another branch that points at the same commit. Its `publish` job is skipped:
+
+```bash
+gh workflow run release.yml --ref <verification-branch>   # build, test and install-verify only
+gh workflow run release.yml --ref main                    # additionally publishes v<version>
+```

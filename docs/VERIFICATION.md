@@ -1,5 +1,16 @@
 # Verification
 
+## 0.2.0 native release workflow
+
+The release workflow was dispatched on a verification branch, so its `publish` job was skipped, both times on 2026-12-09:
+
+- **Run 48241544842** on `fb8b263`, the merge of PR #5, identical to `main` at the time. Sources and Debian 13 succeeded. Windows failed in the test step: 225 of 226 tests passed, and `test_chain_detects_edits_and_deletions` failed with `WinError 32`. That test left a `sqlite3` connection open through the module's context manager, which commits but does not close, so Windows could not delete the temporary database. Packaging and installation were therefore not run on Windows.
+- **Run 48242023621** on `1f2b150`, with the test closing its connection explicitly. Every job succeeded:
+  - **Windows Server 2025:** 226 tests passed, 5 skipped (POSIX-only). The packaged smoke test passed. The Inno Setup installer was installed, the installed application's `--smoke-test` passed, and the application was uninstalled.
+  - **Debian 13:** 226 tests passed. The packaged and extracted-`.deb` smoke tests passed. The package was installed with `apt-get`, the installed application's `--smoke-test` passed under Xvfb, and the package was removed.
+
+The installed smoke test includes the evidence-integrity, custody-chain, case-report, intelligence-graph and DNSSEC-verifier checks, and it must report the expected version. The packages and verification reports were kept as 14-day CI artifacts. The published release carries the reports of the run that builds it. Not covered: in-place upgrades from 0.1.2, code signing, macOS, and desktop configurations other than these CI runners.
+
 ## DNSSEC validation
 
 Executed on 2026-12-08 in the Ubuntu 24.04.5 LTS x86_64 container with Python 3.13.18 and PySide6-Essentials 6.12.0:
@@ -58,7 +69,9 @@ Executed on 2026-12-08 in an Ubuntu 24.04.5 LTS x86_64 container with Python 3.1
 
 Not verified: native Windows/macOS behavior of the lab page, real disk images from physical media, real memory captures (LiME/WinPmem/crash dumps from live systems), Office documents produced by Microsoft Office, and AI hypothesis quality with a real model.
 
-## 0.2.0 unified workspace preview
+## 0.2.0 workspace checks during development (historical, 2026-11-15)
+
+This section records checks of the workspace preview before the later additions. It is kept as history; the sections above describe the final 0.2.0 tree.
 
 Executed on 2026-11-15 with Linux x86_64, Python 3.12.14 and PySide6 6.12.0:
 

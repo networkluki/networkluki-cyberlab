@@ -23,7 +23,7 @@ Primary references, checked **2026-11-14**:
 
 ## Planned integrations
 
-Nmap, TShark, YARA, and Ghidra are mentioned in the roadmap only. They are not bundled, required, or executed by the 0.2.0 workspace preview. Their dependency, licensing, and distribution requirements must be reviewed before an integration is released.
+Nmap, TShark, YARA, and Ghidra are mentioned in the roadmap only. They are not bundled, required, or executed by CyberLab 0.2.0. Their dependency, licensing, and distribution requirements must be reviewed before an integration is released.
 
 ## Optional AI service and models
 

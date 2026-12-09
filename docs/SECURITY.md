@@ -1,6 +1,6 @@
 # Security model
 
-NetworkLuki CyberLab 0.2.0 is a local, unprivileged workspace preview. Use network functions only within your authorized scope. The application does not establish ownership or authorization and does not provide a security boundary against another process running as the same user.
+NetworkLuki CyberLab 0.2.0 is a local, unprivileged workspace. Use network functions only within your authorized scope. The application does not establish ownership or authorization and does not provide a security boundary against another process running as the same user.
 
 ## Network and file boundaries
 
@@ -75,4 +75,4 @@ An open port, missing header, threshold crossing, keyword match, syntax pattern,
 
 The app is not a malware sandbox. No dynamic plugin loading or third-party security-tool execution is included. Keep untrusted-file handling appropriately isolated.
 
-The 0.2.0 workspace branch builds Windows x64 and Debian 13 amd64 preview artifacts without automatically publishing a release. Consult [VERIFICATION.md](VERIFICATION.md) for actual checks. Windows installers are unsigned; macOS remains source-only and unverified. Code signing, notarization, automatic update verification, and automatic rollback are not implemented.
+Release builds produce Windows x64 and Debian 13 amd64 installers that the release workflow tests and installation-verifies before publishing; each release attaches its verification reports and checksums. Consult [VERIFICATION.md](VERIFICATION.md) for actual checks. Windows installers are unsigned; macOS remains source-only and unverified. Code signing, notarization, automatic update verification, and automatic rollback are not implemented.

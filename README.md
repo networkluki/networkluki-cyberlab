@@ -1,29 +1,32 @@
 # NetworkLuki CyberLab
 
-**Version 0.2.0 — workspace preview**
+**Version 0.2.0**
 
 ![NetworkLuki CyberLab overview](docs/overview.png)
 
 An open-source desktop workspace with an English interface for **daily tasks, server observations, development review, bounded Python code review, local JSON/text utilities, a Digital Forensics Intelligence Lab, and infrastructure intelligence**, with an optional AI assistant. Scoped network checks, web/TLS inspection, file hashing, static binary inspection, and project-based JSON history remain available.
 
-The intended desktop targets are **Windows, Linux, and macOS**, using Python and Qt for Python. This is a bounded workspace preview, not a complete penetration-testing suite or a claim of being the “most advanced” security tool. The `codex/workspace-0.2.0` branch is configured to build Windows x64 and Debian 13 amd64 installers as CI artifacts; it does not automatically publish a release. macOS remains a source-only target without platform verification. See the [verification notes](docs/VERIFICATION.md) for checks actually performed.
+The intended desktop targets are **Windows, Linux, and macOS**, using Python and Qt for Python. This is a bounded workspace, not a complete penetration-testing suite or a claim of being the “most advanced” security tool. Release builds produce Windows x64 and Debian 13 amd64 installers that the release workflow tests, installs and smoke-tests before publishing; see [building](docs/BUILDING.md). macOS remains a source-only target without platform verification. See the [verification notes](docs/VERIFICATION.md) for checks actually performed.
 
 ## Native installers
 
-The existing published release is **0.1.2**, available from [GitHub Releases](https://github.com/networkluki/networkluki-cyberlab/releases). It contains the earlier security workbench, without the new workspace pages. For 0.2.0 preview installers, use the artifacts from a successful workspace-branch [Actions run](https://github.com/networkluki/networkluki-cyberlab/actions) and inspect its verification reports; a configured build is not proof that an artifact has passed.
+Download installers from [GitHub Releases](https://github.com/networkluki/networkluki-cyberlab/releases). Each release attaches `SHA256SUMS`, `SOURCE_COMMIT.txt` and the installation-verification reports of the workflow run that built it; those reports cover only the checks that run performed. The previous 0.1.2 release, without the workspace pages, remains available there.
 
-Native packages include Python and Qt. The Windows installer is unsigned and installs for the current user. The Debian package requires administrator privileges to install, then runs as a normal desktop application. For the published 0.1.2 package:
+Native packages include Python and Qt. The Windows installer (`NetworkLuki-CyberLab-0.2.0-Setup-x64.exe`) is unsigned and installs for the current user. The Debian package requires administrator privileges to install, then runs as a normal desktop application:
 
 ```bash
-sudo apt install ./networkluki-cyberlab_0.1.2_amd64.deb
+sha256sum -c --ignore-missing SHA256SUMS
+sudo apt install ./networkluki-cyberlab_0.2.0_amd64.deb
 networkluki-cyberlab
 ```
+
+When upgrading from 0.1.2, close CyberLab and back up its data directory first; see [upgrading](docs/WORKSPACE.md#upgrading-an-existing-installation). In-place upgrades have not been tested.
 
 The footer displays `Skapat av Luki Hackwell` on the left and `Powered by networkluki.com` on the right. The rest of the application interface is English.
 
 ## Implemented modules
 
-| Workspace page | Available in the 0.2.0 preview | Boundaries |
+| Workspace page | Available in 0.2.0 | Boundaries |
 | --- | --- | --- |
 | Daily tasks | Project checklist, optional due dates, open/done status, links to evidence records | At most 1,000 tasks per project; the table shows the latest 200; no scheduled execution or notifications |
 | Servers | On-demand local snapshot, imported server JSON, keyword-based log review | Point-in-time observations only; no SSH, agents, continuous polling, or system changes |
