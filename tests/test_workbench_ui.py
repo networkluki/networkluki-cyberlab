@@ -87,14 +87,25 @@ class WorkbenchUiTests(unittest.TestCase):
         self.assertEqual(len(tools), 6)  # the lab and intel are not repeated in the tool grid
 
     def test_every_page_fits_in_the_sidebar_at_minimum_size(self):
-        self.window.resize(self.window.minimumSize())
-        self.app.processEvents()
+        target = self.window.minimumSize()
+        self.window.resize(target)
         navigation = self.window.navigation
-        self.assertEqual(navigation.verticalScrollBar().maximum(), 0)
-        viewport = navigation.viewport().rect()
-        for row in range(navigation.count()):
-            with self.subTest(page=navigation.item(row).text()):
-                self.assertTrue(viewport.contains(navigation.visualItemRect(navigation.item(row))))
+        # Resizing and relayout are asynchronous on some platforms (Windows CI needed more
+        # than one event pass); wait for the real geometry instead of reading stale values.
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            self.app.processEvents()
+            if self.window.size() == target and navigation.viewport().height() > 0:
+                break
+            time.sleep(0.01)
+        self.app.processEvents()
+        available = navigation.viewport().height()
+        needed = sum(navigation.sizeHintForRow(row) for row in range(navigation.count()))
+        details = (f"window {self.window.width()}x{self.window.height()}, viewport "
+                   f"{navigation.viewport().width()}x{available}, rows need {needed}")
+        self.assertEqual(self.window.size(), target, details)
+        self.assertLessEqual(needed, available, details)
+        self.assertEqual(navigation.verticalScrollBar().maximum(), 0, details)
 
     def test_review_uses_selected_source_without_changing_it(self):
         source = self.root / "review.py"
