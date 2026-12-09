@@ -57,6 +57,8 @@ class WorkbenchUiTests(unittest.TestCase):
         for index in (9, 10, 11):
             self.window.navigation.setCurrentRow(index)
             self.assertEqual(self.window.pages.currentIndex(), index)
+        from networkluki_cyberlab import __version__
+        self.assertEqual(self.window.windowTitle(), f"NetworkLuki CyberLab · v{__version__}")
         self.assertEqual(self.window.footer_author.text(), "Skapat av Luki Hackwell")
         self.assertEqual(self.window.footer_powered.text(), "Powered by networkluki.com")
 

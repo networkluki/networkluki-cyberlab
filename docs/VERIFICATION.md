@@ -9,6 +9,8 @@ The release workflow was dispatched on a verification branch, so its `publish` j
   - **Windows Server 2025:** 226 tests passed, 5 skipped (POSIX-only). The packaged smoke test passed. The Inno Setup installer was installed, the installed application's `--smoke-test` passed, and the application was uninstalled.
   - **Debian 13:** 226 tests passed. The packaged and extracted-`.deb` smoke tests passed. The package was installed with `apt-get`, the installed application's `--smoke-test` passed under Xvfb, and the package was removed.
 
+`docs/overview.png` was re-rendered on 2026-12-09 after removing the "MVP" labels from the window title, sidebar and overview. It is a Qt offscreen render at 1200 × 850 with the Fusion style and the application's default font settings, not a capture of a native desktop session.
+
 The installed smoke test includes the evidence-integrity, custody-chain, case-report, intelligence-graph and DNSSEC-verifier checks, and it must report the expected version. The packages and verification reports were kept as 14-day CI artifacts. The published release carries the reports of the run that builds it. Not covered: in-place upgrades from 0.1.2, code signing, macOS, and desktop configurations other than these CI runners.
 
 ## DNSSEC validation

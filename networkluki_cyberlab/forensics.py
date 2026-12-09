@@ -66,7 +66,7 @@ def _open_regular(path: str, max_bytes: int | None = None) -> Iterator[tuple[Pat
         raise ValueError("Only regular files can be analyzed.")
     if max_bytes is None:
         if before.st_size > MAX_FILE_BYTES:
-            raise ValueError("File exceeds the MVP limit of 2 GiB.")
+            raise ValueError("File exceeds the 2 GiB limit for file analysis.")
     elif before.st_size > max_bytes:
         raise ValueError(f"File exceeds the {max_bytes:,}-byte limit for this analysis.")
 

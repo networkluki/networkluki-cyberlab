@@ -284,7 +284,7 @@ class MainWindow(QMainWindow):
         self.intel_graph_data: dict = {"nodes": [], "edges": []}
         self.intel_focus: int | None = None
         self.context_fields: list[QLineEdit] = []
-        self.setWindowTitle(f"NetworkLuki CyberLab · v{__version__} MVP")
+        self.setWindowTitle(f"NetworkLuki CyberLab · v{__version__}")
         self.resize(1240, 850)
         self.setMinimumSize(960, 700)
         self.setStyleSheet(STYLESHEET)
@@ -315,7 +315,7 @@ class MainWindow(QMainWindow):
             self.navigation.addItem(QListWidgetItem(name))
         self.navigation.currentRowChanged.connect(self._navigate)
         side.addWidget(self.navigation, 1)
-        side.addWidget(label(f"v{__version__}  ·  MVP", "eyebrow"))
+        side.addWidget(label(f"v{__version__}", "eyebrow"))
         side.addWidget(label("Local results\nNo administrator privileges required", "footer", True))
         outer.addWidget(sidebar)
 
@@ -450,7 +450,7 @@ class MainWindow(QMainWindow):
             content.addWidget(button)
             grid.addWidget(frame, index // 2, index % 2)
         layout.addLayout(grid)
-        layout.addWidget(label("MVP · Observations support further analysis; they do not certify that a system is secure.", "muted", True))
+        layout.addWidget(label("Observations support further analysis; they do not certify that a system is secure.", "muted", True))
         layout.addStretch()
         return page
 
