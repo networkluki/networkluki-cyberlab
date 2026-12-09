@@ -385,8 +385,31 @@ class MainWindow(QMainWindow):
     def _overview_page(self) -> QWidget:
         page, layout = self._page(
             "YOUR UNIFIED WORKSPACE", "Plan. Inspect. Understand.",
-            "Daily work, server observations and development reviews — connected by project, evidence and optional AI assistance.",
+            "Digital forensics, infrastructure intelligence, daily work, server observations and development reviews — "
+            "connected by project, evidence and optional AI assistance.",
         )
+        investigation = QHBoxLayout()
+        self.overview_investigation_buttons: dict[int, QPushButton] = {}
+        for eyebrow, title, description, button_text, destination in (
+            ("FORENSICS / EVIDENCE", "Digital Forensics Intelligence Lab",
+             "Hash and verify evidence, analyze disk and memory images, extract metadata, rebuild timelines and keep a "
+             "hash-chained chain of custody with case reports.", "Open Forensics lab", LAB_PAGE),
+            ("INTELLIGENCE / PUBLIC INFRASTRUCTURE", "Infrastructure intel",
+             "Map domains, IP addresses, AS numbers and certificates from DNS, RDAP and CT with DNSSEC validation, "
+             "history, a knowledge graph and watchlists.", "Open Infrastructure intel", INTEL_PAGE),
+        ):
+            frame, content = card()
+            frame.setMinimumWidth(0)
+            content.addWidget(label(eyebrow, "eyebrow"))
+            content.addWidget(label(title, "section"))
+            content.addWidget(label(description, "muted", True))
+            button = QPushButton(button_text)
+            button.setObjectName("primary")
+            button.clicked.connect(lambda checked=False, row=destination: self.navigation.setCurrentRow(row))
+            content.addWidget(button, 0, Qt.AlignmentFlag.AlignLeft)
+            self.overview_investigation_buttons[destination] = button
+            investigation.addWidget(frame, 1)
+        layout.addLayout(investigation)
         focus = QHBoxLayout()
         for eyebrow, title, description, destination in (
             ("01 / EVERYDAY", "Daily tasks", "Track work, due dates and review tasks linked to evidence.", 6),
@@ -435,10 +458,6 @@ class MainWindow(QMainWindow):
             ("04  /  BINARY ANALYSIS", "Strings / hex", "Inspect signatures, strings and hex without running the file.", 4),
             ("05  /  CODE REVIEW", "Python AST review", "Find five bounded risky-code patterns without executing source.", 10),
             ("06  /  UTILITIES", "JSON / text comparison", "Format strict JSON and compare bounded text locally.", 11),
-            ("07  /  FORENSICS LAB", "Digital Forensics Intelligence Lab",
-             "Evidence hashing, disk and memory images, metadata, timelines, custody log and case reports.", LAB_PAGE),
-            ("08  /  INFRASTRUCTURE INTEL", "Internet infrastructure graph",
-             "DNS, RDAP, ASN and certificate relations with history, a knowledge graph and watchlists.", INTEL_PAGE),
         )
         for index, (eyebrow, title, description, destination) in enumerate(tools):
             frame, content = card()
