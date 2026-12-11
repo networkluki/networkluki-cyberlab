@@ -2,7 +2,9 @@
 
 **Version 0.3.0** — released 2026-12-11 · [release page](https://github.com/networkluki/networkluki-cyberlab/releases/tag/v0.3.0)
 
-![NetworkLuki CyberLab overview](docs/overview.png)
+![NetworkLuki CyberLab overview, dark theme on the left and light theme on the right](docs/overview.png)
+
+*The overview page: dark theme on the left, light theme on the right.*
 
 An open-source desktop workspace for **daily tasks, server observations, development review, bounded Python code review, local JSON/text utilities, a Digital Forensics Intelligence Lab, and infrastructure intelligence**, with an optional AI assistant. Scoped network checks, web/TLS inspection, file hashing, static binary inspection, and project-based JSON history remain available.
 
