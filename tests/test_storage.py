@@ -81,6 +81,46 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(self.store.directory.stat().st_mode & 0o777, 0o700)
         self.assertEqual(self.store.path.stat().st_mode & 0o777, 0o600)
 
+    def test_preferences_are_validated_and_persist_across_instances(self):
+        self.assertIsNone(self.store.get_preference("language"))
+        self.store.set_preference("language", "sv")
+        self.store.set_preference("theme", "light")
+        self.store.set_preference("language", "en")  # replaces, never duplicates
+        reopened = Store(self.directory / "data")
+        self.assertEqual(reopened.get_preference("language"), "en")
+        self.assertEqual(reopened.get_preference("theme"), "light")
+        for name in ("", "Language", "font", "language; DROP TABLE preferences", None, 1):
+            with self.assertRaises(ValueError):
+                self.store.get_preference(name)
+            with self.assertRaises(ValueError):
+                self.store.set_preference(name, "en")
+        for value in ("", "a" * 33, "sv\n", "sv\x00", "svenskaå", None, 1):
+            with self.assertRaises(ValueError):
+                self.store.set_preference("theme", value)
+        self.assertEqual(self.store.get_preference("theme"), "light")
+
+    def test_tampered_preference_value_is_ignored(self):
+        connection = self.store._connect()
+        try:
+            with connection:
+                connection.execute("INSERT INTO preferences(name, value) VALUES ('theme', ?)", ("dark\x1b[31m",))
+        finally:
+            connection.close()
+        self.assertIsNone(self.store.get_preference("theme"))
+
+    def test_preferences_table_is_added_to_an_existing_database(self):
+        connection = self.store._connect()
+        try:
+            with connection:
+                connection.execute("DROP TABLE preferences")
+        finally:
+            connection.close()
+        self.store.add_result("lab", "files", {"kept": True})
+        reopened = Store(self.directory / "data")
+        reopened.set_preference("language", "sv")
+        self.assertEqual(reopened.get_preference("language"), "sv")
+        self.assertEqual(reopened.list_results("lab")[0]["result"], {"kept": True})
+
 
 if __name__ == "__main__":
     unittest.main()

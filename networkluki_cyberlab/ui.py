@@ -11,14 +11,14 @@ from typing import Callable
 
 from datetime import datetime, timezone
 
-from PySide6.QtCore import QLineF, QPointF, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QLibraryInfo, QLineF, QPointF, Qt, QThread, QTimer, QTranslator, Signal
 from PySide6.QtGui import QBrush, QCloseEvent, QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QGraphicsEllipseItem, QGraphicsItem,
+    QAbstractButton, QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QGraphicsEllipseItem, QGraphicsItem,
     QGraphicsLineItem, QGraphicsScene, QGraphicsSimpleTextItem, QGraphicsView, QGridLayout, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
     QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
-    QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout,
+    QSplitter, QStackedWidget, QTabBar, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout,
     QWidget,
 )
 
@@ -27,8 +27,9 @@ from .code_review import review_python
 from .network import tcp_scan, web_probe
 from .storage import MAX_GRAPH_EXPORT_BYTES, Store
 from .utilities import compare_text, format_json
-from . import ai, development, forensic_lab, intel, operations
+from . import ai, development, forensic_lab, i18n, intel, operations, themes
 from . import __version__
+from .i18n import Lazy, Number, Text, tr
 
 LOGGER = logging.getLogger(__name__)
 PAGE_NAMES = ("Overview", "Network", "Web & TLS", "File forensics", "Binary analysis",
@@ -36,8 +37,6 @@ PAGE_NAMES = ("Overview", "Network", "Web & TLS", "File forensics", "Binary anal
               "Code review", "Utilities", "Forensics lab", "Infrastructure intel")
 LAB_PAGE = PAGE_NAMES.index("Forensics lab")
 INTEL_PAGE = PAGE_NAMES.index("Infrastructure intel")
-INTEL_COLORS = {"domain": "#63decb", "ip": "#6aa7ff", "prefix": "#9b8cff", "netblock": "#c08cff",
-                "asn": "#f2b84b", "organization": "#f27a7a", "certificate": "#8fd16a"}
 WATCH_INTERVALS = (("Every hour", 60), ("Every 6 hours", 360), ("Daily", 1440), ("Weekly", 10080))
 MODULE_NAMES = {
     "network": "Network", "web": "Web & TLS", "forensics": "File forensics",
@@ -47,77 +46,40 @@ MODULE_NAMES = {
     "evidence": "Evidence integrity", "disk_image": "Disk image", "memory": "Memory image",
     "metadata": "Metadata", "timeline": "Timeline", "intel": "Infrastructure intel",
 }
-
-STYLESHEET = """
-QWidget { background: #0b1220; color: #dae5f2; font-size: 13px; }
-QMainWindow { background: #0b1220; }
-QFrame#sidebar { background: #101b2b; border-right: 1px solid #203148; }
-QFrame#sidebar QLabel { background: transparent; }
-QFrame#header { border-bottom: 1px solid #203148; }
-QFrame#card { background: #111e30; border: 1px solid #263a52; border-radius: 12px; }
-QFrame#card QLabel, QFrame#card QCheckBox { background: transparent; }
-QLabel#wordmark { font-size: 19px; font-weight: 700; color: #f1f7ff; }
-QLabel#logo { background: #173f48; color: #64e1cf; border: 1px solid #2d756e;
-              border-radius: 12px; font-size: 21px; font-weight: 700; }
-QLabel#muted { color: #93a8bf; }
-QLabel#eyebrow { color: #65dcca; font-size: 11px; font-weight: 700; }
-QLabel#title { font-size: 28px; font-weight: 700; color: #f1f7ff; }
-QLabel#section { font-size: 16px; font-weight: 600; color: #eef5fd; }
-QLabel#stat { font-size: 34px; font-weight: 700; color: #63decb; }
-QLabel#status { color: #71dfca; background: #14332f; border-radius: 8px; padding: 7px 12px; }
-QLabel#footer { color: #8398b0; font-size: 11px; }
-QListWidget#navigation { background: transparent; border: none; outline: none; }
-QListWidget#navigation::item { padding: 5px 12px; margin: 1px 0; border-radius: 7px;
-                              color: #a8bbcf; }
-QListWidget#navigation::item:selected { background: #173849; color: #87f2de; }
-QListWidget#navigation::item:hover { background: #192b40; }
-QLineEdit, QPlainTextEdit, QComboBox { background: #0b1625; border: 1px solid #30445d;
-                          border-radius: 7px; padding: 9px; selection-background-color: #245b6e; }
-QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus { border: 1px solid #55cdbb; }
-QComboBox QAbstractItemView { background: #14253a; color: #e4edf7; selection-background-color: #245b6e; }
-QComboBox::drop-down { border: none; width: 22px; }
-QLineEdit:disabled { color: #7c8da2; }
-QPushButton { background: #1b3046; border: 1px solid #344c66; border-radius: 7px;
-              padding: 10px 15px; color: #e4edf7; font-weight: 600; }
-QPushButton:hover { background: #27435d; border-color: #4e728e; }
-QPushButton:pressed { background: #15273a; }
-QPushButton#primary { background: #60d9c3; border-color: #60d9c3; color: #071b21; }
-QPushButton#primary:hover { background: #8ae8d7; border-color: #8ae8d7; }
-QPushButton:disabled, QPushButton#primary:disabled { background: #17283b;
-                                                  border-color: #26394e; color: #6e839b; }
-QCheckBox { spacing: 9px; padding: 6px 0; }
-QCheckBox::indicator { width: 17px; height: 17px; border: 1px solid #526b83;
-                      background: #0d1827; border-radius: 4px; }
-QCheckBox::indicator:checked { background: #5bd4be; border: 3px solid #285e5a; }
-QTableWidget { background: #0d1928; alternate-background-color: #111f30;
-               border: 1px solid #2a3d54; border-radius: 7px;
-               gridline-color: #20334a; selection-background-color: #214456; }
-QHeaderView::section { background: #17283b; color: #b6c9dc; border: none;
-                       border-bottom: 1px solid #2d435d; padding: 9px; text-align: left; }
-QScrollArea { background: transparent; border: none; }
-QScrollBar:vertical { background: #0c1727; width: 10px; margin: 0; }
-QScrollBar::handle:vertical { background: #314b65; border-radius: 4px; min-height: 25px; }
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
-QSplitter::handle { background: #20344a; height: 2px; }
-QToolTip { color: #edf7ff; background: #24394f; border: 1px solid #50708b; }
-"""
+THEME_NAMES = (("dark", "Dark"), ("light", "Light"))
+TASK_CATEGORY_NAMES = {"daily": "Daily work", "server": "Server operations", "development": "Development"}
+TASK_STATUS_NAMES = {"open": "Open", "done": "Done"}
+# Dynamic property for widgets whose text is a name or data value that is never translated.
+FIXED_TEXT = "i18nFixed"
+_TEXT_SETTERS = {"text": "setText", "placeholder": "setPlaceholderText", "tooltip": "setToolTip",
+                 "accessible": "setAccessibleName", "prefix": "setPrefix", "plain": "setPlainText"}
 
 
 class _GraphEdge(QGraphicsLineItem):
-    def __init__(self, edge: dict, source: "_GraphNode", target: "_GraphNode"):
+    def __init__(self, edge: dict, source: "_GraphNode", target: "_GraphNode", colors: dict):
         super().__init__()
-        self.source, self.target = source, target
-        ended = bool(edge.get("ended_at"))
-        pen = QPen(QColor("#56677d" if ended else "#3c5a78"), 1.4)
+        self.edge, self.source, self.target = edge, source, target
+        self.setZValue(-1)
+        source.edges.append(self)
+        target.edges.append(self)
+        self.apply_colors(colors)
+        self.retranslate()
+        self.refresh()
+
+    def apply_colors(self, colors: dict) -> None:
+        ended = bool(self.edge.get("ended_at"))
+        pen = QPen(QColor(colors["edge_ended" if ended else "edge"]), 1.4)
         if ended:
             pen.setStyle(Qt.PenStyle.DashLine)
         self.setPen(pen)
-        self.setZValue(-1)
-        self.setToolTip(f"{edge['relation']} [{edge['provenance']}]\nfirst seen {edge['first_seen'][:19]}\n"
-                        f"last seen {edge['last_seen'][:19]}" + (f"\nENDED {edge['ended_at'][:19]}" if ended else ""))
-        source.edges.append(self)
-        target.edges.append(self)
-        self.refresh()
+
+    def retranslate(self) -> None:
+        edge = self.edge
+        text = tr("{relation} [{provenance}]\nfirst seen {first}\nlast seen {last}", relation=edge["relation"],
+                  provenance=edge["provenance"], first=edge["first_seen"][:19], last=edge["last_seen"][:19])
+        if edge.get("ended_at"):
+            text += "\n" + tr("ENDED {time}", time=edge["ended_at"][:19])
+        self.setToolTip(text)
 
     def refresh(self) -> None:
         self.setLine(QLineF(self.source.pos(), self.target.pos()))
@@ -126,20 +88,28 @@ class _GraphEdge(QGraphicsLineItem):
 class _GraphNode(QGraphicsEllipseItem):
     RADIUS = 11
 
-    def __init__(self, node: dict, on_open: Callable[[int], None], focus: bool):
+    def __init__(self, node: dict, on_open: Callable[[int], None], focus: bool, colors: dict):
         radius = self.RADIUS + (5 if focus else 0)
         super().__init__(-radius, -radius, 2 * radius, 2 * radius)
-        self.node, self.on_open, self.edges = node, on_open, []
-        self.setBrush(QBrush(QColor(INTEL_COLORS.get(node["kind"], "#aab"))))
-        self.setPen(QPen(QColor("#f1f7ff" if focus else "#0b1220"), 2))
+        self.node, self.on_open, self.edges, self.focus = node, on_open, [], focus
         self.setFlags(QGraphicsItem.GraphicsItemFlag.ItemIsMovable | QGraphicsItem.GraphicsItemFlag.ItemIsSelectable
                       | QGraphicsItem.GraphicsItemFlag.ItemSendsGeometryChanges)
-        self.setToolTip(f"{node['kind']}: {node['value']}\nfirst seen {node['first_seen'][:19]}\nlast seen {node['last_seen'][:19]}")
         text = node["value"] if len(node["value"]) <= 34 else node["value"][:31] + "…"
-        caption = QGraphicsSimpleTextItem(text, self)
-        caption.setBrush(QBrush(QColor("#c9d6e4")))
-        caption.setFont(QFont("Segoe UI", 8))
-        caption.setPos(radius + 3, -7)
+        self.caption = QGraphicsSimpleTextItem(text, self)
+        self.caption.setFont(QFont("Segoe UI", 8))
+        self.caption.setPos(radius + 3, -7)
+        self.apply_colors(colors)
+        self.retranslate()
+
+    def apply_colors(self, colors: dict) -> None:
+        self.setBrush(QBrush(QColor(colors["kinds"].get(self.node["kind"], colors["unknown"]))))
+        self.setPen(QPen(QColor(colors["focus_outline" if self.focus else "node_outline"]), 2))
+        self.caption.setBrush(QBrush(QColor(colors["caption"])))
+
+    def retranslate(self) -> None:
+        node = self.node
+        self.setToolTip(tr("{kind}: {value}\nfirst seen {first}\nlast seen {last}", kind=node["kind"],
+                           value=node["value"], first=node["first_seen"][:19], last=node["last_seen"][:19]))
 
     def itemChange(self, change, value):
         if change == QGraphicsItem.GraphicsItemChange.ItemPositionHasChanged:
@@ -157,15 +127,30 @@ class _GraphNode(QGraphicsEllipseItem):
 class GraphView(QGraphicsView):
     """Pan with the mouse, zoom with the wheel, drag nodes, double-click to focus."""
 
-    def __init__(self):
+    def __init__(self, colors: dict):
         super().__init__()
         self.setScene(QGraphicsScene(self))
         self.setRenderHint(QPainter.RenderHint.Antialiasing)
         self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
-        self.setBackgroundBrush(QBrush(QColor("#0a1422")))
         self.setMinimumHeight(430)
         self.nodes: dict[int, _GraphNode] = {}
+        self.colors = colors
+        self.setBackgroundBrush(QBrush(QColor(colors["background"])))
+
+    def _items(self):
+        return [item for item in self.scene().items() if isinstance(item, (_GraphNode, _GraphEdge))]
+
+    def set_colors(self, colors: dict) -> None:
+        """Restyle the current graph in place; node positions the user dragged are kept."""
+        self.colors = colors
+        self.setBackgroundBrush(QBrush(QColor(colors["background"])))
+        for item in self._items():
+            item.apply_colors(colors)
+
+    def retranslate(self) -> None:
+        for item in self._items():
+            item.retranslate()
 
     def wheelEvent(self, event) -> None:
         factor = 1.15 if event.angleDelta().y() > 0 else 1 / 1.15
@@ -179,14 +164,15 @@ class GraphView(QGraphicsView):
         self.nodes = {}
         positions = intel.layout(graph, graph.get("focus"))
         for node in graph["nodes"]:
-            item = _GraphNode(node, on_open, node["id"] == graph.get("focus"))
+            item = _GraphNode(node, on_open, node["id"] == graph.get("focus"), self.colors)
             x, y = positions.get(node["id"], (0.0, 0.0))
             item.setPos(QPointF(x, y))
             scene.addItem(item)
             self.nodes[node["id"]] = item
         for edge in graph["edges"]:
             if edge["source"] in self.nodes and edge["target"] in self.nodes:
-                scene.addItem(_GraphEdge(edge, self.nodes[edge["source"]], self.nodes[edge["target"]]))
+                scene.addItem(_GraphEdge(edge, self.nodes[edge["source"]], self.nodes[edge["target"]],
+                                         self.colors))
         rect = scene.itemsBoundingRect().adjusted(-80, -80, 80, 80)
         scene.setSceneRect(rect)
         self.resetTransform()
@@ -200,12 +186,15 @@ class GraphView(QGraphicsView):
         return None
 
 
-def label(text: str, name: str | None = None, wrap: bool = False) -> QLabel:
+def label(text: str, name: str | None = None, wrap: bool = False, fixed: bool = False) -> QLabel:
+    """Create a plain-text label; fixed labels show names or values that are never translated."""
     widget = QLabel(text)
     widget.setTextFormat(Qt.TextFormat.PlainText)
     widget.setWordWrap(wrap)
     if name:
         widget.setObjectName(name)
+    if fixed:
+        widget.setProperty(FIXED_TEXT, True)
     return widget
 
 
@@ -220,11 +209,12 @@ def card() -> tuple[QFrame, QVBoxLayout]:
 
 def show_message(parent: QWidget | None, title: str, text: str,
             icon: QMessageBox.Icon = QMessageBox.Icon.Warning) -> None:
+    """Show a plain-text message; English interface text is translated, other text is shown as is."""
     dialog = QMessageBox(parent)
-    dialog.setWindowTitle(title)
+    dialog.setWindowTitle(tr(title))
     dialog.setIcon(icon)
     dialog.setTextFormat(Qt.TextFormat.PlainText)
-    dialog.setText(text)
+    dialog.setText(tr(text))
     dialog.setStandardButtons(QMessageBox.StandardButton.Ok)
     dialog.exec()
 
@@ -284,12 +274,172 @@ class MainWindow(QMainWindow):
         self.intel_graph_data: dict = {"nodes": [], "edges": []}
         self.intel_focus: int | None = None
         self.context_fields: list[QLineEdit] = []
+        # (id(widget), attribute) -> (widget, attribute, English source rendered lazily)
+        self._texts: dict[tuple[int, str], tuple[object, str, Text | Lazy]] = {}
+        self._qt_translator: QTranslator | None = None
+        self.language = self._stored_preference("language", i18n.LANGUAGE_CODES, i18n.DEFAULT_LANGUAGE)
+        self.theme = self._stored_preference("theme", themes.THEMES, themes.DEFAULT_THEME)
+        # Widgets are built from English source text, recorded once, then shown in the chosen language.
+        i18n.set_language(i18n.DEFAULT_LANGUAGE)
         self.setWindowTitle(f"NetworkLuki CyberLab · v{__version__}")
         self.resize(1240, 850)
         self.setMinimumSize(960, 700)
-        self.setStyleSheet(STYLESHEET)
+        self.setStyleSheet(themes.stylesheet(self.theme))
         self._build_layout()
+        self._record_interface_text()
         self.refresh_history()
+        if self.language != i18n.DEFAULT_LANGUAGE:
+            self._apply_language(self.language)
+        self.language_choice.setCurrentIndex(self.language_choice.findData(self.language))
+        self.theme_choice.setCurrentIndex(self.theme_choice.findData(self.theme))
+        self.language_choice.currentIndexChanged.connect(self._language_chosen)
+        self.theme_choice.currentIndexChanged.connect(self._theme_chosen)
+
+    # Interface language and theme
+
+    def _stored_preference(self, name: str, allowed: tuple[str, ...], default: str) -> str:
+        try:
+            value = self.store.get_preference(name)
+        except Exception:
+            LOGGER.exception("Could not read the %s preference; using the default", name)
+            return default
+        return value if value in allowed else default
+
+    def _save_preference(self, name: str, value: str) -> None:
+        try:
+            self.store.set_preference(name, value)
+        except Exception:
+            LOGGER.exception("Could not save the %s preference", name)
+            self._set_status("Setting applied but not saved")
+
+    def set_language(self, code: str) -> None:
+        """Switch the interface language and remember it, as choosing it in the header does."""
+        if code not in i18n.LANGUAGE_CODES:
+            raise ValueError(f"Unsupported interface language: {code!r}")
+        self.language_choice.setCurrentIndex(self.language_choice.findData(code))
+
+    def set_theme(self, theme: str) -> None:
+        """Switch between the dark and light theme and remember it, as choosing it in the header does."""
+        if theme not in themes.THEMES:
+            raise ValueError(f"Unknown theme: {theme!r}")
+        self.theme_choice.setCurrentIndex(self.theme_choice.findData(theme))
+
+    def _language_chosen(self, index: int) -> None:
+        code = self.language_choice.itemData(index)
+        if code in i18n.LANGUAGE_CODES and code != self.language:
+            self._apply_language(code)
+            self._save_preference("language", code)
+
+    def _theme_chosen(self, index: int) -> None:
+        theme = self.theme_choice.itemData(index)
+        if theme in themes.THEMES and theme != self.theme:
+            self._apply_theme(theme)
+            self._save_preference("theme", theme)
+
+    def _apply_theme(self, theme: str) -> None:
+        self.theme = theme
+        self.setStyleSheet(themes.stylesheet(theme))
+        colors = themes.graph_colors(theme)
+        self.intel_view.set_colors(colors)
+        for kind, swatch in self.intel_legend.items():
+            swatch.setStyleSheet(f"color: {colors['kinds'][kind]}; background: transparent;")
+
+    def _apply_language(self, code: str) -> None:
+        i18n.set_language(code)
+        self.language = code
+        self._install_qt_translation(code)
+        for widget, attribute, text in list(self._texts.values()):
+            try:
+                self._write_text(widget, attribute, str(text))
+            except RuntimeError:  # the underlying Qt object no longer exists
+                continue
+        self.intel_view.retranslate()
+        # Tables generated from stored data are rendered again in the new language.
+        self._refresh_project_views(graph=False)
+
+    def _install_qt_translation(self, code: str) -> None:
+        """Translate Qt's own dialog texts, such as standard buttons, when Qt ships that language."""
+        app = QApplication.instance()
+        if self._qt_translator is not None:
+            app.removeTranslator(self._qt_translator)
+            self._qt_translator.deleteLater()
+            self._qt_translator = None
+        if code == i18n.DEFAULT_LANGUAGE:
+            return
+        translator = QTranslator(self)
+        if translator.load(f"qtbase_{code}", QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)):
+            app.installTranslator(translator)
+            self._qt_translator = translator
+        else:
+            LOGGER.info("Qt translation qtbase_%s is unavailable; standard dialog buttons stay in English", code)
+            translator.deleteLater()
+
+    def _record(self, widget, attribute: str, text: Text | Lazy) -> None:
+        self._texts[(id(widget), attribute)] = (widget, attribute, text)
+
+    def _record_interface_text(self) -> None:
+        """Record each English interface string once, so a language change can retranslate it in place."""
+        def record(widget, attribute: str, text: str) -> None:
+            if text and (id(widget), attribute) not in self._texts:
+                self._record(widget, attribute, Text(text))
+
+        for widget in self.findChildren(QWidget):
+            if isinstance(widget.parent(), (QTabBar, QAbstractSpinBox, QComboBox)):
+                continue  # parts of Qt's own widgets; Qt translates their texts itself
+            fixed = bool(widget.property(FIXED_TEXT))
+            record(widget, "tooltip", widget.toolTip())
+            record(widget, "accessible", widget.accessibleName())
+            if isinstance(widget, (QLineEdit, QPlainTextEdit)):
+                record(widget, "placeholder", widget.placeholderText())
+            if fixed:
+                continue
+            if isinstance(widget, (QLabel, QAbstractButton)):
+                record(widget, "text", widget.text())
+            elif isinstance(widget, QSpinBox):
+                record(widget, "prefix", widget.prefix())
+            elif isinstance(widget, QComboBox):
+                for index in range(widget.count()):
+                    record(widget, f"item:{index}", widget.itemText(index))
+            elif isinstance(widget, QTabWidget):
+                for index in range(widget.count()):
+                    record(widget, f"tab:{index}", widget.tabText(index))
+            elif isinstance(widget, QTableWidget):
+                for index in range(widget.columnCount()):
+                    item = widget.horizontalHeaderItem(index)
+                    if item is not None:
+                        record(widget, f"header:{index}", item.text())
+            elif isinstance(widget, QListWidget):
+                for index in range(widget.count()):
+                    record(widget, f"item:{index}", widget.item(index).text())
+
+    @staticmethod
+    def _write_text(widget, attribute: str, text: str) -> None:
+        kind, _separator, index = attribute.partition(":")
+        if kind == "item" and isinstance(widget, QComboBox):
+            widget.setItemText(int(index), text)
+        elif kind == "item":
+            widget.item(int(index)).setText(text)
+        elif kind == "tab":
+            widget.setTabText(int(index), text)
+        elif kind == "header":
+            widget.horizontalHeaderItem(int(index)).setText(text)
+        else:
+            getattr(widget, _TEXT_SETTERS[kind])(text)
+
+    def _set_text(self, widget: QLabel | QAbstractButton, source: str | Text, **values) -> None:
+        """Show translated text that is re-rendered with the same values after a language change."""
+        text = source if isinstance(source, Text) else Text(source, **values)
+        self._record(widget, "text", text)
+        widget.setText(str(text))
+
+    def _set_plain(self, view: QPlainTextEdit, text: Text | Lazy | str) -> None:
+        """Fill a read-only view with interface text that follows later language changes."""
+        content = Lazy(lambda: text) if isinstance(text, str) else text
+        self._record(view, "plain", content)
+        view.setPlainText(str(content))
+
+    def _set_status(self, source: str, **values) -> None:
+        self._set_text(self.status, source, **values)
 
     def _build_layout(self) -> None:
         root = QWidget()
@@ -301,13 +451,13 @@ class MainWindow(QMainWindow):
         sidebar.setFixedWidth(224)
         side = QVBoxLayout(sidebar)
         side.setContentsMargins(20, 22, 20, 16)
-        brand = label("NL", "logo")
+        brand = label("NL", "logo", fixed=True)
         brand.setFixedSize(49, 49)
         brand.setAlignment(Qt.AlignmentFlag.AlignCenter)
         side.addWidget(brand)
         side.addSpacing(13)
-        side.addWidget(label("NetworkLuki", "wordmark"))
-        side.addWidget(label("CYBERLAB", "eyebrow"))
+        side.addWidget(label("NetworkLuki", "wordmark", fixed=True))
+        side.addWidget(label("CYBERLAB", "eyebrow", fixed=True))
         side.addSpacing(14)
         self.navigation = QListWidget()
         self.navigation.setObjectName("navigation")
@@ -315,7 +465,7 @@ class MainWindow(QMainWindow):
             self.navigation.addItem(QListWidgetItem(name))
         self.navigation.currentRowChanged.connect(self._navigate)
         side.addWidget(self.navigation, 1)
-        side.addWidget(label(f"v{__version__}", "eyebrow"))
+        side.addWidget(label(f"v{__version__}", "eyebrow", fixed=True))
         side.addWidget(label("Local results\nNo administrator privileges required", "footer", True))
         outer.addWidget(sidebar)
 
@@ -339,6 +489,19 @@ class MainWindow(QMainWindow):
         self.cancel_button.setEnabled(False)
         self.cancel_button.clicked.connect(self.cancel_job)
         header_layout.addWidget(self.cancel_button)
+        self.language_choice = QComboBox()
+        for code, name in i18n.LANGUAGES:
+            self.language_choice.addItem(name, code)
+        self.language_choice.setProperty(FIXED_TEXT, True)  # each language is listed by its own name
+        self.language_choice.setAccessibleName("Interface language")
+        self.language_choice.setToolTip("Interface language")
+        header_layout.addWidget(self.language_choice)
+        self.theme_choice = QComboBox()
+        for theme, title in THEME_NAMES:
+            self.theme_choice.addItem(title, theme)
+        self.theme_choice.setAccessibleName("Color theme")
+        self.theme_choice.setToolTip("Color theme")
+        header_layout.addWidget(self.theme_choice)
         body.addWidget(header)
 
         self.pages = QStackedWidget()
@@ -360,8 +523,8 @@ class MainWindow(QMainWindow):
         footer = QWidget()
         footer_layout = QHBoxLayout(footer)
         footer_layout.setContentsMargins(28, 12, 20, 15)
-        self.footer_author = label("Skapat av Luki Hackwell", "footer")
-        self.footer_powered = label("Powered by networkluki.com", "footer")
+        self.footer_author = label("Skapat av Luki Hackwell", "footer", fixed=True)
+        self.footer_powered = label("Powered by networkluki.com", "footer", fixed=True)
         self.footer_powered.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         footer_layout.addWidget(self.footer_author)
         footer_layout.addStretch(1)
@@ -437,9 +600,9 @@ class MainWindow(QMainWindow):
         self.workspace_task_summary = label("No tasks yet.", "muted", True)
         layout.addWidget(self.workspace_task_summary)
         stats = QHBoxLayout()
-        self.stat_results = label("0", "stat")
-        self.stat_network = label("0", "stat")
-        self.stat_files = label("0", "stat")
+        self.stat_results = label("0", "stat", fixed=True)
+        self.stat_network = label("0", "stat", fixed=True)
+        self.stat_files = label("0", "stat", fixed=True)
         for value, caption in ((self.stat_results, "Project results shown"),
                                (self.stat_network, "Network and web results"),
                                (self.stat_files, "File, forensic and binary results")):
@@ -723,7 +886,7 @@ class MainWindow(QMainWindow):
         content.addWidget(self.task_title)
         row = QHBoxLayout()
         self.task_category = QComboBox()
-        for title, value in (("Daily work", "daily"), ("Server operations", "server"), ("Development", "development")):
+        for value, title in TASK_CATEGORY_NAMES.items():
             self.task_category.addItem(title, value)
         self.task_category.setAccessibleName("Task area")
         self.task_due = QLineEdit()
@@ -773,9 +936,9 @@ class MainWindow(QMainWindow):
 
         def choose() -> None:
             if directory:
-                path = QFileDialog.getExistingDirectory(self, caption)
+                path = QFileDialog.getExistingDirectory(self, tr(caption))
             else:
-                path, _ = QFileDialog.getOpenFileName(self, caption, "", file_filter)
+                path, _ = QFileDialog.getOpenFileName(self, tr(caption), "", tr(file_filter))
             if path:
                 field.setText(path)
 
@@ -862,7 +1025,8 @@ class MainWindow(QMainWindow):
         self.ai_evidence.setPlaceholderText("Paste the text to review, or select a saved result in History and choose Use in AI.")
         self.ai_evidence.setAccessibleName("Reviewed evidence to send to Ollama")
         content.addWidget(self.ai_evidence)
-        self.ai_budget = label("Question: 0 / 2,000 characters · Evidence: 0 / 24,000 UTF-8 bytes", "muted", True)
+        self.ai_budget = label("", "muted", True)
+        self._show_ai_budget(0, 0)
         content.addWidget(self.ai_budget)
         content.addWidget(label("Your question, reviewed evidence and AI answer are saved in local history without encryption. Redact sensitive details before sending.", "muted", True))
         self.ai_consent = QCheckBox("I reviewed this text and configured Ollama with cloud features disabled.")
@@ -1033,12 +1197,15 @@ class MainWindow(QMainWindow):
             return
         self._start_lab("evidence", forensic_lab.verify_evidence, self.lab_evidence_path, expected)
 
-    def _record_custody(self, module: str, record: dict, saved: bool) -> str:
-        """Append the automatic custody entry for a saved lab result; report failures visibly."""
+    def _record_custody(self, module: str, record: dict, saved: bool) -> Text | str:
+        """Append the automatic custody entry for a saved lab result; report failures visibly.
+
+        The entry itself is evidence data and stays in English whatever the interface language.
+        """
         if module not in forensic_lab.LAB_MODULES:
             return ""
         if not saved:
-            return " Custody entry NOT recorded because the result was not saved."
+            return Text(" Custody entry NOT recorded because the result was not saved.")
         result = record["result"]
         operation = result.get("operation")
         action = {"acquisition": "acquired", "verification": "verified"}.get(operation, "analyzed")
@@ -1056,8 +1223,8 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             LOGGER.exception("Could not record custody entry")
             show_message(self, "Custody entry not recorded", str(exc))
-            return " Custody entry NOT recorded."
-        return " Custody entry recorded."
+            return Text(" Custody entry NOT recorded.")
+        return Text(" Custody entry recorded.")
 
     def refresh_custody(self) -> None:
         if not hasattr(self, "custody_table"):
@@ -1065,22 +1232,25 @@ class MainWindow(QMainWindow):
         self.custody_table.setRowCount(0)
         project = self.project.text().strip()
         if not project:
-            self.custody_status.setText("Enter a project name to show its custody log.")
+            self._set_text(self.custody_status, "Enter a project name to show its custody log.")
             return
         try:
             events = self.store.list_custody_events(project)
         except Exception as exc:
             LOGGER.exception("Could not read custody log")
-            self.custody_status.setText(f"Could not read custody log: {exc}")
+            self._set_text(self.custody_status, "Could not read custody log: {error}", error=str(exc))
             return
         self.custody_table.setRowCount(len(events))
         for row, event in enumerate(events):
-            values = (event["sequence"], event["created_at"], event["action"], event["examiner"], event["evidence"],
+            values = (event["sequence"], event["created_at"], tr(event["action"]), event["examiner"], event["evidence"],
                       (event["evidence_sha256"] or "—")[:16] + ("…" if event["evidence_sha256"] else ""), event["note"])
             for column, value in enumerate(values):
                 self.custody_table.setItem(row, column, QTableWidgetItem(str(value)))
-        self.custody_status.setText(f"{len(events)} custody entries · run Verify chain to check integrity."
-                                    if events else "No custody entries yet.")
+        if events:
+            self._set_text(self.custody_status, "{count} custody entries · run Verify chain to check integrity.",
+                           count=Number(len(events)))
+        else:
+            self._set_text(self.custody_status, "No custody entries yet.")
 
     def add_custody_entry(self) -> None:
         if self.worker is not None:
@@ -1095,7 +1265,7 @@ class MainWindow(QMainWindow):
         self.custody_evidence.clear()
         self.custody_note.clear()
         self.refresh_custody()
-        self.status.setText("Custody entry added")
+        self._set_status("Custody entry added")
 
     def verify_custody(self) -> None:
         if self.worker is not None:
@@ -1106,10 +1276,11 @@ class MainWindow(QMainWindow):
             show_message(self, "Could not verify custody chain", str(exc))
             return
         if chain["valid"]:
-            self.custody_status.setText(f"Chain VALID · {chain['events']} entries · head hash {chain['head_hash'] or 'none'}. "
-                                        "Record the head hash outside this computer.")
+            self._set_text(self.custody_status, "Chain VALID · {count} entries · head hash {head}. "
+                           "Record the head hash outside this computer.",
+                           count=Number(chain["events"]), head=chain["head_hash"] or Text("none"))
         else:
-            self.custody_status.setText("Chain INVALID · " + " ".join(chain["problems"]))
+            self._set_text(self.custody_status, "Chain INVALID · {problems}", problems=" ".join(chain["problems"]))
             show_message(self, "Custody chain invalid", "\n".join(chain["problems"]))
 
     def _case_material(self) -> tuple[str, list[dict], list[dict], dict]:
@@ -1133,7 +1304,7 @@ class MainWindow(QMainWindow):
             show_message(self, "Could not build case report", str(exc))
             return
         safe = "".join(char if char.isalnum() or char in "-_" else "-" for char in project)[:60] or "case"
-        path, _ = QFileDialog.getSaveFileName(self, "Save case report", f"case-report-{safe}.md", "Markdown (*.md)")
+        path, _ = QFileDialog.getSaveFileName(self, tr("Save case report"), f"case-report-{safe}.md", "Markdown (*.md)")
         if not path:
             return
         try:
@@ -1142,9 +1313,9 @@ class MainWindow(QMainWindow):
             LOGGER.exception("Could not export case report")
             show_message(self, "Export failed", str(exc))
             return
-        self.custody_status.setText(f"Case report saved · chain {'VALID' if chain['valid'] else 'INVALID'} · "
-                                    f"head hash {chain['head_hash'] or 'none'}.")
-        self.status.setText("Report exported")
+        self._set_text(self.custody_status, "Case report saved · chain {state} · head hash {head}.",
+                       state=Text("VALID" if chain["valid"] else "INVALID"), head=chain["head_hash"] or Text("none"))
+        self._set_status("Report exported")
 
     def prepare_hypotheses(self) -> None:
         if self.worker is not None:
@@ -1159,7 +1330,7 @@ class MainWindow(QMainWindow):
         self.ai_evidence.setPlainText(brief)
         self.ai_question.setPlainText(forensic_lab.HYPOTHESIS_QUESTION)
         self.navigation.setCurrentRow(9)
-        self.status.setText("Review AI input")
+        self._set_status("Review AI input")
 
     def _intel_page(self) -> QWidget:
         page, layout = self._page(
@@ -1186,9 +1357,12 @@ class MainWindow(QMainWindow):
         column.addWidget(self.intel_resolver)
         row.addLayout(column, 1)
         content.addLayout(row)
-        sources = QHBoxLayout()
+        # A grid keeps the page within the default window width, also with longer Swedish labels.
+        sources = QGridLayout()
+        sources.setHorizontalSpacing(18)
+        sources.setVerticalSpacing(0)
         self.intel_sources: dict[str, QCheckBox] = {}
-        for key, title, tip in (
+        for index, (key, title, tip) in enumerate((
             ("dns", "DNS", "A, AAAA, NS, MX, TXT, CAA, SOA, DMARC and PTR through the resolver above"),
             ("dnssec", "DNSSEC validation", "Validate the domain's records from the IANA root trust anchor; "
                                             "queries set DO and CD so CyberLab, not the resolver, decides"),
@@ -1197,13 +1371,13 @@ class MainWindow(QMainWindow):
             ("ct", "Certificate Transparency", "crt.sh search for certificates naming the domain"),
             ("ripestat", "RIPEstat", "Announced prefixes for AS seeds"),
             ("tls", "Live TLS handshake", "Connects to port 443 of the investigated host itself"),
-        ):
+        )):
             box = QCheckBox(title)
             box.setToolTip(tip)
             box.setChecked(key in intel.DEFAULT_SOURCES)
             self.intel_sources[key] = box
-            sources.addWidget(box)
-        sources.addStretch()
+            sources.addWidget(box, index // 4, index % 4)
+        sources.setColumnStretch(4, 1)
         content.addLayout(sources)
         content.addWidget(label("DNS queries go to the resolver above; RDAP, crt.sh and RIPEstat see the queried names. "
                                 "Only the live TLS option contacts the investigated host.", "muted", True))
@@ -1263,15 +1437,18 @@ class MainWindow(QMainWindow):
         export_row.addStretch()
         graph_layout.addLayout(export_row)
         legend = QHBoxLayout()
-        for kind, color in INTEL_COLORS.items():
-            swatch = label(f"● {kind}")
+        colors = themes.graph_colors(self.theme)
+        self.intel_legend: dict[str, QLabel] = {}
+        for kind, color in colors["kinds"].items():
+            swatch = label(f"● {kind}", fixed=True)  # entity kinds are data identifiers
             swatch.setStyleSheet(f"color: {color}; background: transparent;")
+            self.intel_legend[kind] = swatch
             legend.addWidget(swatch)
-        legend.addWidget(label("·  dashed = relation no longer observed  ·  double-click a node to focus", "muted"))
+        legend.addWidget(label("·  dashed = relation no longer observed  ·  double-click a node to focus", "muted", True), 1)
         legend.addStretch()
         graph_layout.addLayout(legend)
         splitter = QSplitter(Qt.Orientation.Horizontal)
-        self.intel_view = GraphView()
+        self.intel_view = GraphView(colors)
         self.intel_view.scene().selectionChanged.connect(self._intel_selection)
         splitter.addWidget(self.intel_view)
         self.intel_details = QPlainTextEdit()
@@ -1388,7 +1565,7 @@ class MainWindow(QMainWindow):
             return
         self.refresh_intel()
         self.intel_tabs.setCurrentIndex(2)
-        self.status.setText("Seed added to watchlist")
+        self._set_status("Seed added to watchlist")
 
     def _change_intel_watch(self, action: str) -> None:
         row = self.intel_watch_table.currentRow()
@@ -1419,7 +1596,7 @@ class MainWindow(QMainWindow):
             return
         if not due:
             if force:
-                self.status.setText("No watchlist item is due")
+                self._set_status("No watchlist item is due")
             return
         watch = due[0]
         self._start("intel", intel.collect, (watch["value"], watch["options"]))
@@ -1435,8 +1612,8 @@ class MainWindow(QMainWindow):
         if not project or self.intel_graph_data.get("project") not in (None, project):
             self.intel_view.scene().clear()
             self.intel_graph_data = {"nodes": [], "edges": []}
-            self.intel_details.clear()
-            self.intel_pivots.clear()
+            self._set_plain(self.intel_details, "")
+            self._set_plain(self.intel_pivots, "")
         if not project:
             return
         try:
@@ -1444,7 +1621,7 @@ class MainWindow(QMainWindow):
             watches = self.store.list_intel_watches(project)
         except Exception as exc:
             LOGGER.exception("Could not read intelligence data")
-            self.intel_pivots.setPlainText(f"Could not read intelligence data: {exc}")
+            self._set_plain(self.intel_pivots, Text("Could not read intelligence data: {error}", error=str(exc)))
             return
         self.intel_changes_table.setRowCount(len(changes))
         for row, change in enumerate(changes):
@@ -1460,8 +1637,9 @@ class MainWindow(QMainWindow):
         self.intel_watch_table.setRowCount(len(watches))
         names = dict((minutes, title) for title, minutes in WATCH_INTERVALS)
         for row, watch in enumerate(watches):
-            values = (watch["value"], names.get(watch["interval_minutes"], f"{watch['interval_minutes']} min"),
-                      ", ".join(watch["options"]["sources"]), "yes" if watch["enabled"] else "no",
+            minutes = watch["interval_minutes"]
+            values = (watch["value"], tr(names[minutes]) if minutes in names else tr("{minutes} min", minutes=minutes),
+                      ", ".join(watch["options"]["sources"]), tr("yes" if watch["enabled"] else "no"),
                       (watch["last_run_at"] or "—")[:19], watch["next_run_at"][:19])
             for column, value in enumerate(values):
                 item = QTableWidgetItem(str(value))
@@ -1479,19 +1657,26 @@ class MainWindow(QMainWindow):
             graph = self.store.intel_graph(project, focus, depth=self.intel_depth.value(), limit=200)
         except Exception as exc:
             LOGGER.exception("Could not build graph")
-            self.intel_pivots.setPlainText(f"Could not build graph: {exc}")
+            self._set_plain(self.intel_pivots, Text("Could not build graph: {error}", error=str(exc)))
             return
         self.intel_focus = focus
         self.intel_graph_data = {**graph, "project": project}
         self.intel_view.show_graph(graph, self.show_intel_graph)
-        shared = intel.pivots(graph)
-        lines = [f"[{item['strength']}] {item['relation']}: {item['pivot']} — {item['count']} domains "
-                 f"({', '.join(item['domains'][:6])}" + (", …" if item["count"] > 6 else "") + ")" for item in shared]
-        suffix = "\nView truncated at 200 entities; focus on an entity to explore further." if graph.get("truncated") else ""
-        self.intel_pivots.setPlainText(("\n".join(lines) if lines else
-                                        "No infrastructure shared by two or more domains in this view.") + suffix)
+        shared, truncated = intel.pivots(graph), bool(graph.get("truncated"))
+        self._set_plain(self.intel_pivots, Lazy(lambda: self._pivot_text(shared, truncated)))
         if not graph["nodes"]:
-            self.intel_details.setPlainText("No intelligence collected in this project yet.")
+            self._set_plain(self.intel_details, Text("No intelligence collected in this project yet."))
+
+    @staticmethod
+    def _pivot_text(shared: list[dict], truncated: bool) -> str:
+        lines = [tr("[{strength}] {relation}: {pivot} — {count} domains ({domains})", strength=item["strength"],
+                    relation=item["relation"], pivot=item["pivot"], count=Number(item["count"]),
+                    domains=", ".join(item["domains"][:6]) + (", …" if item["count"] > 6 else ""))
+                 for item in shared]
+        text = "\n".join(lines) if lines else tr("No infrastructure shared by two or more domains in this view.")
+        if truncated:
+            text += "\n" + tr("View truncated at 200 entities; focus on an entity to explore further.")
+        return text
 
     def focus_intel_search(self) -> None:
         try:
@@ -1500,7 +1685,7 @@ class MainWindow(QMainWindow):
             show_message(self, "Search failed", str(exc))
             return
         if found is None:
-            self.status.setText("No matching entity")
+            self._set_status("No matching entity")
             return
         self.show_intel_graph(found)
 
@@ -1514,10 +1699,15 @@ class MainWindow(QMainWindow):
         try:
             detail = self.store.intel_entity(self.project.text().strip(), entity_id)
         except Exception as exc:
-            self.intel_details.setPlainText(f"Could not load entity: {exc}")
+            self._set_plain(self.intel_details, Text("Could not load entity: {error}", error=str(exc)))
             return
-        lines = [f"{detail['kind'].upper()}  {detail['value']}", f"first seen {detail['first_seen'][:19]}  ·  last seen "
-                 f"{detail['last_seen'][:19]}"]
+        self._set_plain(self.intel_details, Lazy(lambda: self._entity_text(detail)))
+
+    @staticmethod
+    def _entity_text(detail: dict) -> str:
+        lines = [f"{detail['kind'].upper()}  {detail['value']}",
+                 tr("first seen {first}  ·  last seen {last}", first=detail["first_seen"][:19],
+                    last=detail["last_seen"][:19])]
         validation = detail["snapshots"].get("dns", {}).get("payload", {}).get("dnssec")
         if validation:
             lines.append(f"DNSSEC {validation['status'].upper()} · zone {validation.get('zone', '?')}"
@@ -1527,20 +1717,21 @@ class MainWindow(QMainWindow):
             lines += [f"  ! {line}" for line in bad[:8]]
         lines.append("")
         for provenance, snapshot in sorted(detail["snapshots"].items()):
-            lines.append(f"[{provenance}] collected {snapshot['collected_at'][:19]}, unchanged until "
-                         f"{snapshot['confirmed_at'][:19]}, {snapshot['versions']} version(s)")
+            lines.append(tr("[{provenance}] collected {collected}, unchanged until {confirmed}, {versions} version(s)",
+                            provenance=provenance, collected=snapshot["collected_at"][:19],
+                            confirmed=snapshot["confirmed_at"][:19], versions=snapshot["versions"]))
             lines += ["  " + line for line in json.dumps(snapshot["payload"], ensure_ascii=False, indent=1).splitlines()[:60]]
-        lines += ["", "RELATIONS"]
+        lines += ["", tr("RELATIONS")]
         for relation in detail["relations"][:80]:
             arrow = "→" if relation["direction"] == "out" else "←"
-            ended = f"  ENDED {relation['ended_at'][:10]}" if relation["ended_at"] else ""
+            ended = "  " + tr("ENDED {time}", time=relation["ended_at"][:10]) if relation["ended_at"] else ""
             lines.append(f"  {arrow} {relation['relation']} {relation['other_kind']}:{relation['other_value']} "
                          f"[{relation['provenance']}, {relation['first_seen'][:10]}..{relation['last_seen'][:10]}]{ended}")
         if detail["changes"]:
-            lines += ["", "CHANGES"]
+            lines += ["", tr("CHANGES")]
             lines += [f"  {change['detected_at'][:19]} [{change['provenance']}] {change['change'].get('type')}"
                       for change in detail["changes"][:30]]
-        self.intel_details.setPlainText("\n".join(lines))
+        return "\n".join(lines)
 
     def export_intel_graph(self) -> None:
         if self.worker is not None:
@@ -1561,7 +1752,7 @@ class MainWindow(QMainWindow):
                          QMessageBox.Icon.Information)
             return
         safe = "".join(char if char.isalnum() or char in "-_" else "-" for char in project)[:60] or "project"
-        path, selected = QFileDialog.getSaveFileName(self, "Export graph", f"intel-{safe}-{scope}.graphml",
+        path, selected = QFileDialog.getSaveFileName(self, tr("Export graph"), f"intel-{safe}-{scope}.graphml",
                                                      "GraphML (*.graphml);;JSON (*.json)")
         if not path:
             return
@@ -1571,7 +1762,7 @@ class MainWindow(QMainWindow):
             path += suffix
             # The dialog confirmed overwriting the name it returned, not the name with the added suffix.
             if Path(path).exists() and QMessageBox.question(
-                    self, "Replace file?", f"{Path(path).name} already exists. Replace it?") \
+                    self, tr("Replace file?"), tr("{name} already exists. Replace it?", name=Path(path).name)) \
                     != QMessageBox.StandardButton.Yes:
                 return
         try:
@@ -1582,7 +1773,8 @@ class MainWindow(QMainWindow):
             LOGGER.exception("Could not export graph")
             show_message(self, "Export failed", str(exc))
             return
-        self.status.setText(f"Exported {len(graph['nodes'])} entities and {len(graph['edges'])} relations")
+        self._set_status("Exported {entities} entities and {relations} relations",
+                         entities=Number(len(graph["nodes"])), relations=Number(len(graph["edges"])))
 
     def prepare_intel_ai(self) -> None:
         if self.worker is not None:
@@ -1605,7 +1797,7 @@ class MainWindow(QMainWindow):
         self.ai_evidence.setPlainText(brief)
         self.ai_question.setPlainText(intel.RELATIONSHIP_QUESTION)
         self.navigation.setCurrentRow(9)
-        self.status.setText("Review AI input")
+        self._set_status("Review AI input")
 
     def _project_changed(self, text: str) -> None:
         project = text.strip()
@@ -1615,7 +1807,7 @@ class MainWindow(QMainWindow):
         self.last_records.clear()
         for module, view in self.result_views.items():
             view.clear()
-            self.result_summaries[module].setText("No analysis has been run in this project view.")
+            self._set_text(self.result_summaries[module], "No analysis has been run in this project view.")
             self.export_buttons[module].setEnabled(False)
         for field in self.context_fields:
             field.clear()
@@ -1651,39 +1843,41 @@ class MainWindow(QMainWindow):
         self.task_title.clear()
         self.task_due.clear()
         self.refresh_tasks()
-        self.status.setText("Task added")
+        self._set_status("Task added")
 
     def refresh_tasks(self) -> None:
         if not hasattr(self, "tasks"):
             return
         self.task_record = None
         self.task_toggle.setEnabled(False)
-        self.task_evidence.setText("Select a task to view its evidence reference. Showing up to 200 tasks.")
+        self._set_text(self.task_evidence, "Select a task to view its evidence reference. Showing up to 200 tasks.")
         self.tasks.blockSignals(True)
         self.tasks.setRowCount(0)
         try:
             project = self.project.text().strip()
             if not project:
-                self.task_summary.setText("Enter a project name to show its tasks.")
-                self.workspace_task_summary.setText("Choose a project to view its task summary.")
+                self._set_text(self.task_summary, "Enter a project name to show its tasks.")
+                self._set_text(self.workspace_task_summary, "Choose a project to view its task summary.")
                 return
             records = self.store.list_tasks(project)
             counts = self.store.task_counts(project)
             self.tasks.setRowCount(len(records))
             for row, task in enumerate(records):
-                values = (task["title"], task["category"].title(), task.get("due_date") or "—", task["status"].title())
+                values = (task["title"], tr(TASK_CATEGORY_NAMES[task["category"]]), task.get("due_date") or "—",
+                          tr(TASK_STATUS_NAMES[task["status"]]))
                 for column, value in enumerate(values):
                     item = QTableWidgetItem(str(value))
                     if column == 0:
                         item.setData(Qt.ItemDataRole.UserRole, task)
                     self.tasks.setItem(row, column, item)
-            summary = f"{counts['open']} open · {counts['done']} done · {counts['overdue']} overdue"
-            self.task_summary.setText(summary)
-            self.workspace_task_summary.setText(f"Project tasks · {summary}")
+            summary = Text("{open} open · {done} done · {overdue} overdue", open=Number(counts["open"]),
+                           done=Number(counts["done"]), overdue=Number(counts["overdue"]))
+            self._set_text(self.task_summary, summary)
+            self._set_text(self.workspace_task_summary, "Project tasks · {summary}", summary=summary)
         except Exception as exc:
             LOGGER.exception("Could not read tasks")
-            self.task_summary.setText(f"Could not read tasks: {exc}")
-            self.workspace_task_summary.setText("Tasks could not be loaded.")
+            self._set_text(self.task_summary, "Could not read tasks: {error}", error=str(exc))
+            self._set_text(self.workspace_task_summary, "Tasks could not be loaded.")
         finally:
             self.tasks.blockSignals(False)
 
@@ -1694,10 +1888,13 @@ class MainWindow(QMainWindow):
         self.task_toggle.setEnabled(self.task_record is not None and self.worker is None)
         if self.task_record is None:
             return
-        self.task_toggle.setText("Reopen task" if self.task_record["status"] == "done" else "Mark done")
+        self._set_text(self.task_toggle, "Reopen task" if self.task_record["status"] == "done" else "Mark done")
         source = self.task_record.get("source_record_id")
-        self.task_evidence.setText(f"Linked evidence: history result #{source}. The task records follow-up work; it does not apply changes."
-                                  if source else "This task has no linked evidence record.")
+        if source:
+            self._set_text(self.task_evidence, "Linked evidence: history result #{source}. The task records follow-up "
+                           "work; it does not apply changes.", source=source)
+        else:
+            self._set_text(self.task_evidence, "This task has no linked evidence record.")
 
     def toggle_task(self) -> None:
         if self.worker is not None or self.task_record is None:
@@ -1716,6 +1913,7 @@ class MainWindow(QMainWindow):
             return
         module = record.get("module", "")
         category = "server" if module in ("network", "web", "system", "logs") else "development" if module in ("project", "source", "binary", "code_review") else "daily"
+        # Stored task titles are data and stay in English, like other stored records.
         title = f"Review {MODULE_NAMES.get(module, module)} result #{record['id']}"
         try:
             self.store.add_task(record["project"], title, category, source_record_id=record["id"])
@@ -1724,7 +1922,7 @@ class MainWindow(QMainWindow):
             return
         self.refresh_tasks()
         self.navigation.setCurrentRow(6)
-        self.status.setText("Review task added")
+        self._set_status("Review task added")
 
     def start_system_snapshot(self) -> None:
         self._start("system", operations.collect_system_snapshot, ())
@@ -1753,7 +1951,7 @@ class MainWindow(QMainWindow):
     def _ai_endpoint_changed(self) -> None:
         self._invalidate_ai_consent()
         self.ai_model.clear()
-        self.ai_model_status.setText("Endpoint changed. Load its models explicitly before generating an explanation.")
+        self._set_text(self.ai_model_status, "Endpoint changed. Load its models explicitly before generating an explanation.")
 
     def _ai_text_changed(self) -> None:
         self._invalidate_ai_consent()
@@ -1761,9 +1959,15 @@ class MainWindow(QMainWindow):
         try:
             evidence_size = len(self.ai_evidence.toPlainText().encode("utf-8"))
         except UnicodeEncodeError:
-            self.ai_budget.setText("Evidence contains invalid Unicode text. Remove or replace it before sending.")
+            self._set_text(self.ai_budget, "Evidence contains invalid Unicode text. Remove or replace it before sending.")
             return
-        self.ai_budget.setText(f"Question: {question_size:,} / 2,000 characters · Evidence: {evidence_size:,} / 24,000 UTF-8 bytes")
+        self._show_ai_budget(question_size, evidence_size)
+
+    def _show_ai_budget(self, question_size: int, evidence_size: int) -> None:
+        self._set_text(self.ai_budget, "Question: {question} / {question_limit} characters · "
+                       "Evidence: {evidence} / {evidence_limit} UTF-8 bytes",
+                       question=Number(question_size), question_limit=Number(ai.MAX_QUESTION_CHARS),
+                       evidence=Number(evidence_size), evidence_limit=Number(ai.MAX_EVIDENCE_BYTES))
 
     def use_history_in_ai(self) -> None:
         record = self.history_record
@@ -1778,7 +1982,7 @@ class MainWindow(QMainWindow):
         self.ai_evidence.setPlainText(evidence)
         self.ai_question.setPlainText("Explain these observations, distinguish facts from hypotheses, and suggest what I should verify next.")
         self.navigation.setCurrentRow(9)
-        self.status.setText("Review AI input")
+        self._set_status("Review AI input")
 
     def load_ai_models(self) -> None:
         self.ai_consent.setChecked(False)
@@ -1809,7 +2013,7 @@ class MainWindow(QMainWindow):
                 self.refresh_intel()
 
     def choose_file(self, field: QLineEdit) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Choose a file for read-only analysis")
+        path, _ = QFileDialog.getOpenFileName(self, tr("Choose a file for read-only analysis"))
         if path:
             field.setText(path)
 
@@ -1858,7 +2062,7 @@ class MainWindow(QMainWindow):
             "Explain these observations, distinguish facts from hypotheses, and suggest what I should verify next."
         )
         self.navigation.setCurrentRow(9)
-        self.status.setText("Review AI input")
+        self._set_status("Review AI input")
 
     def copy_utility_output(self) -> None:
         record = self.last_records.get("utilities")
@@ -1868,7 +2072,7 @@ class MainWindow(QMainWindow):
         output = result.get("formatted", result.get("diff", ""))
         if isinstance(output, str):
             QApplication.clipboard().setText(output)
-            self.status.setText("Copied")
+            self._set_status("Copied")
 
     def _start(self, module: str, function: Callable, arguments: tuple) -> None:
         if self.worker is not None:
@@ -1883,9 +2087,9 @@ class MainWindow(QMainWindow):
         self.active_examiner = self.lab_examiner.text().strip()
         self.project.setText(project)
         if module == "models":
-            self.ai_model_status.setText("Loading the selected Ollama service's models…")
+            self._set_text(self.ai_model_status, "Loading the selected Ollama service's models…")
         else:
-            self.result_summaries[module].setText("Analysis in progress…")
+            self._set_text(self.result_summaries[module], "Analysis in progress…")
             self.result_views[module].clear()
             self.last_records.pop(module, None)
             self.export_buttons[module].setEnabled(False)
@@ -1910,20 +2114,21 @@ class MainWindow(QMainWindow):
         )
         self.history_task.setEnabled(not busy and self.history_record is not None)
         self.cancel_button.setEnabled(busy)
-        self.status.setText("Working…" if busy else "Ready")
+        self._set_status("Working…" if busy else "Ready")
 
     def cancel_job(self) -> None:
         if self.worker is not None:
             self.worker.cancel_event.set()
             self.cancel_button.setEnabled(False)
-            self.status.setText("Cancelling…")
+            self._set_status("Cancelling…")
 
     def _completed(self, result: dict) -> None:
         module = self.active_module
         if module == "models":
             self.ai_model.clear()
             self.ai_model.addItems(result["models"])
-            self.ai_model_status.setText(f"{len(result['models'])} model(s) available. Select a downloaded local model; no evidence was sent.")
+            self._set_text(self.ai_model_status, "{count} model(s) available. Select a downloaded local model; "
+                           "no evidence was sent.", count=Number(len(result["models"])))
             self.ai_consent.setChecked(False)
             return
         if module == "intel":
@@ -1948,32 +2153,36 @@ class MainWindow(QMainWindow):
         self.last_records[module] = record
         if module == "assistant":
             self.result_views[module].setPlainText(str(result.get("response", "")))
-            self.result_summaries[module].setText(
-                "Unverified AI draft · check its claims against the original evidence. "
-                + (f"Saved to project {self.active_project}." if saved else "Not saved; export it to keep a copy.")
-            )
+            self._set_text(self.result_summaries[module],
+                           "Unverified AI draft · check its claims against the original evidence. {saved}",
+                           saved=Text("Saved to project {project}.", project=self.active_project) if saved
+                           else Text("Not saved; export it to keep a copy."))
         elif module == "utilities":
             output = result.get("formatted", result.get("diff", ""))
             if not output and result.get("changed") is False:
-                output = "No differences."
+                output = tr("No differences.")
             self.result_views[module].setPlainText(str(output))
             self.copy_utility.setEnabled(True)
-            self.result_summaries[module].setText(
-                f"Complete · saved to project {self.active_project}." if saved
-                else "Complete · this result is only available in this window. Export it to keep a copy."
-            )
+            if saved:
+                self._set_text(self.result_summaries[module], "Complete · saved to project {project}.",
+                               project=self.active_project)
+            else:
+                self._set_text(self.result_summaries[module],
+                               "Complete · this result is only available in this window. Export it to keep a copy.")
         else:
             self.result_views[module].setPlainText(json.dumps(result, ensure_ascii=False, indent=2))
-            qualifier = "Review required" if module == "code_review" and result.get("findings") else "Complete"
+            qualifier = Text("Review required" if module == "code_review" and result.get("findings") else "Complete")
             if module == "evidence" and result.get("outcome") == "mismatch":
-                qualifier = "HASH MISMATCH"
+                qualifier = Text("HASH MISMATCH")
             if module == "intel" and (result.get("dnssec") or {}).get("status") in ("bogus", "indeterminate"):
-                qualifier = f"DNSSEC {result['dnssec']['status'].upper()} for {result['dnssec']['domain']}"
-            self.result_summaries[module].setText(
-                (f"{qualifier} · saved to project {self.active_project}." if saved
-                 else f"{qualifier} · this result is only available in this window. Export it to keep a copy.")
-                + custody_note
-            )
+                qualifier = Text("DNSSEC {status} for {domain}", status=result["dnssec"]["status"].upper(),
+                                 domain=result["dnssec"]["domain"])
+            if saved:
+                self._set_text(self.result_summaries[module], "{qualifier} · saved to project {project}.{custody}",
+                               qualifier=qualifier, project=self.active_project, custody=custody_note)
+            else:
+                self._set_text(self.result_summaries[module], "{qualifier} · this result is only available in this "
+                               "window. Export it to keep a copy.{custody}", qualifier=qualifier, custody=custody_note)
             if module == "evidence" and result.get("operation") == "acquisition":
                 self.lab_expected_hash.setText(str(result.get("sha256", "")))
             if module == "evidence" and result.get("outcome") == "mismatch":
@@ -1986,10 +2195,14 @@ class MainWindow(QMainWindow):
     def _failed(self, message: str) -> None:
         cancelled = bool(self.worker and self.worker.cancel_event.is_set()) or message == "Operation cancelled"
         if self.active_module == "models":
-            self.ai_model_status.setText("Model lookup cancelled." if cancelled else f"Could not load models: {message}")
+            if cancelled:
+                self._set_text(self.ai_model_status, "Model lookup cancelled.")
+            else:
+                self._set_text(self.ai_model_status, "Could not load models: {error}", error=message)
         elif self.project.text().strip() == self.active_project:
-            self.result_summaries[self.active_module].setText("Cancelled · no result was saved." if cancelled else "The analysis could not be completed.")
-            self.result_views[self.active_module].setPlainText("Operation cancelled" if cancelled else message)
+            self._set_text(self.result_summaries[self.active_module],
+                           "Cancelled · no result was saved." if cancelled else "The analysis could not be completed.")
+            self.result_views[self.active_module].setPlainText(tr("Operation cancelled") if cancelled else message)
         if not cancelled and not self.close_pending:
             show_message(self, "Could not complete the analysis", message)
 
@@ -2010,6 +2223,9 @@ class MainWindow(QMainWindow):
             self.close()
 
     def refresh_history(self) -> None:
+        self._refresh_project_views(graph=self.pages.currentIndex() == INTEL_PAGE if hasattr(self, "pages") else False)
+
+    def _refresh_project_views(self, graph: bool) -> None:
         if not hasattr(self, "history"):
             return
         self.history_record = None
@@ -2022,9 +2238,9 @@ class MainWindow(QMainWindow):
         self.history.blockSignals(False)
         self.refresh_tasks()
         self.refresh_custody()
-        self.refresh_intel(graph=self.pages.currentIndex() == INTEL_PAGE)
+        self.refresh_intel(graph=graph)
         if not self.project.text().strip():
-            self.history_count.setText("Enter a project name to show its history.")
+            self._set_text(self.history_count, "Enter a project name to show its history.")
             self.stat_results.setText("0")
             self.stat_network.setText("0")
             self.stat_files.setText("0")
@@ -2033,22 +2249,25 @@ class MainWindow(QMainWindow):
             records = self.store.list_results(self.project.text().strip(), limit=200)
         except Exception as exc:
             LOGGER.exception("Could not read history")
-            self.status.setText("Read error")
-            self.history_count.setText(f"Could not read history: {exc}")
+            self._set_status("Read error")
+            self._set_text(self.history_count, "Could not read history: {error}", error=str(exc))
             return
         self.history.blockSignals(True)
         self.history.setRowCount(len(records))
         for row, record in enumerate(records):
             result = record.get("result", {})
             target = result.get("target") or result.get("url") or result.get("source_path") or result.get("path") or result.get("name") or result.get("hostname") or "—"
-            values = [str(record.get("created_at", "")), MODULE_NAMES.get(record.get("module", ""), str(record.get("module", ""))), str(target), str(record.get("id", ""))]
+            module = str(record.get("module", ""))
+            values = [str(record.get("created_at", "")), tr(MODULE_NAMES[module]) if module in MODULE_NAMES else module,
+                      str(target), str(record.get("id", ""))]
             for column, value in enumerate(values):
                 item = QTableWidgetItem(value)
                 if column == 0:
                     item.setData(Qt.ItemDataRole.UserRole, record)
                 self.history.setItem(row, column, item)
         self.history.blockSignals(False)
-        self.history_count.setText(f"{len(records)} results · {self.project.text().strip() or 'no project'}")
+        self._set_text(self.history_count, "{count} results · {project}", count=Number(len(records)),
+                       project=self.project.text().strip() or Text("no project"))
         self.stat_results.setText(str(len(records)))
         self.stat_network.setText(str(sum(item.get("module") in ("network", "web", "system", "logs", "code_review") for item in records)))
         self.stat_files.setText(str(sum(item.get("module") in ("forensics", "binary", "project", "source", "utilities",
@@ -2068,7 +2287,7 @@ class MainWindow(QMainWindow):
         if record is None:
             return
         filename = f"cyberlab-result-{record.get('id', 'unsaved')}.json"
-        path, _ = QFileDialog.getSaveFileName(self, "Export result", filename, "JSON (*.json)")
+        path, _ = QFileDialog.getSaveFileName(self, tr("Export result"), filename, "JSON (*.json)")
         if not path:
             return
         try:
@@ -2077,13 +2296,13 @@ class MainWindow(QMainWindow):
             LOGGER.exception("Could not export result")
             show_message(self, "Export failed", str(exc))
             return
-        self.status.setText("Exported")
+        self._set_status("Exported")
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if self.worker is not None:
             self.close_pending = True
             self.cancel_job()
-            self.status.setText("Cancelling before closing…")
+            self._set_status("Cancelling before closing…")
             event.ignore()
             return
         event.accept()

@@ -29,6 +29,8 @@ MAX_INTEL_ENTITIES_PER_PROJECT = 100_000
 MAX_INTEL_WATCHES_PER_PROJECT = 200
 MAX_INTEL_PAYLOAD_BYTES = 256 * 1024
 MIN_WATCH_MINUTES, MAX_WATCH_MINUTES = 60, 43_200
+PREFERENCE_NAMES = frozenset({"language", "theme"})
+MAX_PREFERENCE_CHARS = 32
 _CUSTODY_FIELDS = ("project", "sequence", "created_at", "action", "examiner", "evidence",
                    "evidence_sha256", "note", "record_id", "previous_hash")
 
@@ -231,6 +233,11 @@ class Store:
                     next_run_at TEXT NOT NULL,
                     UNIQUE(project, kind, value)
                 )""")
+                # Additive table for interface preferences such as language and theme.
+                connection.execute("""CREATE TABLE IF NOT EXISTS preferences (
+                    name TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )""")
         finally:
             connection.close()
         if os.name == "posix":
@@ -268,6 +275,44 @@ class Store:
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
         return connection
+
+    @staticmethod
+    def _preference_name(name: str) -> str:
+        if not isinstance(name, str) or name not in PREFERENCE_NAMES:
+            raise ValueError("Unknown preference")
+        return name
+
+    @staticmethod
+    def _preference_value(value: str) -> str:
+        if not isinstance(value, str) or not 1 <= len(value) <= MAX_PREFERENCE_CHARS \
+                or not value.isascii() or not value.isprintable():
+            raise ValueError(f"Preference value must be 1–{MAX_PREFERENCE_CHARS} printable ASCII characters")
+        return value
+
+    def get_preference(self, name: str) -> str | None:
+        """Return a stored interface preference; callers validate it against their own allow list."""
+        name = self._preference_name(name)
+        connection = self._connect()
+        try:
+            row = connection.execute("SELECT value FROM preferences WHERE name = ?", (name,)).fetchone()
+        finally:
+            connection.close()
+        if row is None:
+            return None
+        try:
+            return self._preference_value(row["value"])
+        except ValueError:
+            return None
+
+    def set_preference(self, name: str, value: str) -> None:
+        name, value = self._preference_name(name), self._preference_value(value)
+        connection = self._connect()
+        try:
+            with connection:
+                connection.execute("INSERT INTO preferences(name, value) VALUES (?, ?) "
+                                   "ON CONFLICT(name) DO UPDATE SET value = excluded.value", (name, value))
+        finally:
+            connection.close()
 
     def add_task(self, project: str, title: str, category: str = "daily",
                  due_date: str | None = None, source_record_id: int | None = None) -> int:

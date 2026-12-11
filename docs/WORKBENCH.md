@@ -1,7 +1,7 @@
 # Security, utilities and AI in one workspace
 
 This guide describes the Code review and Utilities pages in CyberLab 0.2.0.
-Releases up to 0.1.2 do not include these pages. The interface remains English and the author/powered-by footer is unchanged.
+Releases up to 0.1.2 do not include these pages. In 0.2.0 the interface is English; the source tree after 0.2.0 can switch it to Swedish, see [interface language and theme](../README.md#interface-language-and-theme). The author/powered-by footer is unchanged.
 
 ## One connected workflow
 
