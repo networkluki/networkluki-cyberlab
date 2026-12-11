@@ -26,7 +26,7 @@ def smoke_test(report_path: Path) -> int:
     from .development import inspect_project, inspect_source
     from .forensic_lab import acquire_evidence, case_report, verify_evidence
     from .intel import pivots
-    from . import dnssec
+    from . import dnssec, themes
     from .ui import PAGE_NAMES
 
     report = {"ok": False, "version": __version__}
@@ -47,6 +47,26 @@ def smoke_test(report_path: Path) -> int:
                 raise RuntimeError("Powered-by footer mismatch")
             if window.footer_powered.geometry().left() <= window.footer_author.geometry().right():
                 raise RuntimeError("Footer alignment mismatch")
+            # The Swedish interface, Qt's bundled Swedish catalog and the stored choice must
+            # all be present in the packaged runtime; the footer never changes language.
+            window.set_language("sv")
+            window.set_theme("light")
+            app.processEvents()
+            if window.navigation.item(0).text() != "Översikt" or window.status.text() != "Redo":
+                raise RuntimeError("Swedish interface text missing")
+            if QCoreApplication.translate("QPlatformTheme", "&Yes") != "&Ja":
+                raise RuntimeError("Bundled Qt Swedish translation missing")
+            if (window.footer_author.text(), window.footer_powered.text()) != (
+                    "Skapat av Luki Hackwell", "Powered by networkluki.com"):
+                raise RuntimeError("Footer changed with the interface language")
+            if window.styleSheet() != themes.stylesheet("light") \
+                    or (store.get_preference("language"), store.get_preference("theme")) != ("sv", "light"):
+                raise RuntimeError("Theme or stored interface preference failed")
+            window.set_language("en")
+            window.set_theme("dark")
+            if window.navigation.item(0).text() != "Overview" or window.styleSheet() != themes.stylesheet("dark") \
+                    or QCoreApplication.translate("QPlatformTheme", "&Yes") != "&Yes":
+                raise RuntimeError("Returning to English and the dark theme failed")
             source = root / "evidence.bin"
             source.write_bytes(b"CyberLab packaged smoke test\n")
             result = analyze_file(str(source))
@@ -115,7 +135,8 @@ def smoke_test(report_path: Path) -> int:
                            "checks": ["desktop", "footer", "hashing", "sqlite", "json_export",
                                       "tasks", "system_snapshot", "development", "code_review",
                                       "json_formatting", "text_comparison", "evidence_integrity",
-                                      "custody_chain", "case_report", "intel_graph_history", "dnssec_crypto"],
+                                      "custody_chain", "case_report", "intel_graph_history", "dnssec_crypto",
+                                      "interface_language", "theme"],
                            "ollama_inference_tested": False})
     except Exception as exc:
         report["error"] = str(exc)

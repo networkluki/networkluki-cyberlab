@@ -1,6 +1,6 @@
 # Verification
 
-## Interface language and theme (after 0.2.0)
+## Interface language and theme (0.3.0)
 
 Executed on 2026-12-11 in an Ubuntu 24.04.5 LTS x86_64 container with Python 3.13.18 and PySide6-Essentials 6.12.0 (Qt offscreen). These are local checks of the source tree, not a release workflow run:
 
@@ -8,11 +8,12 @@ Executed on 2026-12-11 in an Ubuntu 24.04.5 LTS x86_64 container with Python 3.1
 - An AST check in the tests extracts every literal passed to the UI's translation helpers and requires a Swedish entry with the same format fields; f-strings in those calls are rejected. Changing a status message to an untranslated string and to an f-string made the check fail, as intended.
 - Switching to Swedish and back restores every one of the window's recorded interface strings exactly; the graph keeps manually moved node positions across language and theme changes.
 - The dark stylesheet generated from the theme template is byte-identical to the 0.2.0 stylesheet, and the dark graph colors equal the 0.2.0 colors.
-- The header and the 14 sidebar entries fit the 960 × 700 minimum window in both languages. Overview, Forensics lab, AI, Infrastructure intel and Daily tasks pages were visually inspected as Qt offscreen renders in both themes, not in a native desktop session.
-- `--smoke-test` passed all 16 checks from source.
-- A PyInstaller 6.22.3 onedir bundle built with the release workflow's command and pinned versions contained `qtbase_sv.qm`; a probe built the same way loaded it through `QLibraryInfo` and translated `&Yes` to `&Ja`, and the bundled application's `--smoke-test` passed. The Debian package and Windows installer were not built.
+- The header and the 14 sidebar entries fit the 960 × 700 minimum window in both languages. Overview, Forensics lab, AI, Infrastructure intel and Daily tasks pages were visually inspected as Qt offscreen renders in both themes, not in a native desktop session. `docs/overview.png` was re-rendered the same way as for 0.2.0 (Qt offscreen, 1200 × 850, Fusion style, English, dark theme) to show the new selectors and version 0.3.0.
+- `--smoke-test` passed all 16 checks from source. For 0.3.0 it gained two checks, `interface_language` and `theme`: it switches the window to Swedish and the light theme, requires Qt's Swedish catalog (`&Yes` → `&Ja`), an unchanged footer and the stored preferences, then switches back. It passed with all 18 checks from source and reported failure when loading Qt's catalog was made to fail.
+- Database compatibility, using the storage module of the `v0.2.0` tag: a 0.2.0 database opened by 0.3.0 gains only the `preferences` table, without a backup and with results and tasks intact. A database written by 0.3.0 was read and written by 0.2.0, which ignored the new table, then reopened by 0.3.0 with its preferences intact; SQLite's `integrity_check` returned `ok`.
+- A PyInstaller 6.22.3 onedir bundle built with the release workflow's command and pinned versions contained `qtbase_sv.qm`; a probe built the same way loaded it through `QLibraryInfo` and translated `&Yes` to `&Ja`. A bundle of the 0.3.0 source built the same way passed all 18 `--smoke-test` checks. The Debian package and Windows installer were not built locally.
 
-Not verified: native Windows/macOS rendering, the installed `.deb` and Windows installer, screen readers, and translation quality review by a second Swedish speaker.
+Not verified: native Windows/macOS rendering, screen readers, and translation quality review by a second Swedish speaker. The release workflow results for the 0.3.0 packages are recorded below once a run completes.
 
 ## 0.2.0 native release workflow
 

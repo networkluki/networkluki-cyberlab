@@ -1,8 +1,8 @@
-# Workspace guide — 0.2.0
+# Workspace guide — 0.3.0
 
-The workspace brings daily work, server observations, and development review into one project context. The existing Network, Web / TLS, File analysis, Binary analysis, and History pages remain available. The 0.2.0 interface is English; the source tree after 0.2.0 can switch it to Swedish and to a light theme, see [interface language and theme](../README.md#interface-language-and-theme). The footer retains `Skapat av Luki Hackwell` and `Powered by networkluki.com` in every language.
+The workspace brings daily work, server observations, and development review into one project context. The existing Network, Web / TLS, File analysis, Binary analysis, and History pages remain available. The interface can be switched between English and Swedish and between a dark and a light theme; see [interface language and theme](../README.md#interface-language-and-theme). The footer retains `Skapat av Luki Hackwell` and `Powered by networkluki.com` in every language.
 
-This guide describes CyberLab 0.2.0. Releases up to 0.1.2 do not contain these workspace features. Check [VERIFICATION.md](VERIFICATION.md) and the verification reports attached to each release for actual validation status. The Forensics lab and Infrastructure intel pages have their own guides: [FORENSICS_LAB.md](FORENSICS_LAB.md) and [INFRASTRUCTURE_INTEL.md](INFRASTRUCTURE_INTEL.md).
+This guide describes CyberLab 0.3.0. Releases up to 0.1.2 do not contain these workspace features, and 0.2.0 does not have the language and theme selectors. Check [VERIFICATION.md](VERIFICATION.md) and the verification reports attached to each release for actual validation status. The Forensics lab and Infrastructure intel pages have their own guides: [FORENSICS_LAB.md](FORENSICS_LAB.md) and [INFRASTRUCTURE_INTEL.md](INFRASTRUCTURE_INTEL.md).
 
 ## Daily tasks
 
@@ -88,9 +88,9 @@ Successful AI results save the exact `input_evidence`, `question`, `response`, m
 
 ## Upgrading an existing installation
 
-Close CyberLab and preserve a copy of its application-data directory before upgrading to 0.2.0. In-place upgrades of an installed 0.1.2 package have not been tested. On the first open of an existing results-only database, the app creates **`results.pre-workspace.sqlite3`** before adding the tasks table. The backup uses SQLite's backup API, includes committed WAL data, and has private POSIX permissions (`0600`). Existing results remain in the active database.
+Close CyberLab and preserve a copy of its application-data directory before upgrading. In-place upgrades of installed 0.1.2 and 0.2.0 packages have not been tested. On the first open of an existing results-only database from 0.1.2, the app creates **`results.pre-workspace.sqlite3`** before adding the tasks table. The backup uses SQLite's backup API, includes committed WAL data, and has private POSIX permissions (`0600`). Existing results remain in the active database.
 
-The backup name is reserved and never overwritten. If that path already exists, migration stops; preserve or move the earlier backup while the app is closed, then retry. A failure to create the backup also stops migration. New databases and already-migrated databases do not create another pre-workspace backup. The Forensics lab custody table and the Infrastructure intel tables are added later with `CREATE TABLE IF NOT EXISTS`; this does not modify existing results or tasks, and no separate backup is made for it.
+The backup name is reserved and never overwritten. If that path already exists, migration stops; preserve or move the earlier backup while the app is closed, then retry. A failure to create the backup also stops migration. New databases and already-migrated databases do not create another pre-workspace backup. The Forensics lab custody table and the Infrastructure intel tables are added later with `CREATE TABLE IF NOT EXISTS`; this does not modify existing results or tasks, and no separate backup is made for it. Version 0.3.0 adds the `preferences` table for the interface language and theme in the same way. CyberLab 0.2.0 ignores that table, so it can still open the database after an upgrade to 0.3.0.
 
 This backup is unencrypted and predates subsequent tasks/results. To roll back, close all app instances, preserve the current data directory separately, and restore the pre-workspace database into a clean application-data directory without carrying over the newer SQLite companion files. This discards later workspace data from the restored active database; retain your copy if you need it. An automatic rollback or merge is not implemented.
 
