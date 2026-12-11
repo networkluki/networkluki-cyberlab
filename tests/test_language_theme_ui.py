@@ -9,6 +9,11 @@ import unittest
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+if os.name == "nt" and os.environ["QT_QPA_PLATFORM"] == "offscreen":
+    # On Windows, Qt's offscreen platform loads fonts only from QT_QPA_FONTDIR (or Qt's own
+    # lib/fonts, which PySide6 does not ship). Without fonts every glyph is drawn as a box, so
+    # text widths would not be the application's. Set before any QApplication exists.
+    os.environ.setdefault("QT_QPA_FONTDIR", os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "Fonts"))
 QT_AVAILABLE = importlib.util.find_spec("PySide6") is not None
 if QT_AVAILABLE:
     from PySide6.QtCore import QCoreApplication, QEvent
@@ -247,6 +252,9 @@ class LanguageThemeGuiTests(unittest.TestCase):
         self.assertEqual((unreadable.language, unreadable.theme), ("en", "dark"))
 
     def test_header_and_sidebar_fit_the_minimum_window_in_both_languages(self):
+        self.assertTrue(QFontInfo(self.app.font()).family(),
+                        "Qt found no fonts, so text widths cannot be measured; with the offscreen "
+                        "platform on Windows, set QT_QPA_FONTDIR to the Windows Fonts directory")
         for language in ("en", "sv"):
             with self.subTest(language=language):
                 self.window.set_language(language)
