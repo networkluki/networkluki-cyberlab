@@ -15,6 +15,18 @@ Executed on 2026-12-11 in an Ubuntu 24.04.5 LTS x86_64 container with Python 3.1
 
 Not verified: native Windows/macOS rendering, screen readers, and translation quality review by a second Swedish speaker. The release workflow results for the 0.3.0 packages are recorded below once a run completes.
 
+## 0.3.0 native release workflow
+
+The release workflow was dispatched three times on the verification branch `nlmaster/optimistic-sagan-7gj646` on 2026-12-11, so its `publish` job was skipped:
+
+- **Run 48812142734** on `d287dc0`. Sources and Debian 13 succeeded. Windows failed in the test step: `test_header_and_sidebar_fit_the_minimum_window_in_both_languages` measured 1083 px (English) and 1070 px (Swedish) for sidebar plus header against the 960 px minimum window. Packaging and installation were therefore not run on Windows.
+- **Run 48813039573** on `906c641`, with the test using the application's Fusion style and font through `ui.configure_application()` and reporting each header item's width. Windows failed again with the same widths. The report showed an empty font family and text widths about 1.45 times the Linux values. On Windows, Qt's offscreen platform uses `QFreeTypeFontDatabase`, which loads fonts only from `QT_QPA_FONTDIR` or Qt's own `lib/fonts` directory (qtbase v6.12.0 `qoffscreenintegration.cpp` and `QPlatformFontDatabase::fontDir()`); PySide6 ships no fonts, so every glyph was drawn as a box. Windows GUI tests in earlier runs, including the 0.2.0 runs, therefore measured box glyphs, not the application's text.
+- **Run 48813903843** on `5640e4b`, with the language and theme test module defaulting `QT_QPA_FONTDIR` to the Windows Fonts directory for the offscreen platform and requiring a resolved font. Every job succeeded:
+  - **Windows Server 2025:** 250 tests passed, 5 skipped (POSIX-only), including the header-fit and sidebar-fit tests with real Windows fonts. The packaged smoke test passed. The Inno Setup installer was installed, the installed application's `--smoke-test` passed, and the application was uninstalled.
+  - **Debian 13:** 250 tests passed. The packaged and extracted-`.deb` smoke tests passed. The package was installed with `apt-get`, the installed application's `--smoke-test` passed with the xcb platform under Xvfb, and the package was removed.
+
+The smoke test reports success only after all 18 checks pass, including `interface_language` and `theme`, and installation verification requires that success and version 0.3.0. The packaged and installed applications on both platforms therefore switched to Swedish and the light theme, loaded Qt's bundled Swedish catalog and stored both choices. The packages and reports were kept as 14-day CI artifacts; they could not be downloaded into the verification container because its network policy blocks the artifact storage host, so these results come from the job logs. Not covered: native desktop rendering beyond these offscreen and Xvfb runs, in-place upgrades from 0.2.0 or 0.1.2, code signing and macOS.
+
 ## 0.2.0 native release workflow
 
 The release workflow was dispatched on a verification branch, so its `publish` job was skipped, both times on 2026-12-09:
@@ -158,4 +170,4 @@ From the extracted project directory after installing its dependencies:
 python -m unittest discover -s tests -v
 ```
 
-Use `.venv/bin/python` on Linux/macOS or `.\.venv\Scripts\python.exe` on Windows when the environment is not activated. GUI tests select Qt offscreen unless `QT_QPA_PLATFORM` is already set. If PySide6 is absent, GUI tests are skipped; such a run does not verify the interface.
+Use `.venv/bin/python` on Linux/macOS or `.\.venv\Scripts\python.exe` on Windows when the environment is not activated. GUI tests select Qt offscreen unless `QT_QPA_PLATFORM` is already set. On Windows, the language and theme tests also point Qt's offscreen platform at the Windows Fonts directory unless `QT_QPA_FONTDIR` is already set; without fonts, the offscreen platform on Windows draws every glyph as a box. If PySide6 is absent, GUI tests are skipped; such a run does not verify the interface.
