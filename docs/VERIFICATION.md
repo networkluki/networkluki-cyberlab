@@ -1,5 +1,19 @@
 # Verification
 
+## Interface language and theme (after 0.2.0)
+
+Executed on 2026-12-11 in an Ubuntu 24.04.5 LTS x86_64 container with Python 3.13.18 and PySide6-Essentials 6.12.0 (Qt offscreen). These are local checks of the source tree, not a release workflow run:
+
+- `python -m unittest discover -s tests`: **250 tests passed**, no skips. 22 added tests cover the Swedish catalog and the theme palettes (`tests/test_i18n.py`), preference validation, tamper handling and the additive table on an existing database (`tests/test_storage.py`), and 11 offscreen GUI tests (`tests/test_language_theme_ui.py`).
+- An AST check in the tests extracts every literal passed to the UI's translation helpers and requires a Swedish entry with the same format fields; f-strings in those calls are rejected. Changing a status message to an untranslated string and to an f-string made the check fail, as intended.
+- Switching to Swedish and back restores every one of the window's recorded interface strings exactly; the graph keeps manually moved node positions across language and theme changes.
+- The dark stylesheet generated from the theme template is byte-identical to the 0.2.0 stylesheet, and the dark graph colors equal the 0.2.0 colors.
+- The header and the 14 sidebar entries fit the 960 × 700 minimum window in both languages. Overview, Forensics lab, AI, Infrastructure intel and Daily tasks pages were visually inspected as Qt offscreen renders in both themes, not in a native desktop session.
+- `--smoke-test` passed all 16 checks from source.
+- A PyInstaller 6.22.3 onedir bundle built with the release workflow's command and pinned versions contained `qtbase_sv.qm`; a probe built the same way loaded it through `QLibraryInfo` and translated `&Yes` to `&Ja`, and the bundled application's `--smoke-test` passed. The Debian package and Windows installer were not built.
+
+Not verified: native Windows/macOS rendering, the installed `.deb` and Windows installer, screen readers, and translation quality review by a second Swedish speaker.
+
 ## 0.2.0 native release workflow
 
 The release workflow was dispatched on a verification branch, so its `publish` job was skipped, both times on 2026-12-09:

@@ -4,7 +4,7 @@
 
 ![NetworkLuki CyberLab overview](docs/overview.png)
 
-An open-source desktop workspace with an English interface for **daily tasks, server observations, development review, bounded Python code review, local JSON/text utilities, a Digital Forensics Intelligence Lab, and infrastructure intelligence**, with an optional AI assistant. Scoped network checks, web/TLS inspection, file hashing, static binary inspection, and project-based JSON history remain available.
+An open-source desktop workspace for **daily tasks, server observations, development review, bounded Python code review, local JSON/text utilities, a Digital Forensics Intelligence Lab, and infrastructure intelligence**, with an optional AI assistant. Scoped network checks, web/TLS inspection, file hashing, static binary inspection, and project-based JSON history remain available.
 
 The intended desktop targets are **Windows, Linux, and macOS**, using Python and Qt for Python. This is a bounded workspace, not a complete penetration-testing suite or a claim of being the “most advanced” security tool. Release builds produce Windows x64 and Debian 13 amd64 installers that the release workflow tests, installs and smoke-tests before publishing; see [building](docs/BUILDING.md). macOS remains a source-only target without platform verification. See the [verification notes](docs/VERIFICATION.md) for checks actually performed.
 
@@ -40,7 +40,7 @@ On Windows, check the downloaded installer before running it. The comparison is 
 
 When upgrading from 0.1.2, close CyberLab and back up its data directory first; see [upgrading](docs/WORKSPACE.md#upgrading-an-existing-installation). In-place upgrades have not been tested.
 
-The footer displays `Skapat av Luki Hackwell` on the left and `Powered by networkluki.com` on the right. The rest of the application interface is English.
+The footer displays `Skapat av Luki Hackwell` on the left and `Powered by networkluki.com` on the right in every language. The 0.2.0 installers have an English interface; the source tree after 0.2.0 adds a Swedish interface and a light theme, see [interface language and theme](#interface-language-and-theme).
 
 ## Implemented modules
 
@@ -102,6 +102,14 @@ The Python interpreter must provide `venv` and `pip`. On Linux, Qt also needs th
 5. Export a selected result as JSON, or review and redact the AI preview before explicitly generating an explanation.
 
 Network checks make real connections to the selected destination. They may appear in its logs or monitoring. The app does not verify ownership of a target, and the authorization control is not a technical authorization service.
+
+### Interface language and theme
+
+Added after 0.2.0; not included in the 0.2.0 installers.
+
+The header has two selectors: **English / Svenska** for the interface language and **Dark / Light** for the color theme. A change applies immediately, without a restart, and keeps entered text, selections and the graph layout. The choice is saved in the `preferences` table of `results.sqlite3` and restored at the next start. That table accepts only these two settings; an unknown or unreadable saved value falls back to English and the dark theme. If a choice cannot be saved, it still applies until the application closes and the status bar says so.
+
+Only interface text is translated. Stored results, custody entries, automatically created review-task titles, JSON exports, case reports, AI prompts and error messages from the analysis modules stay English, so records do not depend on the language in use when they were made. Project names, task titles and other entered data are shown as entered. Standard Qt dialog buttons use Qt's own Swedish translation (`qtbase_sv.qm`) when the installed Qt provides it, and otherwise stay English. The dark theme is unchanged from 0.2.0. The test suite checks the light theme's text and graph colors against the WCAG 2.x AA contrast ratio of 4.5:1.
 
 ## Local data
 
