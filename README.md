@@ -1,6 +1,6 @@
 # NetworkLuki CyberLab
 
-**Version 0.2.0** — released 2026-12-09 · [release page](https://github.com/networkluki/networkluki-cyberlab/releases/tag/v0.2.0)
+**Version 0.3.0**
 
 ![NetworkLuki CyberLab overview](docs/overview.png)
 
@@ -10,41 +10,41 @@ The intended desktop targets are **Windows, Linux, and macOS**, using Python and
 
 ## Native installers
 
-The current release is **[0.2.0](https://github.com/networkluki/networkluki-cyberlab/releases/tag/v0.2.0)**, published on 2026-12-09 from commit `46e4c1d`. Besides the installers, the release attaches:
+Version 0.3.0 is published on [GitHub Releases](https://github.com/networkluki/networkluki-cyberlab/releases/tag/v0.3.0) as a Windows x64 installer and a Debian 13 amd64 package. Besides the installers, the release attaches:
 - `SHA256SUMS` and `SOURCE_COMMIT.txt`
 - the corresponding Qt/PySide sources
 - the build and installation-verification reports of the workflow run that built it
 
-In that run, the installed application passed all 16 smoke checks on Windows Server 2025 and Debian 13. The reports cover only the checks that run performed. The previous 0.1.2 release, without the workspace pages, remains available under [GitHub Releases](https://github.com/networkluki/networkluki-cyberlab/releases).
+The reports cover only the checks that run performed. Earlier releases remain available under [GitHub Releases](https://github.com/networkluki/networkluki-cyberlab/releases): 0.2.0 without the language and theme selectors, and 0.1.2 without the workspace pages.
 
-| Platform | File | SHA-256 |
-| --- | --- | --- |
-| Windows x64 | `NetworkLuki-CyberLab-0.2.0-Setup-x64.exe` | `fbaf48f80e8c167b45b7d061b0e37802ad749f46c2774defc9031bc8c8373be0` |
-| Debian 13 amd64 | `networkluki-cyberlab_0.2.0_amd64.deb` | `3739c8234b9201ff96f627b5c55975864f9cba5553eb550ea52e8a9555d766a3` |
+| Platform | File |
+| --- | --- |
+| Windows x64 | `NetworkLuki-CyberLab-0.3.0-Setup-x64.exe` |
+| Debian 13 amd64 | `networkluki-cyberlab_0.3.0_amd64.deb` |
 
 Native packages include Python and Qt. The Windows installer is unsigned and installs for the current user without administrator privileges; Windows SmartScreen may warn. The Debian package requires administrator privileges to install, then runs as a normal desktop application:
 
 ```bash
-base=https://github.com/networkluki/networkluki-cyberlab/releases/download/v0.2.0
-curl -fL --remote-name-all "$base/networkluki-cyberlab_0.2.0_amd64.deb" "$base/SHA256SUMS"
-sha256sum -c --ignore-missing SHA256SUMS   # expect: networkluki-cyberlab_0.2.0_amd64.deb: OK
-sudo apt install ./networkluki-cyberlab_0.2.0_amd64.deb
+base=https://github.com/networkluki/networkluki-cyberlab/releases/download/v0.3.0
+curl -fL --remote-name-all "$base/networkluki-cyberlab_0.3.0_amd64.deb" "$base/SHA256SUMS"
+sha256sum -c --ignore-missing SHA256SUMS   # expect: networkluki-cyberlab_0.3.0_amd64.deb: OK
+sudo apt install ./networkluki-cyberlab_0.3.0_amd64.deb
 networkluki-cyberlab
 ```
 
-On Windows, check the downloaded installer before running it. The comparison is case-insensitive:
+On Windows, check the downloaded installer before running it: compare the output of the following command with the installer's line in the release's `SHA256SUMS`. The comparison is case-insensitive.
 
 ```powershell
-(Get-FileHash .\NetworkLuki-CyberLab-0.2.0-Setup-x64.exe -Algorithm SHA256).Hash -eq 'fbaf48f80e8c167b45b7d061b0e37802ad749f46c2774defc9031bc8c8373be0'
+(Get-FileHash .\NetworkLuki-CyberLab-0.3.0-Setup-x64.exe -Algorithm SHA256).Hash
 ```
 
-When upgrading from 0.1.2, close CyberLab and back up its data directory first; see [upgrading](docs/WORKSPACE.md#upgrading-an-existing-installation). In-place upgrades have not been tested.
+When upgrading from 0.2.0 or 0.1.2, close CyberLab and back up its data directory first; see [upgrading](docs/WORKSPACE.md#upgrading-an-existing-installation). In-place upgrades have not been tested.
 
-The footer displays `Skapat av Luki Hackwell` on the left and `Powered by networkluki.com` on the right in every language. The 0.2.0 installers have an English interface; the source tree after 0.2.0 adds a Swedish interface and a light theme, see [interface language and theme](#interface-language-and-theme).
+The footer displays `Skapat av Luki Hackwell` on the left and `Powered by networkluki.com` on the right in every language. The interface is available in English and Swedish, with a dark or light theme; see [interface language and theme](#interface-language-and-theme).
 
 ## Implemented modules
 
-| Workspace page | Available in 0.2.0 | Boundaries |
+| Workspace page | Available in 0.3.0 | Boundaries |
 | --- | --- | --- |
 | Daily tasks | Project checklist, optional due dates, open/done status, links to evidence records | At most 1,000 tasks per project; the table shows the latest 200; no scheduled execution or notifications |
 | Servers | On-demand local snapshot, imported server JSON, keyword-based log review | Point-in-time observations only; no SSH, agents, continuous polling, or system changes |
@@ -105,7 +105,7 @@ Network checks make real connections to the selected destination. They may appea
 
 ### Interface language and theme
 
-Added after 0.2.0; not included in the 0.2.0 installers.
+Added in 0.3.0. The 0.2.0 installers have an English interface and the dark theme only.
 
 The header has two selectors: **English / Svenska** for the interface language and **Dark / Light** for the color theme. A change applies immediately, without a restart, and keeps entered text, selections and the graph layout. The choice is saved in the `preferences` table of `results.sqlite3` and restored at the next start. That table accepts only these two settings; an unknown or unreadable saved value falls back to English and the dark theme. If a choice cannot be saved, it still applies until the application closes and the status bar says so.
 

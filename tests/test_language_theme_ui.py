@@ -9,9 +9,15 @@ import unittest
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+if os.name == "nt" and os.environ["QT_QPA_PLATFORM"] == "offscreen":
+    # On Windows, Qt's offscreen platform loads fonts only from QT_QPA_FONTDIR (or Qt's own
+    # lib/fonts, which PySide6 does not ship). Without fonts every glyph is drawn as a box, so
+    # text widths would not be the application's. Set before any QApplication exists.
+    os.environ.setdefault("QT_QPA_FONTDIR", os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "Fonts"))
 QT_AVAILABLE = importlib.util.find_spec("PySide6") is not None
 if QT_AVAILABLE:
     from PySide6.QtCore import QCoreApplication, QEvent
+    from PySide6.QtGui import QFont, QFontInfo
     from PySide6.QtWidgets import QApplication, QPushButton
     from networkluki_cyberlab import i18n, themes, ui
     from networkluki_cyberlab.storage import Store
@@ -22,6 +28,15 @@ class LanguageThemeGuiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+        # Measure layouts as the application shows them: launch() always selects Fusion and
+        # its font, while the test process would otherwise use the platform's default style.
+        cls.previous_style, cls.previous_font = cls.app.style().name(), QFont(cls.app.font())
+        ui.configure_application(cls.app)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.app.setStyle(cls.previous_style)
+        cls.app.setFont(cls.previous_font)
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -237,6 +252,9 @@ class LanguageThemeGuiTests(unittest.TestCase):
         self.assertEqual((unreadable.language, unreadable.theme), ("en", "dark"))
 
     def test_header_and_sidebar_fit_the_minimum_window_in_both_languages(self):
+        self.assertTrue(QFontInfo(self.app.font()).family(),
+                        "Qt found no fonts, so text widths cannot be measured; with the offscreen "
+                        "platform on Windows, set QT_QPA_FONTDIR to the Windows Fonts directory")
         for language in ("en", "sv"):
             with self.subTest(language=language):
                 self.window.set_language(language)
@@ -250,7 +268,12 @@ class LanguageThemeGuiTests(unittest.TestCase):
                     time.sleep(0.01)
                 header = self.window.status.parentWidget()
                 sidebar = self.window.navigation.parentWidget()
-                self.assertLessEqual(sidebar.width() + header.minimumSizeHint().width(), target.width())
+                layout = header.layout()
+                parts = [f"{type(item.widget()).__name__ if item.widget() else 'stretch'}="
+                         f"{item.minimumSize().width()}" for item in map(layout.itemAt, range(layout.count()))]
+                self.assertLessEqual(sidebar.width() + header.minimumSizeHint().width(), target.width(),
+                                     f"style={self.app.style().name()} font={QFontInfo(self.app.font()).family()} "
+                                     f"sidebar={sidebar.width()} header items: {' '.join(parts)}")
                 navigation = self.window.navigation
                 needed = sum(navigation.sizeHintForRow(row) for row in range(navigation.count()))
                 self.assertLessEqual(needed, navigation.viewport().height())

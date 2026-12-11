@@ -1,6 +1,6 @@
 # Security model
 
-NetworkLuki CyberLab 0.2.0 is a local, unprivileged workspace. Use network functions only within your authorized scope. The application does not establish ownership or authorization and does not provide a security boundary against another process running as the same user.
+NetworkLuki CyberLab 0.3.0 is a local, unprivileged workspace. Use network functions only within your authorized scope. The application does not establish ownership or authorization and does not provide a security boundary against another process running as the same user.
 
 ## Network and file boundaries
 
@@ -59,7 +59,7 @@ The system prompt treats evidence as untrusted and asks for evidence-grounded an
 
 ## Data handling and migration
 
-SQLite uses parameterized queries. Result payloads must be JSON objects, are limited to 2 MiB each, and are validated again on load; nonstandard JSON constants are rejected. History loads at most the latest 200 results and 16 MiB of combined payloads. These are loading limits, not retention or total disk-usage limits.
+SQLite uses parameterized queries. Result payloads must be JSON objects, are limited to 2 MiB each, and are validated again on load; nonstandard JSON constants are rejected. History loads at most the latest 200 results and 16 MiB of combined payloads. These are loading limits, not retention or total disk-usage limits. The `preferences` table accepts only the `language` and `theme` names with printable ASCII values of at most 32 characters; the interface uses a stored value only if it names a supported language or theme and otherwise falls back to English and the dark theme.
 
 POSIX application-data directory and database permissions are restricted to the current user; Windows relies on the account's application-data permissions. Before an existing results-only database receives the tasks table, SQLite's backup API creates `results.pre-workspace.sqlite3`, including committed WAL data, with private POSIX permissions (`0600`). Migration fails if a backup cannot be created or its reserved path already exists; the backup is never overwritten. Already-migrated or newly created databases do not generate another pre-workspace backup.
 
