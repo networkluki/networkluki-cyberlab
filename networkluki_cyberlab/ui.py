@@ -2308,12 +2308,17 @@ class MainWindow(QMainWindow):
         event.accept()
 
 
+def configure_application(app: QApplication) -> None:
+    """Apply the widget style and font the desktop application uses on every platform."""
+    app.setStyle("Fusion")
+    app.setFont(QFont("Segoe UI", 10))
+
+
 def launch() -> int:
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName("NetworkLuki CyberLab")
     app.setOrganizationName("NetworkLuki")
-    app.setStyle("Fusion")
-    app.setFont(QFont("Segoe UI", 10))
+    configure_application(app)
     try:
         window = MainWindow()
     except Exception as exc:

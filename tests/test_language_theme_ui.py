@@ -12,6 +12,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 QT_AVAILABLE = importlib.util.find_spec("PySide6") is not None
 if QT_AVAILABLE:
     from PySide6.QtCore import QCoreApplication, QEvent
+    from PySide6.QtGui import QFont, QFontInfo
     from PySide6.QtWidgets import QApplication, QPushButton
     from networkluki_cyberlab import i18n, themes, ui
     from networkluki_cyberlab.storage import Store
@@ -22,6 +23,15 @@ class LanguageThemeGuiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+        # Measure layouts as the application shows them: launch() always selects Fusion and
+        # its font, while the test process would otherwise use the platform's default style.
+        cls.previous_style, cls.previous_font = cls.app.style().name(), QFont(cls.app.font())
+        ui.configure_application(cls.app)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.app.setStyle(cls.previous_style)
+        cls.app.setFont(cls.previous_font)
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -250,7 +260,12 @@ class LanguageThemeGuiTests(unittest.TestCase):
                     time.sleep(0.01)
                 header = self.window.status.parentWidget()
                 sidebar = self.window.navigation.parentWidget()
-                self.assertLessEqual(sidebar.width() + header.minimumSizeHint().width(), target.width())
+                layout = header.layout()
+                parts = [f"{type(item.widget()).__name__ if item.widget() else 'stretch'}="
+                         f"{item.minimumSize().width()}" for item in map(layout.itemAt, range(layout.count()))]
+                self.assertLessEqual(sidebar.width() + header.minimumSizeHint().width(), target.width(),
+                                     f"style={self.app.style().name()} font={QFontInfo(self.app.font()).family()} "
+                                     f"sidebar={sidebar.width()} header items: {' '.join(parts)}")
                 navigation = self.window.navigation
                 needed = sum(navigation.sizeHintForRow(row) for row in range(navigation.count()))
                 self.assertLessEqual(needed, navigation.viewport().height())
