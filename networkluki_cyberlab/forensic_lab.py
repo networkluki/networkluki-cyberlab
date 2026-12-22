@@ -114,31 +114,37 @@ MEMORY_KEYWORDS = {
     "invoke_expression": (re.compile(rb"invoke-expression"), re.compile(rb"iex\s{0,8}\(")),
     "mimikatz": (re.compile(rb"mimikatz"), re.compile(rb"sekurlsa::")),
     "bash_dev_tcp": (re.compile(rb"/dev/tcp/[0-9a-z.-]{1,253}/\d{1,5}"),),
-    "netcat_exec": (re.compile(rb"nc(?:at)?(?:\.exe)?\s+[^\x00\r\n]{0,64}?-e\s"),),
+    "netcat_exec": (re.compile(rb"nc(?:at)?(?:\.exe)?\s++[^\x00\r\n]{0,64}?-e\s"),),
 }
 # (signal, leading literal, pattern): a plain search for the literal is much faster when it is absent.
 _KEYWORD_SEARCHES = tuple((name, re.match(rb"[a-z:/-]+", pattern.pattern).group(), pattern)
                           for name, patterns in MEMORY_KEYWORDS.items() for pattern in patterns)
 _URL = re.compile(rb"https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]{4,500}")
 # Anchored on the second octet's dot; the first octet is read backwards in Python. A sentence may end
-# with an address; "@" marks URL userinfo and ".in-addr" a reversed name, which are not addresses.
-_IPV4_TAIL = re.compile(rb"\.\d{1,3}\.\d{1,3}\.\d{1,3}(?![0-9@]|\.[0-9]|\.(?i:in-addr\.))")
+# with an address; ".in-addr" marks a reversed name, which is not an address.
+_IPV4_TAIL = re.compile(rb"\.\d{1,3}\.\d{1,3}\.\d{1,3}(?![0-9]|\.[0-9]|\.(?i:in-addr\.))")
 # Anchored on "@"; the local part is read backwards. ":" and "/" before it mark URL
 # userinfo (user:password@host), which must not be reported as an e-mail address.
 _EMAIL_DOMAIN = re.compile(rb"@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\.[A-Za-z]{2,24}(?![A-Za-z])")
 _DIGITS = frozenset(b"0123456789")
 _WORD = frozenset(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
 _EMAIL_LOCAL = frozenset(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._%+-")
-_EMAIL_BLOCKERS = _EMAIL_LOCAL | frozenset(b":/")
+_USERINFO_MARKS = frozenset(b":/")
 URL_WINDOW = 1024                       # Characters searched around a match for the rest of a URL
 SCAN_CONTEXT = 2 * URL_WINDOW + 128     # The same window as UTF-16, plus the scheme
 MAX_NESTED_URLS = 4
+CANCEL_INTERVAL = 256                   # Matches handled between two looks at the cancel flag
 _PRIVATE_KEY = re.compile(rb"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----")
 # UTF-16LE text is found in a copy that maps text bytes to 1, NUL to 0 and the rest to 2.
 _TEXT_CLASSES = bytes(0 if value == 0 else 1 if 9 <= value <= 13 or 32 <= value <= 126 else 2 for value in range(256))
 _UTF16_SEED = b"\x01\x00" * 6           # Shorter runs are mostly binary data
 # Unrolled and possessive: a run can fill the whole buffer and is never matched backwards.
 _UTF16_RUN = re.compile(rb"(?:" + rb"\x01\x00" * 16 + rb")*+(?:\x01\x00)*+")
+# Printable text directly in front of such a run, with the NUL before it: an ASCII string or more UTF-16 text.
+_TEXT_END = re.compile(rb"\x00?[\x20-\x7e]+\Z")
+_LOWERCASE_STRING = re.compile(rb"\x00[a-z]{2,}")
+# Double-byte character sets and the last lead byte of their symbols, kana and everyday ideographs.
+_EVERYDAY_CJK = (("gb2312", 0xD7), ("euc_jp", 0xCF), ("big5", 0xC6))
 # A host name and path only: nothing in it can be userinfo, a query or a fragment.
 _PLAIN_URL = re.compile(rb"https?://(?:[A-Za-z0-9-]{1,63}\.){1,8}[A-Za-z]{2,24}(?:/[A-Za-z0-9._~/!$&'()*+,;=-]{0,200})?")
 # URL text, once a match has been decoded.
@@ -148,11 +154,12 @@ _URL_HOST_PORT = re.compile(r"(\[[^\]]*\]|[^:]*)(?::(.*))?", re.DOTALL)
 _SCHEME_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-"
 _HOST_NAME = re.compile(r"localhost|\d{1,3}(?:\.\d{1,3}){3}|\[[0-9A-Fa-f:.%]+\]"
                         r"|(?:[A-Za-z0-9_-]{1,63}\.){1,10}(?:[A-Za-z]{2,24}|xn--[A-Za-z0-9-]{2,59})\.?", re.IGNORECASE | re.ASCII)
-_HOST_WORD = re.compile(r"(?:\[[0-9A-Fa-f:.%]+\]|[A-Za-z0-9._-]+)[^A-Za-z0-9]*")
+_HOST_WORD = re.compile(r"(?:\[[0-9A-Fa-f:.%]+\]|[A-Za-z0-9._-]++)[^A-Za-z0-9]*")
 # A port, one with punctuation after it, or the placeholder of a format string.
 _PORT = re.compile(r"[0-9]{0,5}|[0-9]{1,5}[^A-Za-z0-9]+(?:https?:)?|%h?[dsu]")
 _BLANK = re.compile(r"[\x00-\x20\x7f]")
 _LINE_END = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
+_WORD_BREAK = re.compile(r"[\x00-\x20\x7f\"'`<>]")
 # What was opened right before a URL closes it. A quote followed by a letter or digit is part of the text.
 _URL_CLOSERS = {'"': re.compile(r'(?<!\\)"(?![A-Za-z0-9])'), "'": re.compile(r"(?<!\\)'(?!['A-Za-z0-9])"),
                 "`": re.compile("`(?![A-Za-z0-9])"), "<": re.compile(">"), ">": re.compile("<")}
@@ -390,6 +397,40 @@ def _probe_filesystem(block: bytes) -> dict | None:
     return None
 
 
+def _filesystem_extent(block: bytes, filesystem: str) -> tuple[int, int | None]:
+    """Smallest unit (sector or block; 0 if unknown) and total size (None if unknown) in bytes that a header records."""
+    def number(layout: str, offset: int) -> int:
+        return struct.unpack_from(layout, block, offset)[0] if len(block) >= offset + struct.calcsize(layout) else 0
+
+    if filesystem == "Btrfs":
+        return number("<I", 0x10090), number("<Q", 0x100D1)
+    if filesystem == "XFS":
+        return number(">H", 102), number(">I", 4) * number(">Q", 8)
+    if filesystem == "LVM2 physical volume":
+        return number("<Q", 576), number("<Q", 576)             # Records no unit; the size is a whole number of sectors.
+    if filesystem.startswith("BitLocker"):
+        return number("<H", 11), None                           # The size is stored in the encrypted part.
+    if filesystem == "NTFS":
+        unit, count = number("<H", 11), number("<Q", 40)
+    elif filesystem.startswith("FAT"):
+        unit, count = number("<H", 11), number("<H", 19) or number("<I", 32)
+    elif filesystem == "exFAT":
+        unit, count = 1 << min(number("<B", 108), 16), number("<Q", 72)
+    elif filesystem.startswith("ext"):
+        unit, count = 1024 << min(number("<I", 1048), 16), number("<I", 1028)
+    elif filesystem.startswith("HFS"):
+        unit, count = number(">I", 1064), number(">I", 1068)
+    elif filesystem == "APFS container":
+        unit, count = number("<I", 36), number("<Q", 40)
+    elif filesystem == "ISO 9660":
+        unit, count = 2048, number("<I", 0x8050)
+    elif filesystem == "Linux swap":
+        unit, count = 4096, number("<I", 1028) + 1
+    else:
+        return 0, None
+    return unit, unit * count
+
+
 def _parse_gpt(stream, total: int, sector: int, cancel) -> dict | None:
     header = _read_at(stream, sector, sector, total)
     if len(header) < 92 or header[:8] != b"EFI PART":
@@ -441,9 +482,9 @@ def _parse_gpt(stream, total: int, sector: int, cancel) -> dict | None:
             "entries_declared": count, "entries_truncated": truncated, "partitions": partitions}
 
 
-def _parse_mbr(stream, mbr: bytes, total: int, sector: int, cancel) -> tuple[list[dict], bool]:
-    """Return primary and logical partitions, and whether the logical chain was cut at the limit."""
-    partitions, truncated = [], False
+def _parse_mbr(stream, mbr: bytes, total: int, sector: int, cancel) -> tuple[list[dict], bool, int]:
+    """Return primary and logical partitions, whether the logical chain was cut at the limit, and its valid links."""
+    partitions, truncated, links = [], False, 0
     for slot in range(4):
         entry = mbr[446 + slot * 16:462 + slot * 16]
         kind = entry[4]
@@ -464,6 +505,7 @@ def _parse_mbr(stream, mbr: bytes, total: int, sector: int, cancel) -> tuple[lis
                 ebr = _read_at(stream, current * sector, 512, total)
                 if len(ebr) < 512 or ebr[510:512] != b"\x55\xaa":
                     break
+                links += 1
                 logical = ebr[446:462]
                 l_start, l_sectors = struct.unpack_from("<II", logical, 8)
                 if logical[4] and l_sectors:
@@ -476,7 +518,7 @@ def _parse_mbr(stream, mbr: bytes, total: int, sector: int, cancel) -> tuple[lis
                 link = ebr[462:478]
                 current = base + struct.unpack_from("<I", link, 8)[0] if link[4] in EXTENDED_TYPES else 0
             truncated = truncated or bool(current and current not in visited)
-    return partitions, truncated
+    return partitions, truncated, links
 
 
 def _volumes(partitions: list[dict]) -> list[dict]:
@@ -485,21 +527,48 @@ def _volumes(partitions: list[dict]) -> list[dict]:
             or int(p["type_id"], 16) not in EXTENDED_TYPES | {PROTECTIVE_TYPE}]
 
 
+def _other_size_holds(stream, usual: tuple, other: tuple, found: list[dict], probe, sector: int, total: int) -> bool:
+    """Decide whether filesystems `found` only with the other sector size confirm it, or can be left over.
+
+    `usual` and `other` are the readings of the partition table with both sizes, as returned by _parse_mbr.
+    """
+    if other[2] < usual[2]:
+        return False                        # It would lose logical partitions.
+    if not usual[2] and any(p["logical"] for p in found):
+        return True                         # The table, the chain and a filesystem at its end agree.
+    inside = {p["slot"] for p in usual[0] if not p["beyond_image_end"]}
+    if any(p["beyond_image_end"] and p["slot"] in inside for p in other[0]):
+        return False
+    for partition in found:
+        block = _read_at(stream, partition["start_offset"], FS_PROBE_BYTES, total)
+        unit, size = _filesystem_extent(block, probe(partition["start_offset"])["filesystem"])
+        # A filesystem normally fills its partition; an older one in the same place seldom does.
+        if unit and unit % sector == 0 and (size is None or partition["size_bytes"] < 2 * size <= 2 * partition["size_bytes"]):
+            return True
+    return False
+
+
 def _read_mbr(stream, head: bytes, total: int, gpt: dict | None, protective: bool, probe, cancel) -> dict | None:
     """Parse the MBR and decide whether its partitions are in effect; None when no entry is used.
 
-    An MBR does not record its sector size, so the first size that puts a recognized filesystem in a
-    partition is used, or the first candidate when there is none.
+    An MBR does not record its sector size. The usual size is used unless a recognized filesystem lies in
+    a partition only with the other one, and the rest of the layout agrees.
     """
     sizes = (4096, 512) if gpt is not None and gpt["sector_bytes"] == 4096 else (512, 4096)
     if gpt is not None and protective:
         sizes = sizes[:1]
-    mbr, recognized = None, False
+    mbr, usual, unconfirmed = None, None, ""
     for sector in sizes:
-        partitions, truncated = _parse_mbr(stream, head[:512], total, sector, cancel)
+        reading = partitions, truncated, _ = _parse_mbr(stream, head[:512], total, sector, cancel)
         if not partitions:
             return None
-        recognized = any(p["start_offset"] and probe(p["start_offset"]) for p in _volumes(partitions)[:MAX_FILESYSTEM_PROBES])
+        found = [p for p in _volumes(partitions)[:MAX_FILESYSTEM_PROBES] if p["start_offset"] and probe(p["start_offset"])]
+        recognized = bool(found)
+        if usual is not None and found and not _other_size_holds(stream, usual, reading, found, probe, sector, total):
+            offset, recognized = found[0]["start_offset"], False
+            unconfirmed = (f"{probe(offset)['filesystem']} at offset {offset} would fit {sector}-byte sectors; not confirmed, "
+                           "as it can be left over.")
+        usual = usual or reading
         if mbr is None or recognized:
             mbr = {"active": False, "sector_bytes": sector, "partitions": partitions,
                    "partitions_truncated": truncated, "problems": []}
@@ -509,6 +578,8 @@ def _read_mbr(stream, head: bytes, total: int, gpt: dict | None, protective: boo
     if mbr["sector_bytes"] != sizes[0]:
         problems.append(f"Filesystems were recognized only with {mbr['sector_bytes']}-byte sectors, not with {sizes[0]}-byte "
                         "sectors; offsets and sizes use the former.")
+    if unconfirmed:
+        problems.append(unconfirmed)
     if mbr["partitions_truncated"]:
         problems.append(f"More than {MAX_LOGICAL_PARTITIONS} logical partitions; the rest are not listed.")
     if gpt is not None and protective:
@@ -740,6 +811,17 @@ def _belongs_to_url(before: str) -> bool:
     return len(token) == len(text) or _userinfo_was_cut(token, text[len(token):])
 
 
+def _can_be_password(before: str) -> bool:
+    """True when an IPv4 address between this text and "@" can be part of `user:password@`, with or without a scheme."""
+    colon = before.rfind(":")
+    if colon < 0:
+        return False
+    if not _WORD_BREAK.search(before, colon):
+        return True
+    scheme = max(before.rfind("://", 0, colon), before.rfind(":\\/\\/", 0, colon))
+    return scheme >= 0 and not _LINE_END.search(before, scheme) or _belongs_to_url(before)
+
+
 def _at_host(text: str) -> str:
     found = re.match(r"(\[[^\]]*\]|[A-Za-z0-9._-]+)(?::\d{1,5})?", text)
     return "@" + found.group() if found and _HOST_NAME.fullmatch(found.group(1)) else ""
@@ -830,6 +912,25 @@ def _ipv4(text: bytes) -> tuple[str, str] | None:
     return str(address), scope
 
 
+@lru_cache(maxsize=4096)
+def _is_everyday(char: str) -> bool:
+    """True for a symbol, kana or common ideograph; two ASCII letters read as one UTF-16 character are usually none."""
+    for encoding, last in _EVERYDAY_CJK:
+        try:
+            code = char.encode(encoding)
+        except UnicodeEncodeError:
+            continue
+        if len(code) == 2 and code[0] <= last:
+            return True
+    return char < "\u2800"
+
+
+def _is_ascii_string(text: bytes) -> bool:
+    """True when printable bytes in front of a UTF-16LE run look like an ASCII string, not like Chinese or Japanese text."""
+    return (_LOWERCASE_STRING.fullmatch(text) is not None
+            or not all(map(_is_everyday, text[len(text) % 2:].decode("utf-16-le"))))
+
+
 class _AsciiText:
     """The bytes of one scan buffer, with offsets in the image and the text around a match."""
     encoding = "ascii"
@@ -842,6 +943,10 @@ class _AsciiText:
 
     def index(self, offset: int) -> int:
         return offset - self.base
+
+    def first(self, index: int, doubtful: bool = False) -> int:
+        """Index of the first character of the text around `index`; a NUL ends it as well."""
+        return 0
 
     def before(self, index: int) -> str:
         return self.data[max(0, index - URL_WINDOW):index].decode("latin-1")
@@ -880,6 +985,17 @@ class _Utf16Text(_AsciiText):
             return 0
         following = self.starts[run + 1] if run + 1 < len(self.starts) else len(self.data)
         return min(self.starts[run] + (offset - self.raw_starts[run] + 1) // 2, following)
+
+    def first(self, index: int, doubtful: bool = False) -> int:
+        """Index of the first character of the run around `index`.
+
+        The last character of an ASCII string and its NUL look like one more character in front of the
+        run. It is left out when that is likely, or with `doubtful` when it is possible.
+        """
+        run = bisect_right(self.starts, index) - 1
+        start = self.raw_starts[run]
+        found = _TEXT_END.search(self.buffer[max(0, start - 16):start])
+        return self.starts[run] + (found is not None and (doubtful or _is_ascii_string(found.group())))
 
     # The buffer itself is decoded, so characters outside ASCII do not end the text around a match.
     def before(self, index: int) -> str:
@@ -925,9 +1041,11 @@ def analyze_memory_image(path: str, cancel: threading.Event | None = None) -> di
                     # A match can end in the next buffer's range; the text inside it is not searched again there.
                     key = (text.encoding, pattern)
                     last = None
-                    for match in pattern.finditer(data, text.index(max(owned_from, searched.get(key, 0)))):
+                    for number, match in enumerate(pattern.finditer(data, text.index(max(owned_from, searched.get(key, 0))))):
                         if match.start() >= high:
                             break
+                        if not number % CANCEL_INTERVAL:
+                            _check_cancel(cancel)
                         last = match
                         yield match
                     if last is not None:
@@ -939,19 +1057,22 @@ def analyze_memory_image(path: str, cancel: threading.Event | None = None) -> di
                         url = _redact_url(url, text.after(match.end()), text.before(first)[-2:])
                     sets["urls"].add(url, text.offset(first), encoding=encoding)
                 for match in anchors(_IPV4_TAIL):
-                    first = match.start()
-                    while first > 0 and match.start() - first < 3 and data[first - 1] in _DIGITS:
+                    first, start = match.start(), text.first(match.start())
+                    while first > start and match.start() - first < 3 and data[first - 1] in _DIGITS:
                         first -= 1
-                    if first == match.start() or (first > 0 and (data[first - 1] in _DIGITS or data[first - 1] == 0x2E)):
+                    if first == match.start() or (first > start and (data[first - 1] in _DIGITS or data[first - 1] == 0x2E)):
+                        continue
+                    if data.startswith(b"@", match.end()) and _can_be_password(text.before(first)):
                         continue
                     address = _ipv4(data[first:match.end()])
                     if address is not None:
                         sets["ipv4"].add(address[0], text.offset(first), scope=address[1], encoding=encoding)
                 for match in anchors(_EMAIL_DOMAIN):
-                    first = match.start()
-                    while first > 0 and match.start() - first < 64 and data[first - 1] in _EMAIL_LOCAL:
+                    first, start = match.start(), text.first(match.start())
+                    while first > start and match.start() - first < 64 and data[first - 1] in _EMAIL_LOCAL:
                         first -= 1
-                    if first == match.start() or (first > 0 and data[first - 1] in _EMAIL_BLOCKERS):
+                    if (first == match.start() or (first > start and data[first - 1] in _EMAIL_LOCAL)
+                            or (first > 0 and data[first - 1] in _USERINFO_MARKS)):
                         continue
                     if _belongs_to_url(text.before(match.start())):
                         continue
@@ -960,7 +1081,8 @@ def analyze_memory_image(path: str, cancel: threading.Event | None = None) -> di
                 lowered = data.lower()
                 for name, literal, pattern in _KEYWORD_SEARCHES:
                     for match in anchors(pattern, lowered) if literal in lowered else ():
-                        if match.start() > 0 and lowered[match.start() - 1] in _WORD and name != "bash_dev_tcp":
+                        if (match.start() > 0 and lowered[match.start() - 1] in _WORD and name != "bash_dev_tcp"
+                                and match.start() > text.first(match.start(), doubtful=True)):
                             continue
                         offset = text.offset(match.start())
                         signal = keywords.setdefault(name, {"signal": name, "count": 0, "first_offset": offset, "encodings": []})
@@ -988,11 +1110,13 @@ def analyze_memory_image(path: str, cancel: threading.Event | None = None) -> di
             "This is a byte-level indicator scan, not structure-aware memory analysis: no processes, "
             "network connections, handles or kernel objects are reconstructed.",
             "Use a dedicated framework such as Volatility 3 on a verified copy for process-level analysis.",
-            "Text is searched as ASCII and as UTF-16LE with ASCII characters; other encodings are not searched.",
+            "Text is searched as ASCII and as UTF-16LE with ASCII characters; other encodings are not searched. Where an ASCII "
+            "string ends directly in front of UTF-16LE text, the border is estimated, so the first character of an address can be wrong.",
             "Indicators are candidates: IPv4 matches include version numbers and stale freed memory.",
             "URL queries, fragments and embedded credentials are redacted in results. Where a password with a raw "
-            "separator cannot be told from a port or path, that part is redacted as well.",
-            "An address inside a URL, or joined to one without a space or closing quote, is not listed as e-mail.",
+            "separator cannot be told from a port or path, that part is redacted as well, and so is a host that can be a user name.",
+            "An address inside a URL, joined to one or directly after http://name:port is not always listed as e-mail. An IPv4 "
+            "address in front of \"@\" is left out where it can be part of a password.",
             f"Only the first {MAX_MEMORY_SCAN_BYTES:,} bytes are scanned.",
         ],
     })

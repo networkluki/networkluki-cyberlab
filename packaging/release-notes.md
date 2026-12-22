@@ -18,7 +18,7 @@ Saved results are never rewritten, so review these after upgrading:
 ### Corrected: Forensics lab
 
 - **Case report and AI brief:** all evidence baselines and verifications are loaded first, the timeline is merged before it is shortened and keeps its oldest and newest rows, and everything that is left out is stated. A date out of range no longer blocks the report. Text from evidence can no longer add links, images or HTML.
-- **Disk images:** all partition layouts are listed and the one in effect is named, including hybrid MBR entries, leftover GPTs and 4096-byte sectors. Journal recovery and recorded errors on ext volumes, BitLocker To Go, non-ASCII volume labels and the VHD type are reported correctly. A partition table that was not verified is no longer called valid.
+- **Disk images:** all partition layouts are listed and the one in effect is named, including hybrid MBR entries, leftover GPTs and 4096-byte sectors that a filesystem confirms. Journal recovery and recorded errors on ext volumes, BitLocker To Go, non-ASCII volume labels and the VHD type are reported correctly. A partition table that was not verified is no longer called valid.
 - **Memory images:** UTF-16LE text is searched for signals, IPv4 and e-mail addresses. Passwords in URLs are redacted much more completely, but not in every case; see known limitations.
 - **Metadata:** damaged EXIF, Office and PDF files give a note instead of a failed job. Metadata late in large TIFF and PNG files is found, macOS dates and birth times are read, and unset camera dates no longer appear as events.
 - **Access times:** on Linux, evidence is read without changing its last-access time where the system allows it. Otherwise the original time is recorded and the result says so.

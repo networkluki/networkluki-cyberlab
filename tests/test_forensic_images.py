@@ -5,6 +5,8 @@ from pathlib import Path
 import re
 import struct
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 import uuid
@@ -318,6 +320,81 @@ class DiskLayoutTests(TemporaryImage):
         self.assertIn("4096-byte", result["mbr"]["problems"][0])
         self.assertIn("assume 4096-byte sectors", " ".join(result["limitations"]))
 
+    def sized(self, name: str, unit: int, count: int) -> bytearray:
+        """The first bytes of a filesystem that records its sector or block size and its length."""
+        block = blank(136)
+        text, unit_field, count_field = {
+            "NTFS": ((3, b"NTFS    "), ("<H", 11), ("<Q", 40)), "FAT32": ((82, b"FAT32   "), ("<H", 11), ("<I", 32)),
+            "ext4": ((1080, b"\x53\xef"), None, ("<I", 1028)), "Linux swap": ((4086, b"SWAPSPACE2"), None, ("<I", 1028)),
+            "exFAT": ((3, b"EXFAT   "), None, ("<Q", 72)), "XFS": ((0, b"XFSB"), (">H", 102), (">Q", 8)),
+            "Btrfs": ((0x10040, b"_BHRfS_M"), ("<I", 0x10090), ("<Q", 0x100D1)), "HFS+": ((1024, b"H+"), (">I", 1064), (">I", 1068)),
+            "APFS container": ((32, b"NXSB"), ("<I", 36), ("<Q", 40)),
+            "LVM2 physical volume": ((512, b"LABELONE"), None, ("<Q", 576)),
+            "BitLocker encrypted volume": ((3, b"-FVE-FS-"), ("<H", 11), None)}[name]
+        put(block, *text)
+        if unit_field:
+            struct.pack_into(unit_field[0], block, unit_field[1], unit)
+        if count_field:
+            value = {"Btrfs": unit * count, "LVM2 physical volume": unit * count, "Linux swap": count - 1}.get(name, count)
+            struct.pack_into(count_field[0], block, count_field[1], value)
+        if name == "ext4":
+            struct.pack_into("<II", block, 1048, (unit // 1024).bit_length() - 1, 0)
+            struct.pack_into("<I", block, 1024 + 96, 0x40)
+        elif name == "exFAT":
+            block[108] = unit.bit_length() - 1
+        elif name == "XFS":
+            struct.pack_into(">I", block, 4, unit)
+        elif name == "LVM2 physical volume":
+            put(block, 536, b"LVM2 001")
+        return block
+
+    def test_leftover_filesystem_does_not_change_the_sector_size(self):
+        # 512-byte sectors, nothing recognized in partition 1, and an old signature at 8 times its offset.
+        one, chained = ((0x00, 0x83, 64, 64),), ((0x00, 0x83, 64, 64), (0x00, 0x05, 700, 64))
+        fitting = self.sized("ext4", 4096, 64)
+        for name, entries, stale in (
+            ("it would lose a logical partition", chained, fitting),
+            ("it would put a partition behind the end", ((0x00, 0x83, 64, 4096),), self.sized("ext4", 4096, 4096)),
+            ("block size of a 512-byte disk", one, self.sized("ext4", 1024, 256)),
+            ("sector size of a 512-byte disk", one, self.sized("NTFS", 512, 511)),
+            ("larger than the partition", one, self.sized("ext4", 4096, 65)),
+            ("much smaller than the partition", one, self.sized("Btrfs", 4096, 32)),
+            ("only a planted name", one, b"\0\0\0EXFAT   "),
+            ("no size to compare", one, b"LUKS\xba\xbe\0\2"),
+        ):
+            with self.subTest(name=name):
+                image = blank()
+                table(image, *entries)
+                if entries is chained:
+                    table(image, (0x00, 0x83, 8, 32), offset=700 * SECTOR)
+                put(image, 64 * 4096, stale)
+                result = self.analyze(image)
+                self.assertEqual(result["sector_bytes"], 512)
+                self.assertEqual([(p["slot"], p["start_offset"], p["beyond_image_end"]) for p in result["partitions"]],
+                                 [(1, 64 * 512, False), (2, 700 * 512, False), ("logical 1", 708 * 512, False)][:3 if entries is chained else 1])
+                self.assertEqual(self.found(result)["partition 1"], "not recognized")
+                self.assertIn("at offset 262144 would fit 4096-byte sectors; not confirmed", result["mbr"]["problems"][0])
+                self.assertIn(result["mbr"]["problems"][0], self.report(result))
+
+    def test_filesystem_headers_confirm_4096_byte_sectors(self):
+        for name in ("NTFS", "FAT32", "exFAT", "ext4", "XFS", "Btrfs", "HFS+", "APFS container", "Linux swap", "LVM2 physical volume",
+                     "BitLocker encrypted volume"):
+            with self.subTest(name=name):
+                image = blank()
+                table(image, (0x00, 0x83, 64, 128))
+                put(image, 64 * 4096, self.sized(name, 4096, 127))
+                result = self.analyze(image)
+                self.assertEqual((result["sector_bytes"], self.found(result)), (4096, {"partition 1": name}))
+
+    def test_leftover_filesystem_does_not_confirm_an_uncertain_mbr(self):
+        image = blank()
+        fat32(image, 0)
+        table(image, (0x00, 0x07, 64, 64))
+        put(image, 64 * 4096, self.sized("NTFS", 512, 511))
+        result = self.analyze(image)
+        self.assertEqual((result["partition_scheme"], result["mbr"]["active"]), ("none detected", False))
+        self.assertIn("Not confirmed", " ".join(result["mbr"]["problems"]))
+
     def test_mbr_states_the_assumed_sector_size(self):
         image = blank()
         table(image, (0x00, 0x83, 2048, 2048))
@@ -460,6 +537,91 @@ class MemoryScanTests(TemporaryImage):
                     put(data, boundary - distance, url)
                     items = self.scan(data)["indicators"]["urls"]["items"]
                     self.assertEqual([(item["value"], item["count"]) for item in items], [(url.decode(), 1)])
+
+    def test_text_directly_in_front_of_utf16_text_is_not_joined_to_it(self):
+        texts = {"10.20.30.40": ("ipv4", "10.20.30.40"), "192.168.4.20": ("ipv4", "192.168.4.20"),
+                 "bob@corp.example": ("emails", "bob@corp.example"), "mimikatz.exe": ("signals", "mimikatz")}
+        # The last character of an ASCII string and its NUL look like one more UTF-16 character. In Chinese and
+        # Japanese text, the bytes in front of the same place can be printable too.
+        strings = [text.encode() + b"\0" for text in (
+            "port1", "tcp/22", "node7", "eth1", "USERNAME", "Mailbox", "setup", "tool", "arg", "cmd", "MessageBoxW", "Copy file 2")]
+        wide = [text.encode("utf-16-le") for text in (
+            "服务器地址", "工具", "邮箱", "清单", "伺服器位址", "帳戶", "全", "请使用", "アドレスは", "ください", "設定値", "「", "：", "™", "IP地址")]
+        for before in strings + wide:
+            for text, (name, value) in texts.items():
+                for start in (b"\0\0", b"\xff\0"):
+                    with self.subTest(before=before, text=text, start=start):
+                        data = start + before + text.encode("utf-16-le") + b"\0\0"
+                        offset = len(start + before)
+                        found = self.summary(self.scan(data))
+                        self.assertEqual(found.pop(name), {(value, 1, offset)})
+                        self.assertFalse(any(found.values()))
+        data = b"".join(b"\0" * (step % 3) + before + text.encode("utf-16-le") + b"\0\0"
+                        for step, before in enumerate(strings + wide) for text in texts)
+        whole = self.summary(self.scan(data))
+        with mock.patch.object(lab, "CHUNK_BYTES", 311):
+            self.assertEqual(self.summary(self.scan(data)), whole)
+        self.assertIn("directly in front of UTF-16LE text", " ".join(self.scan(data)["limitations"]))
+
+    def test_keyword_after_an_unclear_character_is_reported(self):
+        # Two letters are too few to tell an ASCII string from an ideograph, so both readings count.
+        result = self.scan(b"\0\0v1\0" + "powershell -enc AAAA".encode("utf-16-le") + b"\0\0")
+        self.assertEqual([signal["signal"] for signal in result["review_signals"]], ["powershell_encoded_command"])
+        result = self.scan("xmimikatz, 1mimikatz".encode("utf-16-le"))
+        self.assertEqual(result["review_signals"], [])
+
+    def test_user_name_in_front_of_a_password_still_hides_it(self):
+        for user in ("浏", "數", "用户", "admin"):          # The first two look like ASCII letters.
+            with self.subTest(user=user):
+                result = self.scan(f"\0{user}:Hunter2@corp.example\0".encode("utf-16-le"))
+                self.assertNotIn("hunter2", json.dumps(result["indicators"]).lower())
+
+    def test_ipv4_address_in_front_of_an_at_sign(self):
+        for encoding in ("ascii", "utf-16-le"):
+            for text in ("cifs/10.0.0.5@CORP.EXAMPLE", "forward-addr: 10.0.0.5@853#one.one.one.one", "10.0.0.5@tcp:/lustre",
+                         '{"forward":"10.0.0.5@853"}', "http://web.example/a 10.0.0.5@tcp", "http://u:p@web.example/\n10.0.0.5@tcp"):
+                with self.subTest(text=text, encoding=encoding):
+                    self.assertEqual(self.values(self.scan(f"\0{text}\0".encode(encoding)), "ipv4"), ["10.0.0.5"])
+            for text in ("http://10.0.0.5@evil.example/x", "https://admin:10.0.0.5@corp.example/", "https://admin:a/b 10.0.0.5@corp.example/",
+                         "https://john.doe:77 10.0.0.5@corp.example/", "https://john.doe:77 a b 10.0.0.5@corp.example/", "admin:x10.0.0.5@db01",
+                         "https:\\/\\/john.doe:77 10.0.0.5@corp.example/", "https://admin:77://x 10.0.0.5@corp.example/",
+                         'https://to"ken10.0.0.5@corp.example/'):
+                with self.subTest(text=text, encoding=encoding):
+                    self.assertEqual(self.values(self.scan(f"\0{text}\0".encode(encoding)), "ipv4"), [])
+
+    def test_address_after_a_url_that_ends_in_a_port(self):
+        # "proxy:3128 bob@" can be a user name and a password with a blank, so nothing of it is shown.
+        for separator in (" ", "\t", ", "):
+            with self.subTest(separator=separator):
+                result = self.scan(f"\0http://proxy:3128{separator}bob@corp.example\0".encode())
+                self.assertEqual(self.values(result, "urls"), ["http://[possible credentials redacted]"])
+                self.assertEqual(self.values(result, "emails"), [])
+                self.assertIn("directly after http://name:port is not always listed as e-mail", " ".join(result["limitations"]))
+
+    def test_hostile_text_is_scanned_in_linear_time(self):
+        # With backtracking patterns, each of these takes between one and several seconds.
+        cases = {"separators in a URL": (b"http://u@" + b"-." * 505 + b"^b\0\0") * 300, "blanks after nc": b"nc" + b" " * (3 << 19)}
+        for name, data in cases.items():
+            with self.subTest(name=name):
+                path = self.write(data)
+                started = time.process_time()
+                lab.analyze_memory_image(path)
+                self.assertLess(time.process_time() - started, 0.75)
+
+    def test_cancel_works_inside_a_scan_buffer(self):
+        for name, unit in (("_redact_url", b"http://u:p@h.example/ "), ("_belongs_to_url", b"bob@h.example "), ("_ipv4", b"1.1.1.1 ")):
+            with self.subTest(name=name):
+                path, cancel, handled = self.write(unit * 4000), threading.Event(), []
+                original = getattr(lab, name)
+
+                def handle(*args):
+                    handled.append(args)
+                    cancel.set()
+                    return original(*args)
+
+                with mock.patch.object(lab, name, handle), self.assertRaisesRegex(RuntimeError, "cancelled"):
+                    lab.analyze_memory_image(path, cancel)
+                self.assertLess(len(handled), 1000)
 
     def test_ipv4_scopes(self):
         scopes = {"100.64.1.2": "shared (CGNAT)", "100.127.255.254": "shared (CGNAT)", "100.128.0.1": "public",
