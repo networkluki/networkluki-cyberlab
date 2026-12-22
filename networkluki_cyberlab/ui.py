@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import json
 import logging
 import sys
@@ -55,6 +56,15 @@ _TEXT_SETTERS = {"text": "setText", "placeholder": "setPlaceholderText", "toolti
                  "accessible": "setAccessibleName", "prefix": "setPrefix", "plain": "setPlainText"}
 
 
+def literal_tooltip(text: str) -> str:
+    """Return tooltip text that shows collected data literally.
+
+    Qt guesses the format of a tooltip and has no plain-text switch for it. Markup in a registrant or
+    certificate name would be rendered, and an image path in it opened, when the pointer rests on the node.
+    """
+    return "<qt>" + html.escape(text).replace("\n", "<br>") + "</qt>"
+
+
 class _GraphEdge(QGraphicsLineItem):
     def __init__(self, edge: dict, source: "_GraphNode", target: "_GraphNode", colors: dict):
         super().__init__()
@@ -79,7 +89,7 @@ class _GraphEdge(QGraphicsLineItem):
                   provenance=edge["provenance"], first=edge["first_seen"][:19], last=edge["last_seen"][:19])
         if edge.get("ended_at"):
             text += "\n" + tr("ENDED {time}", time=edge["ended_at"][:19])
-        self.setToolTip(text)
+        self.setToolTip(literal_tooltip(text))
 
     def refresh(self) -> None:
         self.setLine(QLineF(self.source.pos(), self.target.pos()))
@@ -108,8 +118,9 @@ class _GraphNode(QGraphicsEllipseItem):
 
     def retranslate(self) -> None:
         node = self.node
-        self.setToolTip(tr("{kind}: {value}\nfirst seen {first}\nlast seen {last}", kind=node["kind"],
-                           value=node["value"], first=node["first_seen"][:19], last=node["last_seen"][:19]))
+        self.setToolTip(literal_tooltip(tr("{kind}: {value}\nfirst seen {first}\nlast seen {last}", kind=node["kind"],
+                                           value=node["value"], first=node["first_seen"][:19],
+                                           last=node["last_seen"][:19])))
 
     def itemChange(self, change, value):
         if change == QGraphicsItem.GraphicsItemChange.ItemPositionHasChanged:
@@ -158,10 +169,14 @@ class GraphView(QGraphicsView):
         if 0.15 <= scale <= 5:
             self.scale(factor, factor)
 
-    def show_graph(self, graph: dict, on_open: Callable[[int], None]) -> None:
-        scene = self.scene()
-        scene.clear()
+    def clear_graph(self) -> None:
+        """Remove every item; the scene deletes them, so the node map must not outlive it."""
         self.nodes = {}
+        self.scene().clear()
+
+    def show_graph(self, graph: dict, on_open: Callable[[int], None]) -> None:
+        self.clear_graph()
+        scene = self.scene()
         positions = intel.layout(graph, graph.get("focus"))
         for node in graph["nodes"]:
             item = _GraphNode(node, on_open, node["id"] == graph.get("focus"), self.colors)
@@ -271,6 +286,11 @@ class MainWindow(QMainWindow):
         self.visible_project = "Local lab"
         self.active_examiner = ""
         self.active_watch: dict | None = None
+        self.unattended = False  # the current job was started by the watchlist timer
+        self.unattended_problem: Text | None = None
+        self.focus_before_job: QWidget | None = None
+        self.custody_view: tuple[str, list[dict]] | None = None  # the log the custody status line is about
+        self._table_records: dict[QTableWidget, list[dict]] = {}
         self.intel_graph_data: dict = {"nodes": [], "edges": []}
         self.intel_focus: int | None = None
         self.context_fields: list[QLineEdit] = []
@@ -426,8 +446,11 @@ class MainWindow(QMainWindow):
         else:
             getattr(widget, _TEXT_SETTERS[kind])(text)
 
-    def _set_text(self, widget: QLabel | QAbstractButton, source: str | Text, **values) -> None:
-        """Show translated text that is re-rendered with the same values after a language change."""
+    def _set_text(self, widget: QLabel | QAbstractButton, source: str | Text, /, **values) -> None:
+        """Show translated text that is re-rendered with the same values after a language change.
+
+        The parameters are positional-only, so a placeholder can have any name, "source" included.
+        """
         text = source if isinstance(source, Text) else Text(source, **values)
         self._record(widget, "text", text)
         widget.setText(str(text))
@@ -438,7 +461,43 @@ class MainWindow(QMainWindow):
         self._record(view, "plain", content)
         view.setPlainText(str(content))
 
-    def _set_status(self, source: str, **values) -> None:
+    def _show_output(self, view: QPlainTextEdit, output: str) -> None:
+        """Fill a view with a result, which later language changes must not replace with earlier interface text."""
+        self._texts.pop((id(view), "plain"), None)
+        view.setPlainText(output)
+
+    def _show_records(self, table: QTableWidget, records: list[dict], cells: Callable[[dict], tuple]) -> None:
+        """Fill a table with stored records, keeping the selected record and the scroll position.
+
+        The records stay in Python and are looked up by row. Item data would convert them to a QVariant, which
+        raises for JSON values it cannot hold, such as an integer of 2**63 or more from a damaged disk image.
+        """
+        def key(record: dict) -> tuple:
+            return record.get("project"), record.get("id", record.get("sequence"))
+
+        kept = self._selected_record(table)
+        column, scrolled = max(table.currentColumn(), 0), table.verticalScrollBar().value()
+        table.blockSignals(True)
+        try:
+            table.setRowCount(0)
+            self._table_records[table] = records
+            table.setRowCount(len(records))
+            for row, record in enumerate(records):
+                for index, value in enumerate(cells(record)):
+                    table.setItem(row, index, QTableWidgetItem(str(value)))
+            row = next((row for row, record in enumerate(records) if kept and key(record) == key(kept)), None)
+            if row is not None:
+                table.setCurrentCell(row, column)
+            table.doItemsLayout()  # the scroll range follows the new rows only after a layout
+            table.verticalScrollBar().setValue(scrolled)
+        finally:
+            table.blockSignals(False)
+
+    def _selected_record(self, table: QTableWidget) -> dict | None:
+        selected, records = table.selectionModel().selectedIndexes(), self._table_records.get(table, [])
+        return records[selected[0].row()] if selected and selected[0].row() < len(records) else None
+
+    def _set_status(self, source: str, /, **values) -> None:
         self._set_text(self.status, source, **values)
 
     def _build_layout(self) -> None:
@@ -830,7 +889,7 @@ class MainWindow(QMainWindow):
         page, layout = self._page("PROJECT / EVIDENCE", "History",
                                   "The latest 200 saved results for the selected project. Exports may contain sensitive file paths, strings and network details.")
         toolbar = QHBoxLayout()
-        self.history_count = label("0 results", "muted", True)
+        self.history_count = label("", "muted", True)
         self.history_count.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         toolbar.addWidget(self.history_count, 1)
         toolbar.addStretch()
@@ -1229,28 +1288,35 @@ class MainWindow(QMainWindow):
     def refresh_custody(self) -> None:
         if not hasattr(self, "custody_table"):
             return
-        self.custody_table.setRowCount(0)
         project = self.project.text().strip()
+        events, problem = [], None
         if not project:
-            self._set_text(self.custody_status, "Enter a project name to show its custody log.")
+            problem = Text("Enter a project name to show its custody log.")
+        else:
+            try:
+                events = self.store.list_custody_events(project)
+            except Exception as exc:
+                LOGGER.exception("Could not read custody log")
+                problem = Text("Could not read custody log: {error}", error=str(exc))
+        self._show_records(self.custody_table, events, self._custody_cells)
+        if problem is not None:
+            self.custody_view = None
+            self._set_text(self.custody_status, problem)
             return
-        try:
-            events = self.store.list_custody_events(project)
-        except Exception as exc:
-            LOGGER.exception("Could not read custody log")
-            self._set_text(self.custody_status, "Could not read custody log: {error}", error=str(exc))
-            return
-        self.custody_table.setRowCount(len(events))
-        for row, event in enumerate(events):
-            values = (event["sequence"], event["created_at"], tr(event["action"]), event["examiner"], event["evidence"],
-                      (event["evidence_sha256"] or "—")[:16] + ("…" if event["evidence_sha256"] else ""), event["note"])
-            for column, value in enumerate(values):
-                self.custody_table.setItem(row, column, QTableWidgetItem(str(value)))
+        if self.custody_view == (project, events):
+            return  # the same entries: a verdict from Verify chain still applies and must stay visible
+        self.custody_view = (project, events)
         if events:
-            self._set_text(self.custody_status, "{count} custody entries · run Verify chain to check integrity.",
+            self._set_text(self.custody_status, "Custody entries: {count} · run Verify chain to check integrity.",
                            count=Number(len(events)))
         else:
             self._set_text(self.custody_status, "No custody entries yet.")
+
+    @staticmethod
+    def _custody_cells(event: dict) -> tuple:
+        digest = event["evidence_sha256"]
+        return (event["sequence"], event["created_at"], tr(event["action"]), event["examiner"], event["evidence"],
+                digest[:16] + "…" if digest else "—", event["note"])
 
     def add_custody_entry(self) -> None:
         if self.worker is not None:
@@ -1275,8 +1341,9 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             show_message(self, "Could not verify custody chain", str(exc))
             return
+        self.refresh_custody()  # the table shows the entries the verdict is about
         if chain["valid"]:
-            self._set_text(self.custody_status, "Chain VALID · {count} entries · head hash {head}. "
+            self._set_text(self.custody_status, "Chain VALID · entries: {count} · head hash {head}. "
                            "Record the head hash outside this computer.",
                            count=Number(chain["events"]), head=chain["head_hash"] or Text("none"))
         else:
@@ -1488,6 +1555,9 @@ class MainWindow(QMainWindow):
         self.intel_auto = QCheckBox("Collect due watchlist items automatically while CyberLab is open")
         self.intel_auto.setAccessibleName("Automatic watchlist collection")
         watch_layout.addWidget(self.intel_auto)
+        self.intel_auto_problem = label("", "muted", True)
+        self.intel_auto_problem.hide()
+        watch_layout.addWidget(self.intel_auto_problem)
         watch_layout.addWidget(label("For collection while the app is closed, schedule `networkluki-cyberlab "
                                      "--intel-collect-due` with a systemd user timer or Task Scheduler. One item is "
                                      "collected at a time; failed runs wait for their next interval.", "muted", True))
@@ -1539,18 +1609,19 @@ class MainWindow(QMainWindow):
             return
         self._start("intel", intel.collect, (self.intel_seed.text(), options))
 
-    def _ingest_intel(self, collection: dict) -> dict:
+    def _ingest_intel(self, collection: dict, unattended: bool) -> dict:
         """Merge a collection into the graph on the main thread; history keeps only the run summary."""
+        watch = self.active_watch  # a dialog below lets _finished run, which clears it
         try:
             update = self.store.ingest_intel(self.active_project, collection)
             self.intel_focus = update.get("seed_entity_id")
         except Exception as exc:
             LOGGER.exception("Could not merge intelligence collection")
             update = {"error": str(exc)}
-            show_message(self, "Graph not updated", str(exc))
+            self._report_failure("Graph not updated", str(exc), unattended)
         summary = intel.run_summary(collection, update)
-        if self.active_watch is not None:
-            summary["watchlist_item"] = self.active_watch["id"]
+        if watch is not None:
+            summary["watchlist_item"] = watch["id"]
         return summary
 
     def add_intel_watch(self) -> None:
@@ -1568,11 +1639,9 @@ class MainWindow(QMainWindow):
         self._set_status("Seed added to watchlist")
 
     def _change_intel_watch(self, action: str) -> None:
-        row = self.intel_watch_table.currentRow()
-        item = self.intel_watch_table.item(row, 0) if row >= 0 else None
-        if item is None or self.worker is not None:
+        watch = self._selected_record(self.intel_watch_table)
+        if watch is None or self.worker is not None:
             return
-        watch = item.data(Qt.ItemDataRole.UserRole)
         try:
             if action == "remove":
                 self.store.update_intel_watch(watch["project"], watch["id"], remove=True)
@@ -1601,53 +1670,49 @@ class MainWindow(QMainWindow):
         watch = due[0]
         self._start("intel", intel.collect, (watch["value"], watch["options"]))
         if self.worker is not None:
-            self.active_watch = watch
+            self.active_watch, self.unattended = watch, not force
 
     def refresh_intel(self, graph: bool = True) -> None:
         if not hasattr(self, "intel_view"):
             return
         project = self.project.text().strip()
-        self.intel_changes_table.setRowCount(0)
-        self.intel_watch_table.setRowCount(0)
         if not project or self.intel_graph_data.get("project") not in (None, project):
-            self.intel_view.scene().clear()
+            self.intel_view.clear_graph()
             self.intel_graph_data = {"nodes": [], "edges": []}
             self._set_plain(self.intel_details, "")
             self._set_plain(self.intel_pivots, "")
-        if not project:
-            return
-        try:
-            changes = self.store.intel_changes(project, limit=200)
-            watches = self.store.list_intel_watches(project)
-        except Exception as exc:
-            LOGGER.exception("Could not read intelligence data")
-            self._set_plain(self.intel_pivots, Text("Could not read intelligence data: {error}", error=str(exc)))
-            return
-        self.intel_changes_table.setRowCount(len(changes))
-        for row, change in enumerate(changes):
-            detail = change["change"]
-            kind = detail.get("type", "")
-            text = (f"{detail.get('relation')} → {detail.get('other_kind')}:{detail.get('other_value')}"
-                    if kind.startswith("relation") else
-                    "; ".join([f"+ {v}" for v in detail.get("added", [])[:4]] + [f"− {v}" for v in detail.get("removed", [])[:4]]
-                              + [f"~ {v}" for v in detail.get("changed", [])[:4]]))
-            for column, value in enumerate((change["detected_at"][:19], f"{change['kind']}:{change['value']}",
-                                            change["provenance"], kind.replace("_", " "), text)):
-                self.intel_changes_table.setItem(row, column, QTableWidgetItem(str(value)))
-        self.intel_watch_table.setRowCount(len(watches))
-        names = dict((minutes, title) for title, minutes in WATCH_INTERVALS)
-        for row, watch in enumerate(watches):
-            minutes = watch["interval_minutes"]
-            values = (watch["value"], tr(names[minutes]) if minutes in names else tr("{minutes} min", minutes=minutes),
-                      ", ".join(watch["options"]["sources"]), tr("yes" if watch["enabled"] else "no"),
-                      (watch["last_run_at"] or "—")[:19], watch["next_run_at"][:19])
-            for column, value in enumerate(values):
-                item = QTableWidgetItem(str(value))
-                if column == 0:
-                    item.setData(Qt.ItemDataRole.UserRole, watch)
-                self.intel_watch_table.setItem(row, column, item)
-        if graph:
+        changes, watches = [], []
+        if project:
+            try:
+                changes = self.store.intel_changes(project, limit=200)
+                watches = self.store.list_intel_watches(project)
+            except Exception as exc:
+                LOGGER.exception("Could not read intelligence data")
+                self._set_plain(self.intel_pivots, Text("Could not read intelligence data: {error}", error=str(exc)))
+                changes, graph = [], False
+        self._show_records(self.intel_changes_table, changes, self._change_cells)
+        self._show_records(self.intel_watch_table, watches, self._watch_cells)
+        if project and graph:
             self.show_intel_graph(self.intel_focus)
+
+    @staticmethod
+    def _change_cells(change: dict) -> tuple:
+        detail = change["change"]
+        kind = detail.get("type", "")
+        text = (f"{detail.get('relation')} → {detail.get('other_kind')}:{detail.get('other_value')}"
+                if kind.startswith("relation") else
+                "; ".join([f"+ {v}" for v in detail.get("added", [])[:4]] + [f"− {v}" for v in detail.get("removed", [])[:4]]
+                          + [f"~ {v}" for v in detail.get("changed", [])[:4]]))
+        return (change["detected_at"][:19], f"{change['kind']}:{change['value']}", change["provenance"],
+                tr(kind.replace("_", " ")), text)
+
+    @staticmethod
+    def _watch_cells(watch: dict) -> tuple:
+        names = {minutes: title for title, minutes in WATCH_INTERVALS}
+        minutes = watch["interval_minutes"]
+        return (watch["value"], tr(names[minutes]) if minutes in names else tr("{minutes} min", minutes=minutes),
+                ", ".join(watch["options"]["sources"]), tr("yes" if watch["enabled"] else "no"),
+                (watch["last_run_at"] or "—")[:19], watch["next_run_at"][:19])
 
     def show_intel_graph(self, focus: int | None) -> None:
         project = self.project.text().strip()
@@ -1669,8 +1734,8 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _pivot_text(shared: list[dict], truncated: bool) -> str:
-        lines = [tr("[{strength}] {relation}: {pivot} — {count} domains ({domains})", strength=item["strength"],
-                    relation=item["relation"], pivot=item["pivot"], count=Number(item["count"]),
+        lines = [tr("[{strength}] {relation}: {pivot} — {count} domains ({domains})", strength=tr(item["strength"]),
+                    relation=tr(item["relation"]), pivot=item["pivot"], count=Number(item["count"]),
                     domains=", ".join(item["domains"][:6]) + (", …" if item["count"] > 6 else ""))
                  for item in shared]
         text = "\n".join(lines) if lines else tr("No infrastructure shared by two or more domains in this view.")
@@ -1717,7 +1782,7 @@ class MainWindow(QMainWindow):
             lines += [f"  ! {line}" for line in bad[:8]]
         lines.append("")
         for provenance, snapshot in sorted(detail["snapshots"].items()):
-            lines.append(tr("[{provenance}] collected {collected}, unchanged until {confirmed}, {versions} version(s)",
+            lines.append(tr("[{provenance}] collected {collected}, unchanged until {confirmed}, versions: {versions}",
                             provenance=provenance, collected=snapshot["collected_at"][:19],
                             confirmed=snapshot["confirmed_at"][:19], versions=snapshot["versions"]))
             lines += ["  " + line for line in json.dumps(snapshot["payload"], ensure_ascii=False, indent=1).splitlines()[:60]]
@@ -1729,8 +1794,8 @@ class MainWindow(QMainWindow):
                          f"[{relation['provenance']}, {relation['first_seen'][:10]}..{relation['last_seen'][:10]}]{ended}")
         if detail["changes"]:
             lines += ["", tr("CHANGES")]
-            lines += [f"  {change['detected_at'][:19]} [{change['provenance']}] {change['change'].get('type')}"
-                      for change in detail["changes"][:30]]
+            lines += [f"  {change['detected_at'][:19]} [{change['provenance']}] "
+                      + tr(change["change"].get("type", "").replace("_", " ")) for change in detail["changes"][:30]]
         return "\n".join(lines)
 
     def export_intel_graph(self) -> None:
@@ -1806,7 +1871,7 @@ class MainWindow(QMainWindow):
         self.visible_project = project
         self.last_records.clear()
         for module, view in self.result_views.items():
-            view.clear()
+            self._show_output(view, "")
             self._set_text(self.result_summaries[module], "No analysis has been run in this project view.")
             self.export_buttons[module].setEnabled(False)
         for field in self.context_fields:
@@ -1829,6 +1894,7 @@ class MainWindow(QMainWindow):
         self.custody_note.clear()
         self.intel_seed.clear()
         self.intel_focus = None
+        self.intel_auto_problem.hide()
         self.refresh_history()
 
     def add_task(self) -> None:
@@ -1848,45 +1914,37 @@ class MainWindow(QMainWindow):
     def refresh_tasks(self) -> None:
         if not hasattr(self, "tasks"):
             return
-        self.task_record = None
-        self.task_toggle.setEnabled(False)
-        self._set_text(self.task_evidence, "Select a task to view its evidence reference. Showing up to 200 tasks.")
-        self.tasks.blockSignals(True)
-        self.tasks.setRowCount(0)
-        try:
-            project = self.project.text().strip()
-            if not project:
-                self._set_text(self.task_summary, "Enter a project name to show its tasks.")
-                self._set_text(self.workspace_task_summary, "Choose a project to view its task summary.")
-                return
-            records = self.store.list_tasks(project)
-            counts = self.store.task_counts(project)
-            self.tasks.setRowCount(len(records))
-            for row, task in enumerate(records):
-                values = (task["title"], tr(TASK_CATEGORY_NAMES[task["category"]]), task.get("due_date") or "—",
-                          tr(TASK_STATUS_NAMES[task["status"]]))
-                for column, value in enumerate(values):
-                    item = QTableWidgetItem(str(value))
-                    if column == 0:
-                        item.setData(Qt.ItemDataRole.UserRole, task)
-                    self.tasks.setItem(row, column, item)
-            summary = Text("{open} open · {done} done · {overdue} overdue", open=Number(counts["open"]),
-                           done=Number(counts["done"]), overdue=Number(counts["overdue"]))
-            self._set_text(self.task_summary, summary)
-            self._set_text(self.workspace_task_summary, "Project tasks · {summary}", summary=summary)
-        except Exception as exc:
-            LOGGER.exception("Could not read tasks")
-            self._set_text(self.task_summary, "Could not read tasks: {error}", error=str(exc))
-            self._set_text(self.workspace_task_summary, "Tasks could not be loaded.")
-        finally:
-            self.tasks.blockSignals(False)
+        project = self.project.text().strip()
+        records: list[dict] = []
+        if not project:
+            self._set_text(self.task_summary, "Enter a project name to show its tasks.")
+            self._set_text(self.workspace_task_summary, "Choose a project to view its task summary.")
+        else:
+            try:
+                counts = self.store.task_counts(project)
+                records = self.store.list_tasks(project)
+            except Exception as exc:
+                LOGGER.exception("Could not read tasks")
+                self._set_text(self.task_summary, "Could not read tasks: {error}", error=str(exc))
+                self._set_text(self.workspace_task_summary, "Tasks could not be loaded.")
+            else:
+                summary = Text("Open: {open} · Done: {done} · Overdue: {overdue}", open=Number(counts["open"]),
+                               done=Number(counts["done"]), overdue=Number(counts["overdue"]))
+                self._set_text(self.task_summary, summary)
+                self._set_text(self.workspace_task_summary, "Project tasks · {summary}", summary=summary)
+        self._show_records(self.tasks, records, self._task_cells)
+        self._select_task()
+
+    @staticmethod
+    def _task_cells(task: dict) -> tuple:
+        return (task["title"], tr(TASK_CATEGORY_NAMES[task["category"]]), task.get("due_date") or "—",
+                tr(TASK_STATUS_NAMES[task["status"]]))
 
     def _select_task(self) -> None:
-        row = self.tasks.currentRow()
-        item = self.tasks.item(row, 0) if row >= 0 else None
-        self.task_record = item.data(Qt.ItemDataRole.UserRole) if item else None
+        self.task_record = self._selected_record(self.tasks)
         self.task_toggle.setEnabled(self.task_record is not None and self.worker is None)
         if self.task_record is None:
+            self._set_text(self.task_evidence, "Select a task to view its evidence reference. Showing up to 200 tasks.")
             return
         self._set_text(self.task_toggle, "Reopen task" if self.task_record["status"] == "done" else "Mark done")
         source = self.task_record.get("source_record_id")
@@ -2084,13 +2142,14 @@ class MainWindow(QMainWindow):
             return
         self.active_module = module
         self.active_project = project
+        self.unattended, self.unattended_problem = False, None
         self.active_examiner = self.lab_examiner.text().strip()
         self.project.setText(project)
         if module == "models":
             self._set_text(self.ai_model_status, "Loading the selected Ollama service's models…")
         else:
             self._set_text(self.result_summaries[module], "Analysis in progress…")
-            self.result_views[module].clear()
+            self._show_output(self.result_views[module], "")
             self.last_records.pop(module, None)
             self.export_buttons[module].setEnabled(False)
             if module == "utilities":
@@ -2103,6 +2162,10 @@ class MainWindow(QMainWindow):
         self.worker.start()
 
     def _set_busy(self, busy: bool) -> None:
+        """Lock the inputs during a job, and give the keyboard focus back to where it was afterwards."""
+        focused = self.focusWidget()
+        if busy:
+            self.focus_before_job = focused
         self.project.setEnabled(not busy)
         for widget in self.input_widgets:
             widget.setEnabled(not busy)
@@ -2114,25 +2177,49 @@ class MainWindow(QMainWindow):
         )
         self.history_task.setEnabled(not busy and self.history_record is not None)
         self.cancel_button.setEnabled(busy)
+        moved = self.focusWidget()
+        if moved is not None and moved is not focused:
+            # Disabling a focused widget moves focus to its neighbour, where typed text would act on another control.
+            moved.clearFocus()
+        target = self.focus_before_job
+        if not busy and target is not None and self.focusWidget() is None and target.isVisible() and target.isEnabled():
+            target.setFocus()
         self._set_status("Working…" if busy else "Ready")
 
     def cancel_job(self) -> None:
         if self.worker is not None:
             self.worker.cancel_event.set()
+            self.cancel_button.clearFocus()
             self.cancel_button.setEnabled(False)
             self._set_status("Cancelling…")
 
+    def _report_failure(self, title: str, text: str, unattended: bool) -> None:
+        """Report a failed step of a job: in a dialog, or without one for a run that the watchlist timer started.
+
+        Nobody may be there to close a dialog, and the timer keeps firing in its event loop, so later runs would
+        stack more dialogs on top. Unattended problems are shown in the header, the summary and the Watchlist tab.
+        """
+        if not unattended:
+            show_message(self, title, text)
+            return
+        self.unattended_problem = Text("{problem}: {error}", problem=Text(title), error=Text(text))
+        seed = self.active_watch["value"] if self.active_watch is not None else ""
+        self._set_text(self.intel_auto_problem, "Latest automatic collection problem · {time} UTC · {seed} · {problem}",
+                       time=datetime.now(timezone.utc).isoformat(sep=" ")[:19], seed=seed,
+                       problem=self.unattended_problem)
+        self.intel_auto_problem.show()
+
     def _completed(self, result: dict) -> None:
-        module = self.active_module
+        module, unattended = self.active_module, self.unattended
         if module == "models":
             self.ai_model.clear()
             self.ai_model.addItems(result["models"])
-            self._set_text(self.ai_model_status, "{count} model(s) available. Select a downloaded local model; "
+            self._set_text(self.ai_model_status, "Models available: {count}. Select a downloaded local model; "
                            "no evidence was sent.", count=Number(len(result["models"])))
             self.ai_consent.setChecked(False)
             return
         if module == "intel":
-            result = self._ingest_intel(result)
+            result = self._ingest_intel(result, unattended)
         record = {"project": self.active_project, "module": module, "result": result}
         saved = False
         try:
@@ -2142,9 +2229,11 @@ class MainWindow(QMainWindow):
             saved = True
         except Exception as exc:
             LOGGER.exception("Could not save analysis")
-            show_message(self, "Could not save the result", str(exc))
+            self._report_failure("Could not save the result", str(exc), unattended)
         # Record custody before the project-view guard so a saved lab result always gets its entry.
-        custody_note = self._record_custody(module, record, saved)
+        note = self._record_custody(module, record, saved)
+        if unattended and self.unattended_problem is not None:
+            note = Text(" {problem}", problem=self.unattended_problem)
         # The UI normally locks the project field during a job. Still guard
         # programmatic changes so a completed result cannot cross project views.
         if self.project.text().strip() != self.active_project:
@@ -2152,17 +2241,18 @@ class MainWindow(QMainWindow):
             return
         self.last_records[module] = record
         if module == "assistant":
-            self.result_views[module].setPlainText(str(result.get("response", "")))
+            self._show_output(self.result_views[module], str(result.get("response", "")))
             self._set_text(self.result_summaries[module],
                            "Unverified AI draft · check its claims against the original evidence. {saved}",
                            saved=Text("Saved to project {project}.", project=self.active_project) if saved
                            else Text("Not saved; export it to keep a copy."))
         elif module == "utilities":
-            output = result.get("formatted", result.get("diff", ""))
+            output = str(result.get("formatted", result.get("diff", "")))
             if not output and result.get("changed") is False:
-                output = tr("No differences.")
-            self.result_views[module].setPlainText(str(output))
-            self.copy_utility.setEnabled(True)
+                self._set_plain(self.result_views[module], Text("No differences."))
+            else:
+                self._show_output(self.result_views[module], output)
+            self.copy_utility.setEnabled(bool(output))
             if saved:
                 self._set_text(self.result_summaries[module], "Complete · saved to project {project}.",
                                project=self.active_project)
@@ -2170,7 +2260,7 @@ class MainWindow(QMainWindow):
                 self._set_text(self.result_summaries[module],
                                "Complete · this result is only available in this window. Export it to keep a copy.")
         else:
-            self.result_views[module].setPlainText(json.dumps(result, ensure_ascii=False, indent=2))
+            self._show_output(self.result_views[module], json.dumps(result, ensure_ascii=False, indent=2))
             qualifier = Text("Review required" if module == "code_review" and result.get("findings") else "Complete")
             if module == "evidence" and result.get("outcome") == "mismatch":
                 qualifier = Text("HASH MISMATCH")
@@ -2179,10 +2269,10 @@ class MainWindow(QMainWindow):
                                  domain=result["dnssec"]["domain"])
             if saved:
                 self._set_text(self.result_summaries[module], "{qualifier} · saved to project {project}.{custody}",
-                               qualifier=qualifier, project=self.active_project, custody=custody_note)
+                               qualifier=qualifier, project=self.active_project, custody=note)
             else:
                 self._set_text(self.result_summaries[module], "{qualifier} · this result is only available in this "
-                               "window. Export it to keep a copy.{custody}", qualifier=qualifier, custody=custody_note)
+                               "window. Export it to keep a copy.{custody}", qualifier=qualifier, custody=note)
             if module == "evidence" and result.get("operation") == "acquisition":
                 self.lab_expected_hash.setText(str(result.get("sha256", "")))
             if module == "evidence" and result.get("outcome") == "mismatch":
@@ -2190,6 +2280,9 @@ class MainWindow(QMainWindow):
                              "The recomputed SHA-256 does not match the expected baseline. Preserve both copies "
                              "and investigate before relying on this evidence.")
         self.export_buttons[module].setEnabled(True)
+        if self.worker is None and module in self.explain_buttons:
+            # An error dialog above lets _finished run before the record exists, which leaves the button disabled.
+            self.explain_buttons[module].setEnabled(True)
         self.refresh_history()
 
     def _failed(self, message: str) -> None:
@@ -2202,9 +2295,13 @@ class MainWindow(QMainWindow):
         elif self.project.text().strip() == self.active_project:
             self._set_text(self.result_summaries[self.active_module],
                            "Cancelled · no result was saved." if cancelled else "The analysis could not be completed.")
-            self.result_views[self.active_module].setPlainText(tr("Operation cancelled") if cancelled else message)
+            view = self.result_views[self.active_module]
+            if cancelled:
+                self._set_plain(view, Text("Operation cancelled"))
+            else:
+                self._show_output(view, message)
         if not cancelled and not self.close_pending:
-            show_message(self, "Could not complete the analysis", message)
+            self._report_failure("Could not complete the analysis", message, self.unattended)
 
     def _finished(self) -> None:
         worker = self.worker
@@ -2216,9 +2313,12 @@ class MainWindow(QMainWindow):
                 self.store.update_intel_watch(watch["project"], watch["id"], ran_at=datetime.now(timezone.utc))
             except Exception:
                 LOGGER.exception("Could not update watchlist schedule")
+            self.refresh_intel(graph=False)  # _completed filled the table before the schedule advanced
         if worker is not None:
             worker.deleteLater()
         self._set_busy(False)
+        if self.unattended_problem is not None:
+            self._set_status("Automatic collection: {problem}", problem=self.unattended_problem)
         if self.close_pending:
             self.close()
 
@@ -2228,60 +2328,52 @@ class MainWindow(QMainWindow):
     def _refresh_project_views(self, graph: bool) -> None:
         if not hasattr(self, "history"):
             return
-        self.history_record = None
-        self.history_export.setEnabled(False)
-        self.history_ai.setEnabled(False)
-        self.history_task.setEnabled(False)
-        self.history_preview.clear()
-        self.history.blockSignals(True)
-        self.history.setRowCount(0)
-        self.history.blockSignals(False)
         self.refresh_tasks()
         self.refresh_custody()
         self.refresh_intel(graph=graph)
-        if not self.project.text().strip():
+        project = self.project.text().strip()
+        if not project:
+            self._show_history([])
             self._set_text(self.history_count, "Enter a project name to show its history.")
             self.stat_results.setText("0")
             self.stat_network.setText("0")
             self.stat_files.setText("0")
             return
         try:
-            records = self.store.list_results(self.project.text().strip(), limit=200)
+            records = self.store.list_results(project, limit=200)
         except Exception as exc:
             LOGGER.exception("Could not read history")
+            self._show_history([])
             self._set_status("Read error")
             self._set_text(self.history_count, "Could not read history: {error}", error=str(exc))
             return
-        self.history.blockSignals(True)
-        self.history.setRowCount(len(records))
-        for row, record in enumerate(records):
-            result = record.get("result", {})
-            target = result.get("target") or result.get("url") or result.get("source_path") or result.get("path") or result.get("name") or result.get("hostname") or "—"
-            module = str(record.get("module", ""))
-            values = [str(record.get("created_at", "")), tr(MODULE_NAMES[module]) if module in MODULE_NAMES else module,
-                      str(target), str(record.get("id", ""))]
-            for column, value in enumerate(values):
-                item = QTableWidgetItem(value)
-                if column == 0:
-                    item.setData(Qt.ItemDataRole.UserRole, record)
-                self.history.setItem(row, column, item)
-        self.history.blockSignals(False)
-        self._set_text(self.history_count, "{count} results · {project}", count=Number(len(records)),
-                       project=self.project.text().strip() or Text("no project"))
+        self._show_history(records)
+        self._set_text(self.history_count, "Results: {count} · {project}", count=Number(len(records)), project=project)
+        # Each group counts only what its caption names; every other result is part of the total alone.
         self.stat_results.setText(str(len(records)))
-        self.stat_network.setText(str(sum(item.get("module") in ("network", "web", "system", "logs", "code_review") for item in records)))
-        self.stat_files.setText(str(sum(item.get("module") in ("forensics", "binary", "project", "source", "utilities",
-                                                               *forensic_lab.LAB_MODULES) for item in records)))
+        self.stat_network.setText(str(sum(item.get("module") in ("network", "web") for item in records)))
+        self.stat_files.setText(str(sum(item.get("module") in ("forensics", "binary", *forensic_lab.LAB_MODULES)
+                                        for item in records)))
+
+    def _show_history(self, records: list[dict]) -> None:
+        self._show_records(self.history, records, self._history_cells)
+        self._select_history()
+
+    @staticmethod
+    def _history_cells(record: dict) -> tuple:
+        result, module = record.get("result", {}), str(record.get("module", ""))
+        target = result.get("target") or result.get("url") or result.get("source_path") or result.get("path") or result.get("name") or result.get("hostname") or "—"
+        return (record.get("created_at", ""), tr(MODULE_NAMES[module]) if module in MODULE_NAMES else module,
+                target, record.get("id", ""))
 
     def _select_history(self) -> None:
-        row = self.history.currentRow()
-        item = self.history.item(row, 0) if row >= 0 else None
-        self.history_record = item.data(Qt.ItemDataRole.UserRole) if item else None
+        shown, self.history_record = self.history_record, self._selected_record(self.history)
         self.history_export.setEnabled(self.history_record is not None)
         self.history_ai.setEnabled(self.history_record is not None and self.worker is None
                                    and self.history_record.get("module") != "assistant")
         self.history_task.setEnabled(self.history_record is not None and self.worker is None)
-        self.history_preview.setPlainText(json.dumps(self.history_record, ensure_ascii=False, indent=2) if self.history_record else "")
+        if self.history_record != shown:  # a refresh keeps the reading position in the same record
+            self.history_preview.setPlainText(json.dumps(self.history_record, ensure_ascii=False, indent=2) if self.history_record else "")
 
     def export_record(self, record: dict | None) -> None:
         if record is None:
@@ -2323,7 +2415,7 @@ def launch() -> int:
         window = MainWindow()
     except Exception as exc:
         LOGGER.exception("Could not initialize application")
-        show_message(None, "Could not start CyberLab", str(exc), QMessageBox.Icon.Critical)
+        show_message(None, "Could not start CyberLab", str(exc) or type(exc).__name__, QMessageBox.Icon.Critical)
         return 1
     window.show()
     return app.exec()
