@@ -1,8 +1,8 @@
-# Workspace guide — 0.3.0
+# Workspace guide — 0.3.1
 
 The workspace brings daily work, server observations, and development review into one project context. The existing Network, Web / TLS, File analysis, Binary analysis, and History pages remain available. The interface can be switched between English and Swedish and between a dark and a light theme; see [interface language and theme](../README.md#interface-language-and-theme). The footer retains `Skapat av Luki Hackwell` and `Powered by networkluki.com` in every language.
 
-This guide describes CyberLab 0.3.0. Releases up to 0.1.2 do not contain these workspace features, and 0.2.0 does not have the language and theme selectors. Check [VERIFICATION.md](VERIFICATION.md) and the verification reports attached to each release for actual validation status. The Forensics lab and Infrastructure intel pages have their own guides: [FORENSICS_LAB.md](FORENSICS_LAB.md) and [INFRASTRUCTURE_INTEL.md](INFRASTRUCTURE_INTEL.md).
+This guide describes CyberLab 0.3.1. Releases up to 0.1.2 do not contain these workspace features, and 0.2.0 does not have the language and theme selectors. Check [VERIFICATION.md](VERIFICATION.md) and the verification reports attached to each release for actual validation status. The Forensics lab and Infrastructure intel pages have their own guides: [FORENSICS_LAB.md](FORENSICS_LAB.md) and [INFRASTRUCTURE_INTEL.md](INFRASTRUCTURE_INTEL.md).
 
 ## Overview, tables and status
 
