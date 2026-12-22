@@ -19,6 +19,7 @@ from unittest import mock
 
 from networkluki_cyberlab import intel
 from networkluki_cyberlab.storage import Store
+from tests.loopback import bind_udp_and_tcp
 
 
 def encode(name):
@@ -38,13 +39,7 @@ class FakeDNS:
 
     def __init__(self, zone, truncate=(), spoof_first=False):
         self.zone, self.truncate, self.spoof_first = zone, set(truncate), spoof_first
-        self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.udp.bind(("127.0.0.1", 0))
-        self.port = self.udp.getsockname()[1]
-        self.tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.tcp.bind(("127.0.0.1", self.port))
-        self.tcp.listen()
+        self.udp, self.tcp, self.port = bind_udp_and_tcp()
         self.queries = []
         self.stop = threading.Event()
         for target in (self._serve_udp, self._serve_tcp):
