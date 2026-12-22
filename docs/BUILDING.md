@@ -15,7 +15,7 @@ python tools/build_release.py --target windows
 python tools/build_release.py --target deb
 ```
 
-Windows requires Inno Setup 6. Linux requires `dpkg-deb` and the Qt desktop libraries declared by the package. The script refuses existing release/native outputs; use a fresh checkout for a repeat build. It never installs packages on the build host.
+Windows requires Inno Setup 6. Linux requires `dpkg-deb` and the Qt desktop libraries declared by the package. The package also depends on `ca-certificates`, because TLS checks and the HTTPS sources verify certificates against the system's CA store. The script refuses existing release/native outputs; use a fresh checkout for a repeat build. It never installs packages on the build host.
 
 `tools/prepare_sources.py` downloads the exact third-party archives, checks pinned SHA-256 digests and prepares license materials. The release workflow retains these source archives alongside the installers. PyInstaller uses an onedir layout, keeping Qt/PySide shared libraries replaceable.
 

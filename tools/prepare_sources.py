@@ -65,6 +65,11 @@ def source_manifest() -> list[dict[str, str]]:
     return sources
 
 
+def user_agent() -> str:
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    return f"NetworkLuki-CyberLab-source-packaging/{project['project']['version']}"
+
+
 def validate_url(url: str, filename: str) -> None:
     parsed = urllib.parse.urlsplit(url)
     if (parsed.scheme != "https" or parsed.hostname not in ALLOWED_HOSTS
@@ -139,7 +144,7 @@ def download_source(source: dict[str, str], output: Path) -> Path:
         temporary = None
         try:
             request = urllib.request.Request(source["download_url"], headers={
-                "User-Agent": "NetworkLuki-CyberLab-source-packaging/0.1.2",
+                "User-Agent": user_agent(),
                 "Accept-Encoding": "identity",
             })
             with opener.open(request, timeout=45) as response:

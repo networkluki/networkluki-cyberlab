@@ -7,9 +7,11 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest import mock
 
@@ -241,6 +243,54 @@ class PublishReleaseTests(unittest.TestCase):
 
     def test_unreadable_release_list_stops_a_rerun(self):
         self.assert_refused(self.prepare(self.draft(5), listing_fails=True))
+
+
+class BuildToolTests(unittest.TestCase):
+    def test_debian_package_depends_on_the_ca_store(self):
+        module = load_tool("build_release")
+        self.assertIn("ca-certificates", module.LINUX_DEPENDS)
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            bundle = work / "bundle"
+            bundle.mkdir()
+            (bundle / module.APP).write_bytes(b"binary")
+            with mock.patch.object(module.shutil, "which", return_value="dpkg-deb"), \
+                    mock.patch.object(module.platform, "libc_ver", return_value=("glibc", "2.41")), \
+                    mock.patch.object(module, "run"), mock.patch.object(module, "smoke_test"):
+                try:
+                    module.build_deb(bundle, work, work, VERSION, [{"library": "libz.so.1", "packages": ["zlib1g"]}])
+                except OSError as error:
+                    if os.name == "nt":
+                        self.skipTest(f"Symlink creation unavailable: {error}")
+                    raise
+            control = (work / "deb-root" / "DEBIAN" / "control").read_text(encoding="utf-8")
+        depends = re.search(r"^Depends: (.+)$", control, re.MULTILINE)[1].split(", ")
+        self.assertIn("ca-certificates", depends)
+        self.assertIn("libc6 (>= 2.41)", depends)
+        self.assertIn("zlib1g", depends)
+
+    def test_source_download_identifies_the_current_version(self):
+        module = load_tool("prepare_sources")
+        requests = []
+
+        class Response(io.BytesIO):
+            status = 200
+            headers = {}
+
+        class Opener:
+            def open(self, request, timeout):
+                requests.append(request)
+                response = Response(b"archive")
+                response.url = request.full_url
+                return response
+
+        source = {**module.source_manifest()[0], "sha256": hashlib.sha256(b"archive").hexdigest()}
+        with tempfile.TemporaryDirectory() as temporary, \
+                mock.patch.object(module.urllib.request, "build_opener", return_value=Opener()):
+            module.download_source(source, Path(temporary))
+        version = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+        self.assertEqual([request.get_header("User-agent") for request in requests],
+                         [f"NetworkLuki-CyberLab-source-packaging/{version}"])
 
 
 if __name__ == "__main__":
