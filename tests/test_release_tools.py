@@ -1,0 +1,247 @@
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOWS = ROOT / ".github" / "workflows"
+VERSION = "9.8.7"
+TAG = f"v{VERSION}"
+COMMIT = "c" * 40
+OTHER_COMMIT = "d" * 40
+BOT = "github-actions[bot]"
+
+# A stand-in for the gh executable, run as a real process. It keeps the tags and
+# releases in a JSON file and answers only the calls publishing is expected to make.
+FAKE_GH = r'''
+import json, os, sys
+from pathlib import Path
+
+path = Path(os.environ["FAKE_GH_STATE"])
+state = json.loads(path.read_text(encoding="utf-8"))
+arguments = sys.argv[1:]
+repository = "repos/networkluki/networkluki-cyberlab/"
+
+
+def finish(payload=None, error=None):
+    path.write_text(json.dumps(state), encoding="utf-8")
+    if payload is not None:
+        print(json.dumps(payload))
+    if error:
+        print("gh: " + error, file=sys.stderr)
+    raise SystemExit(1 if error else 0)
+
+
+def releases(tag):
+    return [item for item in state["releases"] if item["tag_name"] == tag]
+
+
+if arguments[0] == "api" and arguments[1].startswith(repository):
+    endpoint, options = arguments[1].removeprefix(repository), arguments[2:]
+    method = options[options.index("--method") + 1] if "--method" in options else "GET"
+    if method == "POST" and endpoint == "git/refs":
+        fields = dict(option.split("=", 1) for option in options if "=" in option)
+        if fields["ref"] in state["refs"]:
+            finish(error="Reference already exists (HTTP 422)")
+        state["refs"][fields["ref"]] = {"type": "commit", "sha": fields["sha"]}
+        finish({})
+    if method == "GET" and endpoint.startswith("git/ref/"):
+        name = "refs/" + endpoint.removeprefix("git/ref/")
+        if name not in state["refs"]:
+            finish({"message": "Not Found"}, "Not Found (HTTP 404)")
+        finish({"ref": name, "object": state["refs"][name]})
+    if method == "GET" and endpoint.startswith("git/matching-refs/"):
+        prefix = "refs/" + endpoint.removeprefix("git/matching-refs/")
+        finish([{"ref": name, "object": target} for name, target in sorted(state["refs"].items())
+                if name.startswith(prefix)])
+    if method == "GET" and endpoint == "releases?per_page=100" and options == ["--paginate", "--slurp"]:
+        if state["listing_fails"]:
+            finish(error="Service Unavailable (HTTP 503)")
+        finish([[item] for item in state["releases"]])
+    if method == "DELETE" and endpoint.startswith("releases/"):
+        remaining = [item for item in state["releases"] if str(item["id"]) != endpoint.split("/")[1]]
+        if len(remaining) == len(state["releases"]):
+            finish(error="Not Found (HTTP 404)")
+        state["releases"] = remaining
+        finish()
+if arguments[:2] == ["release", "create"] and {"--verify-tag", "--draft"} <= set(arguments):
+    tag = arguments[2]
+    files = [Path(item) for item in arguments[3:arguments.index("--verify-tag")]]
+    if "refs/tags/" + tag not in state["refs"]:
+        finish(error="tag does not exist")
+    failure, state["upload_failure"] = state["upload_failure"], None
+    if failure != "before the draft":
+        kept = files[:1] if failure else files
+        state["next_id"] += 1
+        state["releases"].append({
+            "id": state["next_id"], "tag_name": tag, "draft": True, "published_at": None,
+            "author": {"login": "github-actions[bot]"},
+            "assets": {item.name: item.read_bytes().hex() for item in kept}})
+    finish(error="HTTP 502: Bad Gateway (uploads.github.com)" if failure else None)
+if arguments[:2] == ["release", "edit"] and arguments[3:] == ["--draft=false", "--latest"]:
+    # With several drafts for one tag, the one that gets published is not defined.
+    release = releases(arguments[2])[0]
+    release.update(draft=False, published_at="2026-01-01T00:00:00Z")
+    finish()
+finish(error="unexpected call: " + " ".join(arguments))
+'''
+
+
+def load_tool(name: str):
+    spec = importlib.util.spec_from_file_location(f"cyberlab_{name}", ROOT / "tools" / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class PublishReleaseTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.release = self.root / "dist" / "release"
+        self.release.mkdir(parents=True)
+        (self.root / "packaging").mkdir()
+        (self.root / "packaging" / "release-notes.md").write_text("Notes\n", encoding="utf-8")
+        (self.root / "pyproject.toml").write_text(f'[project]\nversion = "{VERSION}"\n', encoding="utf-8")
+        (self.release / f"NetworkLuki-CyberLab-{VERSION}-Setup-x64.exe").write_bytes(b"A" * 1024)
+        (self.release / f"networkluki-cyberlab_{VERSION}_amd64.deb").write_bytes(b"B" * 1024)
+        for target in ("windows", "deb"):
+            (self.release / f"installation-verification-{target}.json").write_text(
+                json.dumps({"ok": True, "installer_verified": True, "version": VERSION}), encoding="utf-8")
+        (self.release / "source.tar.xz").write_bytes(b"source")
+        (self.release / "third-party-sources.json").write_text(json.dumps({"sources": [
+            {"filename": "source.tar.xz", "sha256": hashlib.sha256(b"source").hexdigest()}]}), encoding="utf-8")
+        self.gh = self.root / "fake_gh.py"
+        self.gh.write_text(FAKE_GH, encoding="utf-8")
+        self.state_path = self.root / "gh-state.json"
+        # The neighbouring version shares the tag's prefix and must never matter.
+        self.write_state({
+            "refs": {f"refs/tags/{TAG}0": {"type": "commit", "sha": OTHER_COMMIT}},
+            "releases": [self.published(1, f"{TAG}0")],
+            "next_id": 100, "upload_failure": None, "listing_fails": False})
+
+    @staticmethod
+    def draft(identifier: int, tag: str = TAG, *, author: str = BOT, published_at: str | None = None) -> dict:
+        return {"id": identifier, "tag_name": tag, "draft": True, "published_at": published_at,
+                "author": {"login": author}, "assets": {"stale.bin": "00"}}
+
+    @classmethod
+    def published(cls, identifier: int, tag: str = TAG) -> dict:
+        return {**cls.draft(identifier, tag, published_at="2025-01-01T00:00:00Z"), "draft": False}
+
+    def read_state(self) -> dict:
+        return json.loads(self.state_path.read_text(encoding="utf-8"))
+
+    def write_state(self, state: dict) -> None:
+        self.state_path.write_text(json.dumps(state), encoding="utf-8")
+
+    def prepare(self, *releases: dict, sha: str | None = COMMIT, kind: str = "commit", **changes) -> dict:
+        state = self.read_state()
+        if sha is not None:
+            state["refs"][f"refs/tags/{TAG}"] = {"type": kind, "sha": sha}
+        state["releases"].extend(releases)
+        state.update(changes)
+        self.write_state(state)
+        return state
+
+    def publish(self) -> None:
+        start = subprocess.Popen
+
+        def popen(arguments, *args, **kwargs):
+            self.assertEqual(arguments[0], "gh")
+            kwargs.setdefault("stderr", subprocess.DEVNULL)
+            return start([sys.executable, "-I", str(self.gh), *arguments[1:]], *args, **kwargs)
+
+        environment = {"GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "networkluki/networkluki-cyberlab",
+                       "GITHUB_SHA": COMMIT, "FAKE_GH_STATE": str(self.state_path)}
+        module = load_tool("publish_release")
+        with mock.patch.object(module, "ROOT", self.root), mock.patch.dict(os.environ, environment), \
+                mock.patch.object(subprocess, "Popen", popen), contextlib.redirect_stdout(io.StringIO()):
+            module.main()
+
+    def assert_published_once(self) -> None:
+        state = self.read_state()
+        self.assertEqual(state["refs"][f"refs/tags/{TAG}"], {"type": "commit", "sha": COMMIT})
+        releases = [item for item in state["releases"] if item["tag_name"] == TAG]
+        self.assertEqual(len(releases), 1)
+        self.assertIs(releases[0]["draft"], False)
+        self.assertEqual(releases[0]["assets"],
+                         {path.name: path.read_bytes().hex() for path in self.release.iterdir()})
+        self.assertIn("SHA256SUMS", releases[0]["assets"])
+        self.assertIn(self.published(1, f"{TAG}0"), state["releases"])
+
+    def assert_refused(self, state: dict) -> None:
+        with self.assertRaises((RuntimeError, subprocess.CalledProcessError)):
+            self.publish()
+        self.assertEqual(self.read_state(), state)
+
+    def test_first_publication_creates_the_tag_and_one_release(self):
+        self.publish()
+        self.assert_published_once()
+
+    def test_rerun_continues_with_the_tag_of_the_same_commit(self):
+        self.prepare()
+        self.publish()
+        self.assert_published_once()
+
+    def test_rerun_replaces_the_drafts_of_interrupted_runs(self):
+        self.prepare(self.draft(5), self.draft(6))
+        self.publish()
+        self.assert_published_once()
+
+    def test_failed_upload_can_be_rerun(self):
+        initial = self.read_state()
+        for failure in ("before the draft", "during the upload"):
+            with self.subTest(failure=failure):
+                self.write_state({**initial, "upload_failure": failure})
+                with self.assertRaises(subprocess.CalledProcessError):
+                    self.publish()
+                interrupted = [item for item in self.read_state()["releases"] if item["tag_name"] == TAG]
+                self.assertEqual([item["draft"] for item in interrupted],
+                                 [] if failure == "before the draft" else [True])
+                self.publish()
+                self.assert_published_once()
+
+    def test_published_release_is_never_replaced(self):
+        initial = self.read_state()
+        published = self.published(5)
+        for name, releases in (("alone", [published]), ("next to a draft", [self.draft(6), published]),
+                               ("without a date", [{**published, "published_at": None}])):
+            with self.subTest(name):
+                self.write_state(initial)
+                self.assert_refused(self.prepare(*releases))
+
+    def test_tag_on_another_commit_is_refused(self):
+        self.assert_refused(self.prepare(sha=OTHER_COMMIT))
+        self.assert_refused(self.prepare(self.draft(5), sha=OTHER_COMMIT))
+
+    def test_annotated_tag_is_refused(self):
+        self.assert_refused(self.prepare(sha=OTHER_COMMIT, kind="tag"))
+        self.assert_refused(self.prepare(sha=COMMIT, kind="tag"))
+
+    def test_drafts_this_workflow_did_not_leave_are_kept(self):
+        initial = self.read_state()
+        for name, release, sha in (("written by a person", self.draft(5, author="someone"), COMMIT),
+                                   ("published before", self.draft(5, published_at="2025-01-01T00:00:00Z"), COMMIT),
+                                   ("without a tag", self.draft(5), None)):
+            with self.subTest(name):
+                self.write_state(initial)
+                self.assert_refused(self.prepare(release, sha=sha))
+
+    def test_unreadable_release_list_stops_a_rerun(self):
+        self.assert_refused(self.prepare(self.draft(5), listing_fails=True))
+
+
+if __name__ == "__main__":
+    unittest.main()
