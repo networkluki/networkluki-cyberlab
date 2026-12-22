@@ -58,8 +58,10 @@ jobs:
         with:
           name: third-party-licenses
           path: build/third-party-licenses
-      - name: Install Python build dependencies
-        run: python -m pip install . pyinstaller==6.22.3 pyinstaller-hooks-contrib==2026.10
+      - name: Install hash-locked Python build dependencies
+        run: python -m pip install --require-hashes -r packaging/requirements-windows.txt
+      - name: Install application
+        run: python -m pip install --no-index --no-deps --no-build-isolation .
       - name: Test application
         run: python -m unittest discover -s tests -v
       - name: Build and smoke-test Windows package
@@ -97,8 +99,10 @@ jobs:
           path: build/third-party-licenses
       - name: Create isolated Python build environment
         run: python3 -m venv .venv
-      - name: Install Python build dependencies
-        run: .venv/bin/python -m pip install . pyinstaller==6.22.3 pyinstaller-hooks-contrib==2026.10
+      - name: Install hash-locked Python build dependencies
+        run: .venv/bin/python -m pip install --require-hashes -r packaging/requirements-debian.txt
+      - name: Install application
+        run: .venv/bin/python -m pip install --no-index --no-deps --no-build-isolation .
       - name: Test application
         run: .venv/bin/python -m unittest discover -s tests -v
       - name: Build and smoke-test Debian package

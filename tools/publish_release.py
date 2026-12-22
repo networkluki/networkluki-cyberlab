@@ -11,6 +11,28 @@ import subprocess
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW_AUTHOR = "github-actions[bot]"
+
+
+def leftover_drafts(repository: str, tag: str) -> list[int]:
+    """Return drafts an interrupted run left for the tag; refuse any other release."""
+    pages = json.loads(subprocess.check_output(
+        ["gh", "api", f"repos/{repository}/releases?per_page=100", "--paginate", "--slurp"],
+        timeout=60, encoding="utf-8"))
+    releases = [release for page in pages for release in page if release["tag_name"] == tag]
+    for release in releases:
+        if release["draft"] is not True or release["published_at"] is not None:
+            raise RuntimeError(f"{tag} has already been published; refusing to replace it")
+        if release["author"]["login"] != WORKFLOW_AUTHOR:
+            raise RuntimeError(f"The existing draft for {tag} was not created by this workflow; review it by hand")
+    return [release["id"] for release in releases]
+
+
+def tag_exists(repository: str, tag: str) -> bool:
+    # This endpoint matches by prefix and answers an empty list, not an error, for no match.
+    refs = json.loads(subprocess.check_output(
+        ["gh", "api", f"repos/{repository}/git/matching-refs/tags/{tag}"], timeout=60, encoding="utf-8"))
+    return any(ref["ref"] == f"refs/tags/{tag}" for ref in refs)
 
 
 def main() -> None:
@@ -58,16 +80,30 @@ def main() -> None:
     assets.append(checksums)
     tag = f"v{version}"
     notes = ROOT / "packaging" / "release-notes.md"
-    # Create the tag explicitly. GitHub rejects an existing ref, so an old tag
-    # cannot silently point this release at a different commit.
     repository = os.environ["GITHUB_REPOSITORY"]
-    subprocess.run(["gh", "api", f"repos/{repository}/git/refs", "--method", "POST",
-                    "--raw-field", f"ref=refs/tags/{tag}", "--raw-field", f"sha={commit}"],
-                   check=True, timeout=60, stdout=subprocess.DEVNULL)
+    # Refuse a published version before changing anything on GitHub.
+    drafts = leftover_drafts(repository, tag)
+    # A rerun after a failed upload finds the tag that the first attempt created.
+    # The check below continues only if that tag is exactly this commit.
+    if not tag_exists(repository, tag):
+        if drafts:
+            # An interrupted run leaves its tag as well, so this draft is not one.
+            raise RuntimeError(f"A draft for {tag} exists without its tag; review it by hand")
+        # Create the tag explicitly. GitHub rejects an existing ref, so an old tag
+        # cannot silently point this release at a different commit.
+        subprocess.run(["gh", "api", f"repos/{repository}/git/refs", "--method", "POST",
+                        "--raw-field", f"ref=refs/tags/{tag}", "--raw-field", f"sha={commit}"],
+                       check=True, timeout=60, stdout=subprocess.DEVNULL)
     tag_query = ["gh", "api", f"repos/{repository}/git/ref/tags/{tag}"]
     tag_state = json.loads(subprocess.check_output(tag_query, timeout=60, text=True))
     if tag_state.get("object", {}).get("sha") != commit or tag_state["object"].get("type") != "commit":
         raise RuntimeError("Release tag does not identify the exact built commit")
+    # A leftover draft can hold a partial upload or another build's files, so
+    # never publish it: delete it and upload this run's verified files again.
+    for draft in drafts:
+        print(f"Deleting unpublished draft {draft} of an interrupted run", flush=True)
+        subprocess.run(["gh", "api", f"repos/{repository}/releases/{draft}", "--method", "DELETE"],
+                       check=True, timeout=60, stdout=subprocess.DEVNULL)
     command = ["gh", "release", "create", tag, *map(str, assets), "--verify-tag",
                "--title", f"NetworkLuki CyberLab {version}", "--notes-file", str(notes), "--draft"]
     subprocess.run(command, check=True, timeout=600)
