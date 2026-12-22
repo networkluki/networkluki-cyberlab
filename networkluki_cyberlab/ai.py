@@ -27,6 +27,7 @@ MAX_HEADER_BYTES = 65536
 MAX_EVIDENCE_BYTES = 24000
 MAX_QUESTION_CHARS = 2000
 MAX_RESPONSE_CHARS = 64000
+MAX_OUTPUT_TOKENS = 512
 MAX_MODELS = 128
 MODEL_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}\Z")
 SYSTEM_PROMPT = (
@@ -315,9 +316,14 @@ def explain_evidence(endpoint: str, model: str, question: str, evidence: str,
     evidence = _input_text(evidence, "Evidence", MAX_EVIDENCE_BYTES, byte_limit=True)
     prompt = json.dumps({"question": question, "untrusted_evidence": evidence}, ensure_ascii=False)
     payload = {"model": model, "system": SYSTEM_PROMPT, "prompt": prompt, "stream": False,
-               "options": {"num_predict": 512}}
+               "options": {"num_predict": MAX_OUTPUT_TOKENS}}
     result, normalized = _request(endpoint, "POST", "/api/generate", payload, cancel)
     answer = result.get("response")
+    # Ollama also reports done=true when it stopped because the output limit was reached.
+    cut_off = result.get("done") is True and result.get("done_reason") == "length"
+    if cut_off and (not isinstance(answer, str) or not answer.strip()):
+        raise ValueError(f"The model used its whole {MAX_OUTPUT_TOKENS}-token output limit before it gave an answer, for "
+                         "example on a separate reasoning step. Choose a model without one or ask a narrower question.")
     if result.get("done") is not True or not isinstance(answer, str) or not answer.strip() or len(answer) > MAX_RESPONSE_CHARS:
         raise ValueError("Ollama did not return a complete, bounded text response.")
     try:
@@ -327,10 +333,18 @@ def explain_evidence(endpoint: str, model: str, question: str, evidence: str,
     answer = "".join(char for char in answer if ord(char) >= 32 and ord(char) != 127 or char in "\n\t")
     if not answer.strip():
         raise ValueError("Ollama returned no displayable response text.")
+    limitations = ["AI output may be incorrect or cite nonexistent evidence; verify it independently.",
+                   "No command was run, file modified, model downloaded or server action taken.",
+                   "The input hash identifies the exact reviewed evidence text, not factual accuracy.",
+                   "Ollama may drop part of an input that exceeds the model's context window; CyberLab cannot detect this."]
+    if cut_off:
+        # Lead with the notice, so the page, the export and a case report excerpt all show it.
+        answer = (f"[Incomplete answer: the model reached its {MAX_OUTPUT_TOKENS}-token output limit, and the text below "
+                  f"ends where it was cut off.]\n\n{answer}")
+        limitations.insert(0, f"The answer was cut off at the {MAX_OUTPUT_TOKENS}-token output limit; "
+                              "its last statement may be incomplete or misleading.")
     return {"module": "assistant", "endpoint": normalized, "model": model, "response": answer,
             "question": question, "input_evidence": evidence,
             "input_sha256": hashlib.sha256(evidence.encode("utf-8")).hexdigest(),
-            "verification": "unverified_ai", "privacy_boundary": PRIVACY_BOUNDARY,
-            "limitations": ["AI output may be incorrect or cite nonexistent evidence; verify it independently.",
-                            "No command was run, file modified, model downloaded or server action taken.",
-                            "The input hash identifies the exact reviewed evidence text, not factual accuracy."]}
+            "verification": "unverified_ai", "truncated": cut_off, "privacy_boundary": PRIVACY_BOUNDARY,
+            "limitations": limitations}
