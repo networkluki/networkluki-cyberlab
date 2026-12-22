@@ -78,6 +78,7 @@ TYPE_CODES = {"A": 1, "NS": 2, "CNAME": 5, "SOA": 6, "PTR": 12, "MX": 15, "TXT":
 TYPE_NAMES = {code: name for name, code in TYPE_CODES.items()}
 _LABEL = re.compile(r"[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?\Z")
 _HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
+_IDNA_DEVIATIONS = "ßς\u200c\u200d"  # sharp s, final sigma, zero-width non-joiner and joiner
 _NAT64 = ipaddress.ip_network("64:ff9b::/96")  # RFC 6052: the last 32 bits are an IPv4 address
 _SPF_TARGET = re.compile(r"(?:^|\s)(?:[+?~-]?include:|redirect=)(\S+)", re.IGNORECASE)
 _RCODE_NAMES = {1: "FORMERR", 2: "SERVFAIL", 4: "NOTIMP", 5: "REFUSED"}
@@ -111,6 +112,9 @@ def normalize_domain(value: str, *, allow_underscore: bool = False) -> str:
     text = value.strip().rstrip(".").lower()
     if any(ord(c) <= 32 or ord(c) == 127 for c in text) or "/" in text or ":" in text or "@" in text:
         raise ValueError("Enter a bare domain name without a scheme, path, port or user.")
+    if any(c in _IDNA_DEVIATIONS for c in text):
+        # Python's codec follows IDNA 2003 and would turn "faß.de" into fass.de, which is another domain.
+        raise ValueError("IDNA versions encode ß, ς and zero-width joiners differently. Enter the xn-- form of this name.")
     try:
         text = text.encode("idna").decode("ascii")
     except UnicodeError as exc:

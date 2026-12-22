@@ -19,7 +19,7 @@ import time
 import unittest
 from unittest import mock
 
-from networkluki_cyberlab import dnssec, intel
+from networkluki_cyberlab import dnssec, intel, network
 from networkluki_cyberlab.storage import Store
 from tests import test_dnssec, test_intel
 from tests.test_intel import CRTSH, RDAP_DOMAIN, RDAP_IP, ZONE, FakeDNS, encode, opener_for, record, standard_routes, txt
@@ -340,6 +340,19 @@ class AddressTests(ReliabilityTestCase):
         self.assertEqual(resolved("64:ff9b::a00:1", "239.1.2.3", "64:ff9b::808:808"), "64:ff9b::808:808")
         with self.assertRaises(intel.SourceError):
             resolved("64:ff9b::a00:1", "239.1.2.3")
+
+    def test_names_that_idna_versions_encode_differently(self):
+        """Finding 21: faß.de was investigated and probed as fass.de."""
+        for name in ("faß.de", "FAẞ.de", "straße.de", "βόλος.com", "a\u200cb.de", "a\u200db.de"):
+            with self.subTest(name):
+                with self.assertRaisesRegex(ValueError, "xn--"):
+                    intel.normalize_seed(name)
+                with self.assertRaisesRegex(ValueError, "xn--"):
+                    network._parse_url(f"https://{name}/")
+        self.assertEqual(intel.normalize_seed("xn--fa-hia.de"), ("domain", "xn--fa-hia.de"))
+        self.assertEqual(network._parse_url("https://xn--fa-hia.de/")[1], "xn--fa-hia.de")
+        self.assertEqual(intel.normalize_seed("bücher.example"), ("domain", "xn--bcher-kva.example"))
+        self.assertEqual(network._parse_url("https://bücher.example/ß")[1], "xn--bcher-kva.example")
 
 
 class MalformedSourceTests(ReliabilityTestCase):
