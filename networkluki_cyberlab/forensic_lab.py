@@ -23,11 +23,13 @@ import threading
 import uuid
 import zipfile
 import zlib
+from typing import Callable
 import xml.etree.ElementTree as ElementTree
 
 from . import __version__
 from .development import _DIRECTORY_FDS, _is_link
-from .forensics import CHUNK_BYTES, _check_cancel, _open_regular, _verify_unchanged, detect_type
+from .forensics import (CHUNK_BYTES, _access_time_kept, _check_cancel, _open_quietly, _open_regular,
+                        _verify_unchanged, detect_type)
 
 MAX_EVIDENCE_BYTES = 1 << 40            # 1 TiB per hashed evidence file
 MAX_IMAGE_BYTES = 16 << 40              # Disk images: only headers are read
@@ -43,6 +45,11 @@ MAX_TIMELINE_DEPTH = 32
 MAX_TEXT_CHARS = 240
 MAX_XML_BYTES = 512 * 1024
 MAX_ZIP_ENTRIES = 10_000
+MAX_ZIP_DIRECTORY_BYTES = 4 * 1024 * 1024  # zipfile loads the whole directory before entries can be counted
+MAX_PNG_CHUNKS = 1 << 18                # Covers a 2 GiB PNG written with the usual 8 KiB data chunks
+MAX_PNG_READ_BYTES = 8 * 1024 * 1024
+MAX_PDF_INFO_BYTES = 64 * 1024
+MAX_TIMELINE_ROW_BYTES = 1_900_000      # Leaves room for the rest of a result within the 2 MiB storage limit
 MAX_REPORT_TIMELINE_ROWS = 500
 MAX_BRIEF_BYTES = 24_000
 SCAN_OVERLAP = 1024
@@ -112,13 +119,21 @@ _PRIVATE_KEY = re.compile(rb"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PR
 # --------------------------------------------------------------------------- helpers
 
 def _clean(value: object, limit: int = MAX_TEXT_CHARS) -> str:
-    """Escape controls and lone surrogates so untrusted text cannot forge report lines."""
+    """Escape controls and lone surrogates so untrusted text cannot forge report lines.
+
+    The returned text, including the marker that says it was cut, never exceeds the limit.
+    """
     text = value if isinstance(value, str) else str(value)
+    if len(text) <= limit and text.isprintable():
+        return text
     escaped = "".join(
         char if char.isprintable() and not 0xD800 <= ord(char) <= 0xDFFF else f"\\u{ord(char):04x}"
         for char in text[:limit * 2]
     )
-    return escaped if len(escaped) <= limit and len(text) <= limit * 2 else escaped[:limit] + " [truncated]"
+    if len(escaped) <= limit and len(text) <= limit * 2:
+        return escaped
+    marker = " [truncated]"
+    return escaped[:max(0, limit - len(marker))] + marker
 
 
 def _iso(seconds: float | int | None) -> str | None:
@@ -140,9 +155,20 @@ def _iso_ns(nanoseconds: int | None) -> str | None:
     return moment.isoformat()
 
 
+def _birth_ns(info: os.stat_result) -> int | None:
+    """Birth time where the OS reports one: exact on Windows, float seconds on macOS and the BSDs."""
+    exact = getattr(info, "st_birthtime_ns", None)
+    if exact is not None:
+        return exact or None
+    seconds = getattr(info, "st_birthtime", None)
+    return round(seconds * 1_000_000) * 1000 if seconds is not None and seconds > 0 else None
+
+
 def _identity(source: Path, info: os.stat_result) -> dict:
+    """Describe an evidence file; ``info`` is read before its content, so its access time is the original one."""
     return {"source_path": _clean(str(source), 1024), "name": _clean(source.name, 255),
-            "size_bytes": info.st_size, "modified_utc": _iso_ns(info.st_mtime_ns)}
+            "size_bytes": info.st_size, "modified_utc": _iso_ns(info.st_mtime_ns),
+            "accessed_utc": _iso_ns(info.st_atime_ns)}
 
 
 def _read_at(stream, offset: int, size: int, total: int) -> bytes:
@@ -183,6 +209,11 @@ def normalize_sha256(value: str) -> str:
 
 # --------------------------------------------------------------------------- evidence
 
+_ACCESS_TIME_LIMITATION = (
+    "Hashing may have updated the file's last-access time, because this system or the file's owner does not allow "
+    "reading without that. accessed_utc is the value from before this run.")
+
+
 def acquire_evidence(path: str, cancel: threading.Event | None = None) -> dict:
     """Record a SHA-256 baseline of an evidence file without modifying it."""
     _check_cancel(cancel)
@@ -190,14 +221,18 @@ def acquire_evidence(path: str, cancel: threading.Event | None = None) -> dict:
         sha256, prefix = _hash_stream(stream, before.st_size, cancel)
         _check_cancel(cancel)
         _verify_unchanged(source, stream, before)
+        access_time_kept = _access_time_kept(stream, before)
     result = _identity(source, before)
     result.update({
         "operation": "acquisition", "sha256": sha256, "bytes_hashed": before.st_size,
+        "access_time_preserved": access_time_kept,
         "detected_type": detect_type(prefix), "acquired_at": datetime.now(timezone.utc).isoformat(),
         "limitations": ["The baseline describes this file as read now; it does not prove how the file was "
                         "collected or that it matches the original source medium.",
                         "Use a hardware or software write blocker when imaging original media."],
     })
+    if not access_time_kept:
+        result["limitations"].append(_ACCESS_TIME_LIMITATION)
     return result
 
 
@@ -209,16 +244,20 @@ def verify_evidence(path: str, expected_sha256: str, cancel: threading.Event | N
         actual, prefix = _hash_stream(stream, before.st_size, cancel)
         _check_cancel(cancel)
         _verify_unchanged(source, stream, before)
+        access_time_kept = _access_time_kept(stream, before)
     matched = hmac.compare_digest(actual, expected)
     result = _identity(source, before)
     result.update({
         "operation": "verification", "sha256": actual, "expected_sha256": expected,
         "outcome": "match" if matched else "mismatch", "bytes_hashed": before.st_size,
+        "access_time_preserved": access_time_kept,
         "detected_type": detect_type(prefix), "verified_at": datetime.now(timezone.utc).isoformat(),
         "interpretation": ("The file content is bit-identical to the recorded baseline." if matched else
                            "MISMATCH: the content differs from the recorded baseline. Preserve both and investigate "
                            "before relying on this evidence."),
     })
+    if not access_time_kept:
+        result["limitations"] = [_ACCESS_TIME_LIMITATION]
     return result
 
 
@@ -592,33 +631,43 @@ def analyze_memory_image(path: str, cancel: threading.Event | None = None) -> di
 
 # --------------------------------------------------------------------------- metadata
 
-_EXIF_TYPES = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 7: 1, 9: 4, 10: 8}
+_EXIF_TYPES = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 7: 1, 9: 4, 10: 8, 13: 4}
 _EXIF_TAGS = {
     0x010E: "image_description", 0x010F: "camera_make", 0x0110: "camera_model", 0x0131: "software",
     0x0132: "modified", 0x013B: "artist", 0x8298: "copyright", 0x9003: "date_time_original",
     0x9004: "date_time_digitized", 0x9010: "offset_time", 0x9011: "offset_time_original",
+    0x9012: "offset_time_digitized",
     0xA420: "image_unique_id", 0xA431: "body_serial_number", 0xA434: "lens_model",
 }
 _GPS_TAGS = {1: "lat_ref", 2: "lat", 3: "lon_ref", 4: "lon", 6: "altitude", 7: "time", 0x1D: "date"}
+_EXIF_POINTERS = {0x8769: _EXIF_TAGS, 0x8825: _GPS_TAGS}
+_EXIF_VALUE_BYTES = 4096                # More than any shown value needs
 
 
 def _parse_tiff(data: bytes) -> dict:
-    if len(data) < 8 or data[:2] not in (b"II", b"MM"):
+    return _read_tiff(lambda offset, size: data[offset:offset + size], len(data))
+
+
+def _read_tiff(fetch: Callable[[int, int], bytes], total: int) -> dict:
+    """Read known tags through bounded reads, because a TIFF may keep its directories behind the pixels."""
+    head = fetch(0, 8)
+    if len(head) < 8 or head[:2] not in (b"II", b"MM"):
         return {}
-    order = "<" if data[:2] == b"II" else ">"
-    if struct.unpack_from(order + "H", data, 2)[0] != 42:
+    order = "<" if head[:2] == b"II" else ">"
+    if struct.unpack_from(order + "H", head, 2)[0] != 42:
         return {}
     found: dict = {}
     gps: dict = {}
     visited: set[int] = set()
+    problems: Counter[str] = Counter()
 
     def value(kind, count, raw):
         if kind == 2:
             return _clean(raw.split(b"\x00", 1)[0].decode("utf-8", "replace").strip(), 120)
         if kind == 3:
             return [struct.unpack_from(order + "H", raw, i * 2)[0] for i in range(min(count, 8))]
-        if kind in (4, 9):
-            return [struct.unpack_from(order + ("I" if kind == 4 else "i"), raw, i * 4)[0] for i in range(min(count, 8))]
+        if kind in (4, 9, 13):
+            return [struct.unpack_from(order + ("i" if kind == 9 else "I"), raw, i * 4)[0] for i in range(min(count, 8))]
         if kind in (5, 10):
             fmt = order + ("II" if kind == 5 else "ii")
             pairs = [struct.unpack_from(fmt, raw, i * 8) for i in range(min(count, 8))]
@@ -628,30 +677,33 @@ def _parse_tiff(data: bytes) -> dict:
         return None
 
     def walk(offset, tags, target):
-        if offset in visited or not 8 <= offset <= len(data) - 2 or len(visited) > 16:
+        if offset in visited or len(visited) > 16:
+            return
+        if not 8 <= offset <= total - 2:
+            problems["directories outside the data"] += 1
             return
         visited.add(offset)
-        count = struct.unpack_from(order + "H", data, offset)[0]
-        for index in range(min(count, 512)):
-            entry = offset + 2 + index * 12
-            if entry + 12 > len(data):
-                break
-            tag, kind, number, inline = struct.unpack_from(order + "HHI", data, entry) + (entry + 8,)
+        count = struct.unpack(order + "H", fetch(offset, 2))[0]
+        table = fetch(offset + 2, min(count, 512) * 12)
+        for entry in range(0, len(table) - 11, 12):
+            tag, kind, number = struct.unpack_from(order + "HHI", table, entry)
+            pointer = _EXIF_POINTERS.get(tag) if target is found else None
             size = _EXIF_TYPES.get(kind, 0) * number
-            if not size or size > 65536:
+            if not size or size > 65536 or (tag not in tags and pointer is None):
                 continue
-            start = inline if size <= 4 else struct.unpack_from(order + "I", data, inline)[0]
-            if start + size > len(data):
+            start = offset + 2 + entry + 8 if size <= 4 else struct.unpack_from(order + "I", table, entry + 8)[0]
+            if start + size > total:
+                problems["tag values outside the data"] += 1
                 continue
-            raw = data[start:start + size]
-            if target is found and tag in (0x8769, 0x8825):
-                pointer = value(4 if kind == 4 else kind, 1, raw)
-                if pointer:
-                    walk(pointer[0], _EXIF_TAGS if tag == 0x8769 else _GPS_TAGS, found if tag == 0x8769 else gps)
-            elif tag in tags:
+            raw = fetch(start, min(size, _EXIF_VALUE_BYTES))
+            if pointer is None:
                 target[tags[tag]] = value(kind, number, raw)
+            elif kind in (4, 13):
+                walk(value(kind, 1, raw)[0], pointer, found if tag == 0x8769 else gps)
+            else:
+                problems["directory pointers of the wrong type"] += 1
 
-    walk(struct.unpack_from(order + "I", data, 4)[0], _EXIF_TAGS, found)
+    walk(struct.unpack_from(order + "I", head, 4)[0], _EXIF_TAGS, found)
     coordinates = (gps.get("lat"), gps.get("lon"))
     if all(isinstance(axis, list) and len(axis) == 3 and all(isinstance(part, float) for part in axis)
            for axis in coordinates):
@@ -660,6 +712,9 @@ def _parse_tiff(data: bytes) -> dict:
         found["gps"] = {"latitude": round(-latitude if gps.get("lat_ref") == "S" else latitude, 6),
                         "longitude": round(-longitude if gps.get("lon_ref") == "W" else longitude, 6),
                         "gps_date": gps.get("date")}
+    if problems:
+        found["exif_note"] = ("Parts of the EXIF/TIFF structure could not be read: "
+                              + ", ".join(f"{name} ({count})" for name, count in problems.items()) + ".")
     return found
 
 
@@ -688,45 +743,65 @@ def _jpeg_metadata(head: bytes) -> dict:
     return result
 
 
-def _png_metadata(stream, total: int) -> dict:
+def _png_metadata(stream, total: int, cancel: threading.Event | None = None) -> dict:
+    """Read text, EXIF and time chunks; image data is skipped and does not use up the read budget."""
     stream.seek(8)
-    text, result, read = [], {}, 8
-    for _ in range(4096):
+    text, result, notes = [], {}, []
+    position, read, skipped = 8, 8, Counter()
+    for _ in range(MAX_PNG_CHUNKS):
+        _check_cancel(cancel)
         header = stream.read(8)
-        if len(header) < 8 or read > 8 * 1024 * 1024:
+        if len(header) < 8:
             break
         length, kind = struct.unpack(">I4s", header)
-        read += 12 + length
-        if read > total:
+        position += 12 + length
+        read += 8
+        if position > total or kind == b"IEND":
             break
-        if kind in (b"tEXt", b"zTXt", b"iTXt", b"tIME", b"eXIf") and length <= 1024 * 1024:
-            data = stream.read(length)
-            stream.seek(4, os.SEEK_CUR)
-            if kind == b"tIME" and length == 7:
-                year, month, day, hour, minute, second = struct.unpack(">HBBBBB", data)
-                result["png_modified_utc"] = f"{year:04d}-{month:02d}-{day:02d}T{hour:02d}:{minute:02d}:{second:02d}+00:00"
-            elif kind == b"eXIf":
-                result.update(_parse_tiff(data))
-            elif len(text) < 64 and b"\x00" in data:
-                key, body = data.split(b"\x00", 1)
-                try:
-                    if kind == b"zTXt":
-                        body = zlib.decompressobj().decompress(body[1:], 65536)
-                    elif kind == b"iTXt":
-                        compressed, rest = body[0], body[2:]
-                        body = rest.split(b"\x00", 2)[-1]
-                        if compressed:
-                            body = zlib.decompressobj().decompress(body, 65536)
-                except (zlib.error, IndexError):
-                    continue
-                encoding = "utf-8" if kind == b"iTXt" else "latin-1"
-                text.append({"key": _clean(key.decode("latin-1"), 79), "value": _clean(body.decode(encoding, "replace"), 1000)})
-        else:
+        if kind not in (b"tEXt", b"zTXt", b"iTXt", b"tIME", b"eXIf"):
             stream.seek(length + 4, os.SEEK_CUR)
-        if kind == b"IEND":
+            continue
+        if length > 1024 * 1024:
+            skipped["larger than 1 MiB"] += 1
+            stream.seek(length + 4, os.SEEK_CUR)
+            continue
+        if read + length > MAX_PNG_READ_BYTES:
+            notes.append(f"Reading stopped after {MAX_PNG_READ_BYTES:,} bytes of metadata; later chunks were not examined.")
             break
+        data = stream.read(length)
+        stream.seek(4, os.SEEK_CUR)
+        read += length
+        if kind == b"tIME" and length == 7:
+            year, month, day, hour, minute, second = struct.unpack(">HBBBBB", data)
+            result["png_modified_utc"] = f"{year:04d}-{month:02d}-{day:02d}T{hour:02d}:{minute:02d}:{second:02d}+00:00"
+        elif kind == b"eXIf":
+            result.update(_parse_tiff(data))
+        elif b"\x00" in data:
+            if len(text) >= 64:
+                skipped["beyond the first 64 text chunks"] += 1
+                continue
+            key, body = data.split(b"\x00", 1)
+            try:
+                if kind == b"zTXt":
+                    body = zlib.decompressobj().decompress(body[1:], 65536)
+                elif kind == b"iTXt":
+                    compressed, rest = body[0], body[2:]
+                    body = rest.split(b"\x00", 2)[-1]
+                    if compressed:
+                        body = zlib.decompressobj().decompress(body, 65536)
+            except (zlib.error, IndexError):
+                skipped["damaged"] += 1
+                continue
+            encoding = "utf-8" if kind == b"iTXt" else "latin-1"
+            text.append({"key": _clean(key.decode("latin-1"), 79), "value": _clean(body.decode(encoding, "replace"), 1000)})
+    else:
+        notes.append(f"Only the first {MAX_PNG_CHUNKS:,} chunks were examined.")
+    if skipped:
+        notes.append("Metadata chunks not recorded: " + ", ".join(f"{why} ({count})" for why, count in skipped.items()) + ".")
     if text:
         result["text_chunks"] = text
+    if notes:
+        result["png_note"] = " ".join(notes)
     return result
 
 
@@ -773,43 +848,132 @@ def _pdf_string(data: bytes, start: int) -> str | None:
             return None
     else:
         return None
-    decoded = raw[2:].decode("utf-16-be", "replace") if raw.startswith(b"\xfe\xff") else raw.decode("latin-1")
-    return _clean(decoded)
+    if raw.startswith(b"\xfe\xff"):
+        return _clean(raw[2:].decode("utf-16-be", "replace"))
+    if raw.startswith(b"\xef\xbb\xbf"):  # PDF 2.0
+        return _clean(raw[3:].decode("utf-8", "replace"))
+    return _clean(raw.decode("latin-1"))
 
 
 _PDF_KEYS = ("Title", "Author", "Subject", "Keywords", "Creator", "Producer", "CreationDate", "ModDate")
 _PDF_SIGNALS = ("JavaScript", "JS", "OpenAction", "AA", "Launch", "EmbeddedFile", "URI", "AcroForm", "XFA", "ObjStm", "Encrypt")
 
 
+_PDF_INFO_REFERENCE = re.compile(rb"/Info\s+(\d{1,10})\s+(\d{1,5})\s+R(?![A-Za-z0-9])")
+_PDF_TOKEN = re.compile(rb"[\s\x00]+|%[^\r\n]*|<<|>>|/[^\s\x00()<>\[\]{}/%]*|[^\s\x00()<>\[\]{}/%]+|.", re.DOTALL)
+_PDF_PARENTHESIS = re.compile(rb"\\.|[()]", re.DOTALL)
+
+
+def _pdf_dictionary(data: bytes) -> dict[str, int]:
+    """Map the top-level keys of the dictionary that starts ``data`` to the offsets of their values."""
+    values: dict[str, int] = {}
+    position, depth, key = 0, 0, None
+    while position < len(data):
+        token = _PDF_TOKEN.match(data, position)
+        text, begin, position = token.group(), token.start(), token.end()
+        if text[:1] in b" \t\r\n\f\v\x00%":
+            continue
+        if depth == 0:
+            if text != b"<<":
+                break
+            depth = 1
+            continue
+        if depth == 1:
+            if text == b">>":
+                break
+            if key is None:
+                if text[:1] == b"/":
+                    key = text[1:].decode("latin-1")
+                    continue
+            else:
+                values[key], key = begin, None
+        if text == b"(":
+            level = 1
+            while level:
+                found = _PDF_PARENTHESIS.search(data, position)
+                if found is None:
+                    return values
+                level += {b"(": 1, b")": -1}.get(found.group(), 0)
+                position = found.end()
+        elif text == b"<":
+            position = data.find(b">", position) + 1
+            if not position:
+                break
+        elif text in (b"<<", b"["):
+            depth += 1
+        elif text in (b">>", b"]") and depth > 1:
+            depth -= 1
+    return values
+
+
+def _pdf_info(regions: list[bytes]) -> tuple[str | None, dict]:
+    """Return the object the last trailer names as Info dictionary and its values, or no object if it is out of reach."""
+    reference = next((hits[-1] for hits in (_PDF_INFO_REFERENCE.findall(region) for region in reversed(regions)) if hits), None)
+    if reference is None:
+        return None, {}
+    number, generation = map(int, reference)
+    pattern = re.compile(rb"(?<!\d)0*%d\s+0*%d\s+obj(?![A-Za-z])" % (number, generation))
+    for region in reversed(regions):
+        hits = list(pattern.finditer(region))
+        if hits:
+            data = region[hits[-1].end():hits[-1].end() + MAX_PDF_INFO_BYTES]
+            offsets = _pdf_dictionary(data)
+            values = {key.lower(): _pdf_string(data, offsets[key]) for key in _PDF_KEYS if key in offsets}
+            return f"{number} {generation}", {key: value for key, value in values.items() if value is not None}
+    return None, {}
+
+
 def _pdf_metadata(regions: list[bytes]) -> dict:
-    info = {}
-    for key in _PDF_KEYS:
-        pattern = re.compile(rb"/" + key.encode() + rb"(?![A-Za-z0-9])")
-        for region in reversed(regions):
-            hits = list(pattern.finditer(region))
-            if hits:
-                value = _pdf_string(region, hits[-1].end())
-                if value is not None:
-                    info[key.lower()] = value
-                    break
+    info_object, info = _pdf_info(regions)
     signals = {}
     for name in _PDF_SIGNALS:
         pattern = re.compile(rb"/" + name.encode() + rb"(?![A-Za-z0-9])")
         count = sum(len(pattern.findall(region)) for region in regions)
         if count:
             signals[name] = count
-    return {"pdf_info": info, "pdf_signals": signals,
-            "pdf_note": "Info dictionary values from the latest uncompressed occurrence; values inside compressed object "
-                        "streams and XMP packets are not decoded. Signals are name counts in examined regions only."}
+    result = {"pdf_info": info, "pdf_info_object": info_object, "pdf_signals": signals}
+    limits = "Compressed object streams and XMP packets are not decoded. Signals are name counts in examined regions only."
+    if info_object is not None:
+        result["pdf_note"] = f"Info values come from object {info_object}, which the last trailer found names as Info dictionary. {limits}"
+        return result
+    unattributed = {}
+    for key in _PDF_KEYS:
+        pattern = re.compile(rb"/" + key.encode() + rb"(?![A-Za-z0-9])")
+        for region in reversed(regions):
+            hits = list(pattern.finditer(region))
+            value = _pdf_string(region, hits[-1].end()) if hits else None
+            if value is not None:
+                unattributed[key.lower()] = value
+                break
+    result["pdf_note"] = f"No Info dictionary could be located in the examined regions. {limits}"
+    if unattributed:
+        result["pdf_unattributed_values"] = unattributed
+        result["pdf_note"] += (" The unattributed values are the last matching names found anywhere; they can belong to a "
+                               "bookmark or an attachment and are not used in the timeline.")
+    return result
+
+
+class _RejectedInput(ValueError):
+    """Input that a limit or a safety rule excludes from parsing."""
+
+
+class _NoDoctypeBuilder(ElementTree.TreeBuilder):
+    """Refuse a document type in every encoding, before any entity it declares can be used."""
+
+    def doctype(self, name, pubid, system):
+        raise _RejectedInput("XML declares a document type")
 
 
 def _xml_fields(data: bytes) -> dict:
+    rejected = {"_rejected": "XML is oversized or declares a DTD/entity; not parsed."}
     if len(data) > MAX_XML_BYTES or re.search(rb"<!(?:DOCTYPE|ENTITY)", data, re.IGNORECASE):
-        return {"_rejected": "XML is oversized or declares a DTD/entity; not parsed."}
+        return rejected
     try:
-        root = ElementTree.fromstring(data)
-    except ElementTree.ParseError:
-        return {"_rejected": "XML is malformed."}
+        root = ElementTree.fromstring(data, ElementTree.XMLParser(target=_NoDoctypeBuilder()))
+    except _RejectedInput:
+        return rejected
+    except (ElementTree.ParseError, LookupError, ValueError):
+        return {"_rejected": "XML is malformed or uses an unsupported encoding."}
     fields = {}
     for element in root.iter():
         name = element.tag.rsplit("}", 1)[-1]
@@ -818,10 +982,28 @@ def _xml_fields(data: bytes) -> dict:
     return fields
 
 
+class _BoundedZipFile:
+    """Stop zipfile before its one large read, which loads the complete central directory.
+
+    The size is checked where zipfile uses it, so a false count or a second end record cannot get around it.
+    """
+
+    def __init__(self, stream):
+        self._stream = stream
+
+    def read(self, size: int = -1) -> bytes:
+        if size > MAX_ZIP_DIRECTORY_BYTES:
+            raise _RejectedInput(f"The ZIP directory is larger than {MAX_ZIP_DIRECTORY_BYTES:,} bytes")
+        return self._stream.read(size)
+
+    def __getattr__(self, name: str):
+        return getattr(self._stream, name)
+
+
 def _zip_metadata(stream) -> dict:
     result: dict = {}
     try:
-        with zipfile.ZipFile(stream) as archive:
+        with zipfile.ZipFile(_BoundedZipFile(stream)) as archive:
             entries = archive.infolist()
             result["zip_entries"] = len(entries)
             if len(entries) > MAX_ZIP_ENTRIES:
@@ -844,15 +1026,42 @@ def _zip_metadata(stream) -> dict:
                 entry = names.get(member)
                 if entry is None or entry.flag_bits & 0x1:
                     continue
+                if entry.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                    result[label] = {"_rejected": f"Compression method {entry.compress_type} is not used by Office or "
+                                                  "OpenDocument files; not parsed."}
+                    continue
                 if entry.file_size > MAX_XML_BYTES:
                     result[label] = {"_rejected": "Declared size exceeds the XML limit."}
                     continue
                 with archive.open(entry) as member_stream:
                     result[label] = _xml_fields(member_stream.read(MAX_XML_BYTES + 1))
+    except _RejectedInput as exc:
+        result["zip_note"] = f"{exc}; the archive was not inspected."
     except (zipfile.BadZipFile, zipfile.LargeZipFile, NotImplementedError, RuntimeError, EOFError, zlib.error,
-            ValueError, struct.error) as exc:
+            OSError, ValueError, struct.error) as exc:
         result["zip_error"] = _clean(f"{type(exc).__name__}: {exc}")
     return result
+
+
+def _embedded_metadata(kind: str, head: bytes, stream, total: int, cancel: threading.Event | None) -> dict:
+    if kind == "JPEG":
+        return _jpeg_metadata(head)
+    if kind == "TIFF":
+        return _read_tiff(lambda offset, size: _read_at(stream, offset, size, total), total)
+    if kind == "PNG":
+        return _png_metadata(stream, total, cancel)
+    if kind == "PDF":
+        regions = [head]
+        if total > len(head):
+            start = max(len(head), total - 1024 * 1024)
+            tail = _read_at(stream, start, 1024 * 1024, total)
+            # Adjacent regions are searched as one, so nothing is lost at the seam.
+            regions = [head + tail] if start == len(head) else [head, tail]
+        return _pdf_metadata(regions)
+    if kind == "ZIP container":
+        stream.seek(0)
+        return _zip_metadata(stream)
+    return {}
 
 
 def extract_metadata(path: str, cancel: threading.Event | None = None) -> dict:
@@ -864,29 +1073,19 @@ def extract_metadata(path: str, cancel: threading.Event | None = None) -> dict:
         kind = detect_type(head)
         if head[:4] in (b"II*\x00", b"MM\x00*"):
             kind = "TIFF"
-        embedded: dict = {}
-        if kind == "JPEG":
-            embedded = _jpeg_metadata(head)
-        elif kind == "TIFF":
-            embedded = _parse_tiff(head)
-        elif kind == "PNG":
-            embedded = _png_metadata(stream, before.st_size)
-        elif kind == "PDF":
-            regions = [head]
-            if before.st_size > len(head):
-                regions.append(_read_at(stream, max(len(head), before.st_size - 1024 * 1024), 1024 * 1024, before.st_size))
-            embedded = _pdf_metadata(regions)
-        elif kind == "ZIP container":
-            stream.seek(0)
-            embedded = _zip_metadata(stream)
+        try:
+            embedded = _embedded_metadata(kind, head, stream, before.st_size, cancel)
+        except (ArithmeticError, EOFError, LookupError, TypeError, ValueError, struct.error, zlib.error) as exc:
+            # The file's author controls this content; it must not cost the examiner the hash and the custody entry.
+            embedded = {"parser_error": _clean(f"{type(exc).__name__}: {exc}")}
         _check_cancel(cancel)
         _verify_unchanged(source, stream, before)
     filesystem = {"mode": stat.filemode(before.st_mode), "inode": before.st_ino, "links": before.st_nlink,
                   "modified_utc": _iso_ns(before.st_mtime_ns), "accessed_utc": _iso_ns(before.st_atime_ns)}
     if os.name == "posix":
         filesystem.update(uid=before.st_uid, gid=before.st_gid, metadata_changed_utc=_iso_ns(before.st_ctime_ns))
-    birth = getattr(before, "st_birthtime_ns", None)
-    if birth:
+    birth = _birth_ns(before)
+    if birth is not None:
         filesystem["created_utc"] = _iso_ns(birth)
     result = _identity(source, before)
     result.update({"operation": "metadata", "sha256": sha256, "detected_type": kind,
@@ -913,33 +1112,46 @@ def build_timeline(path: str, cancel: threading.Event | None = None) -> dict:
         raise ValueError("Evidence directory parents cannot be symbolic links or junctions.")
     rows: list[dict] = []
     skipped: Counter[str] = Counter()
-    state = {"entries": 0, "truncated": False}
+    state = {"entries": 0, "bytes": 0, "full": False}
+    limits: dict[str, None] = {}  # Reasons for an incomplete timeline, in the order they were met.
 
-    def record(relative: str, entry: os.stat_result) -> None:
+    def record(relative: str, entry: os.stat_result) -> bool:
+        """Add all rows of one entry, or none if they would make the result too large to save."""
         stamps: dict[int, list[str]] = {}
         stamps.setdefault(entry.st_mtime_ns, []).append("M")
         stamps.setdefault(entry.st_atime_ns, []).append("A")
         if os.name == "posix":
             stamps.setdefault(entry.st_ctime_ns, []).append("C")
-        birth = getattr(entry, "st_birthtime_ns", None)
-        if birth:
+        birth = _birth_ns(entry)
+        if birth is not None:
+            # Float seconds are rounded, so a birth time equal to another time can differ by a fraction of a microsecond.
+            birth = next((other for other in stamps if abs(other - birth) < 1000), birth)
             stamps.setdefault(birth, []).append("B")
         kind = "directory" if stat.S_ISDIR(entry.st_mode) else "file" if stat.S_ISREG(entry.st_mode) else "other"
+        found = []
         for nanoseconds, flags in stamps.items():
             iso = _iso_ns(nanoseconds)
             if iso is None:
                 continue
             macb = "".join(flag if flag in flags else "." for flag in "MACB")
-            rows.append({"time": iso, "macb": macb, "path": _clean(relative, 512), "kind": kind,
-                         "size_bytes": entry.st_size if kind == "file" else None})
+            found.append({"time": iso, "macb": macb, "path": _clean(relative, 512), "kind": kind,
+                          "size_bytes": entry.st_size if kind == "file" else None})
+        size = sum(len(json.dumps(row, ensure_ascii=False).encode("utf-8")) + 2 for row in found)
+        if state["bytes"] + size > MAX_TIMELINE_ROW_BYTES:
+            return False
+        state["bytes"] += size
+        rows.extend(found)
+        return True
 
     def visit(directory: Path, relative: str, depth: int, descriptor: int | None) -> None:
         _check_cancel(cancel)
         with os.scandir(descriptor if descriptor is not None else directory) as entries:
             for entry in entries:
                 _check_cancel(cancel)
+                if state["full"]:
+                    return
                 if state["entries"] >= MAX_TIMELINE_ENTRIES:
-                    state["truncated"] = True
+                    limits[f"{MAX_TIMELINE_ENTRIES:,}-entry limit"] = None
                     return
                 child = directory / entry.name
                 try:
@@ -950,19 +1162,22 @@ def build_timeline(path: str, cancel: threading.Event | None = None) -> dict:
                 if _is_link(entry_info):
                     skipped["links_or_junctions"] += 1
                     continue
-                state["entries"] += 1
                 item = f"{relative}/{entry.name}" if relative else entry.name
-                record(item, entry_info)
+                if not record(item, entry_info):
+                    state["full"] = True
+                    limits["size limit of a saved result"] = None
+                    return
+                state["entries"] += 1
                 if not stat.S_ISDIR(entry_info.st_mode):
                     continue
                 if depth >= MAX_TIMELINE_DEPTH:
                     skipped["depth_limit_directories"] += 1
-                    state["truncated"] = True
+                    limits[f"{MAX_TIMELINE_DEPTH}-level depth limit"] = None
                     continue
                 child_fd = None
                 try:
                     if descriptor is not None:
-                        child_fd = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=descriptor)
+                        child_fd = _open_quietly(entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, descriptor)
                         opened = os.fstat(child_fd)
                     else:
                         opened = child.lstat()
@@ -979,7 +1194,7 @@ def build_timeline(path: str, cancel: threading.Event | None = None) -> dict:
     root_fd = None
     try:
         if _DIRECTORY_FDS:
-            root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            root_fd = _open_quietly(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             opened = os.fstat(root_fd)
             if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
                 raise RuntimeError("Evidence directory changed before analysis; select it again.")
@@ -990,7 +1205,8 @@ def build_timeline(path: str, cancel: threading.Event | None = None) -> dict:
     rows.sort(key=lambda row: (row["time"], row["path"]))
     by_day = Counter(row["time"][:10] for row in rows)
     result = {"operation": "timeline", "source_path": _clean(str(root), 1024), "name": _clean(root.name, 255),
-              "entries_examined": state["entries"], "truncated": state["truncated"], "skipped": dict(skipped),
+              "entries_examined": state["entries"], "truncated": bool(limits), "truncation_reasons": list(limits),
+              "skipped": dict(skipped),
               "event_rows": len(rows), "earliest_utc": rows[0]["time"] if rows else None,
               "latest_utc": rows[-1]["time"] if rows else None,
               "busiest_days": [{"date": day, "rows": count} for day, count in by_day.most_common(15)],
@@ -1000,7 +1216,8 @@ def build_timeline(path: str, cancel: threading.Event | None = None) -> dict:
                               "Access times are often disabled or coarse (noatime/relatime) and listing directories "
                               "can update them on writable mounts. Mount evidence read-only.",
                               "Times of a copy reflect the copy operation unless the tool preserved them.",
-                              f"At most {MAX_TIMELINE_ENTRIES:,} entries and {MAX_TIMELINE_DEPTH} directory levels."]}
+                              f"At most {MAX_TIMELINE_ENTRIES:,} entries and {MAX_TIMELINE_DEPTH} directory levels; fewer "
+                              "entries when long paths would make the result too large to save."]}
     _check_cancel(cancel)
     return result
 
