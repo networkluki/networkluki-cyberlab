@@ -293,5 +293,101 @@ class BuildToolTests(unittest.TestCase):
                          [f"NetworkLuki-CyberLab-source-packaging/{version}"])
 
 
+def locked_requirements(name: str) -> dict[str, str]:
+    """Return package versions; reject any line that is not an exact, hashed pin."""
+    text = (ROOT / "packaging" / name).read_text(encoding="utf-8").replace("\\\n", " ")
+    lines = [line.strip() for line in text.splitlines()]
+    lines = [line for line in lines if line and not line.startswith("#")]
+    if lines.pop(0) != "--only-binary :all:":
+        raise AssertionError(f"{name} must exclude source distributions")
+    versions = {}
+    for line in lines:
+        match = re.fullmatch(r"([a-z0-9-]+)==([0-9][0-9.]*)((?:\s+--hash=sha256:[0-9a-f]{64})+)", line)
+        if match is None:
+            raise AssertionError(f"{name} contains an unpinned or unhashed requirement: {line}")
+        versions[match[1]] = match[2]
+    return versions
+
+
+def job(workflow: str, name: str) -> str:
+    text = (WORKFLOWS / workflow).read_text(encoding="utf-8")
+    return re.search(rf"^  {name}:\n(?:(?:    .*)?\n)+", text, re.MULTILINE)[0]
+
+
+class LockedBuildDependencyTests(unittest.TestCase):
+    def test_locks_cover_the_pinned_build_inputs(self):
+        build = load_tool("build_release")
+        project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        windows = locked_requirements("requirements-windows.txt")
+        debian = locked_requirements("requirements-debian.txt")
+        # PyInstaller needs these two on Windows only; every other version is shared.
+        self.assertEqual(windows.keys() - debian.keys(), {"pefile", "pywin32-ctypes"})
+        self.assertEqual({name: windows.get(name) for name in debian}, debian)
+        self.assertEqual(debian["pyinstaller"], build.EXPECTED_PYINSTALLER)
+        self.assertEqual(debian["pyside6-essentials"], build.EXPECTED_QT)
+        self.assertEqual(debian["shiboken6"], build.EXPECTED_QT)
+        inputs = (ROOT / "packaging" / "build-requirements.in").read_text(encoding="utf-8").splitlines()
+        inputs = [line for line in inputs if line and not line.startswith("#")]
+        self.assertEqual({re.split("[=>]=", line)[0] for line in inputs},
+                         {"pyinstaller", "pyinstaller-hooks-contrib", "setuptools"})
+        for requirement in inputs + project["project"]["dependencies"] + project["build-system"]["requires"]:
+            name, operator, version = re.fullmatch(r"([A-Za-z0-9-]+)([=>]=)([0-9.]+)", requirement).groups()
+            locked = debian[name.lower()]
+            if operator == "==":
+                self.assertEqual(locked, version)
+            else:
+                self.assertGreaterEqual([int(part) for part in locked.split(".")],
+                                        [int(part) for part in version.split(".")])
+
+    def test_workflows_install_only_locked_packages(self):
+        project_install = "-m pip install --no-index --no-deps --no-build-isolation ."
+        for workflow in ("release.yml", "tests.yml"):
+            text = (WORKFLOWS / workflow).read_text(encoding="utf-8")
+            self.assertEqual(len(re.findall(r"\bpip3? (?:install|download|wheel)\b", text)), 4, workflow)
+            for target in ("windows", "debian"):
+                with self.subTest(workflow=workflow, target=target):
+                    # One command per step: a multi-line Windows step reports only its last exit code.
+                    installs = re.findall(r"^        run: \S+ (-m pip .+)$", job(workflow, target), re.MULTILINE)
+                    self.assertEqual(installs, [
+                        f"-m pip install --require-hashes -r packaging/requirements-{target}.txt", project_install])
+
+
+class TestWorkflowTests(unittest.TestCase):
+    def setUp(self):
+        self.text = (WORKFLOWS / "tests.yml").read_text(encoding="utf-8")
+        self.release = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
+
+    def test_runs_the_suite_for_pull_requests_and_main(self):
+        self.assertIn("\non:\n  pull_request:\n  push:\n    branches: [main]\n\n", self.text)
+        for target, runner in (("windows", "windows-2025"), ("debian", "ubuntu-24.04")):
+            with self.subTest(target):
+                block = job("tests.yml", target)
+                self.assertIn(f"    runs-on: {runner}\n", block)
+                self.assertRegex(block, r"\n    timeout-minutes: [0-9]+\n")
+                self.assertRegex(block, r"\n        run: \S+ -m unittest discover -s tests -v\n")
+        self.assertIn("    container: debian:13-slim\n", job("tests.yml", "debian"))
+
+    def test_environment_matches_the_release_build(self):
+        def shared(text: str) -> list[str]:
+            return re.findall(r"^ +(?:apt-get install .+|python-version: '3\.14.+|container: .+)$", text, re.MULTILINE)
+
+        self.assertEqual(len(shared(self.text)), 3)
+        self.assertEqual(shared(self.text), shared(self.release))
+
+    def test_has_no_write_access_secrets_or_path_to_publishing(self):
+        code = "\n".join(line for line in self.text.splitlines() if not line.lstrip().startswith("#"))
+        self.assertEqual(re.findall(r"permissions:\n((?:  .+\n)+)", code), ["  contents: read\n"])
+        self.assertNotRegex(code, r"secrets|github\.token|GH_TOKEN|write|publish|artifact|"
+                                  r"pull_request_target|workflow_run|workflow_call|\n    uses:")
+        # A pull request must not start the workflow that publishes, either.
+        self.assertNotIn("pull_request", self.release)
+
+    def test_uses_the_pinned_actions_of_the_release(self):
+        pins = re.findall(r"uses: (\S+@[0-9a-f]{40} # v\S+)", self.text)
+        self.assertEqual(len(pins), self.text.count("uses:"))
+        self.assertLessEqual(set(pins), set(re.findall(r"uses: (\S+@[0-9a-f]{40} # v\S+)", self.release)))
+        self.assertEqual(self.text.count("actions/checkout@"), self.text.count("persist-credentials: false"))
+
+
 if __name__ == "__main__":
     unittest.main()
