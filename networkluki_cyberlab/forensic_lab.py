@@ -34,6 +34,7 @@ MAX_IMAGE_BYTES = 16 << 40              # Disk images: only headers are read
 MAX_MEMORY_SCAN_BYTES = 1 << 30         # Indicator scan stops after 1 GiB
 MAX_METADATA_FILE_BYTES = 2 << 30
 MAX_GPT_ENTRIES = 256
+MAX_GPT_TABLE_BYTES = 16 << 20          # Largest entry array whose CRC32 is verified
 MAX_LOGICAL_PARTITIONS = 64
 MAX_FILESYSTEM_PROBES = 64
 MAX_LIME_RANGES = 4096
@@ -60,6 +61,7 @@ MBR_TYPES = {
     0xEF: "EFI system", 0xFD: "Linux RAID autodetect",
 }
 EXTENDED_TYPES = frozenset({0x05, 0x0F, 0x85})
+PROTECTIVE_TYPE = 0xEE
 GPT_TYPES = {
     "c12a7328-f81f-11d2-ba4b-00a0c93ec93b": "EFI system",
     "21686148-6449-6e6f-744e-656564454649": "BIOS boot",
@@ -76,6 +78,11 @@ GPT_TYPES = {
     "48465300-0000-11aa-aa11-00306543ecac": "Apple HFS+",
     "7c3457ef-0000-11aa-aa11-00306543ecac": "Apple APFS",
 }
+# BitLocker To Go keeps a FAT32-looking boot sector and marks the volume with one of these
+# identifiers (whole volume or used space only).
+BITLOCKER_TO_GO_IDS = tuple(uuid.UUID(value).bytes_le for value in (
+    "4967d63b-2e29-4ad8-8399-f6a339e3d001", "92a84d3b-dd80-4d0e-9e4e-b1e3284eaed8"))
+VHD_TYPES = {2: "fixed", 3: "dynamic", 4: "differencing"}
 CONTAINER_SIGNATURES = (
     (b"EVF\x09\x0d\x0a\xff\x00", "EnCase E01 (EWF)"),
     (b"EVF2\x0d\x0a\x81\x00", "EnCase Ex01 (EWF2)"),
@@ -224,8 +231,22 @@ def verify_evidence(path: str, expected_sha256: str, cancel: threading.Event | N
 
 # --------------------------------------------------------------------------- disk images
 
-def _ascii(raw: bytes) -> str:
-    return _clean(raw.split(b"\x00", 1)[0].decode("ascii", "replace").strip(), 64)
+def _label(raw: bytes, encoding: str = "ascii") -> str:
+    """Decode an on-disk string; bytes outside the encoding stay visible as \\xNN escapes."""
+    return _clean(raw.split(b"\x00", 1)[0].decode(encoding, "backslashreplace").strip(), 256)
+
+
+def _ext_state(state: int, incompat: int) -> str:
+    """Describe s_state; a journaled volume in use keeps the valid bit and sets RECOVER instead."""
+    if incompat & 0x4:
+        text = "not cleanly unmounted (journal recovery needed)"
+    elif not state & 0x1:
+        text = "not cleanly unmounted"
+    elif state & 0x2:
+        return "errors recorded (unmounted normally)"
+    else:
+        return "clean"
+    return text + ("; errors recorded" if state & 0x2 else "")
 
 
 def _probe_filesystem(block: bytes) -> dict | None:
@@ -243,22 +264,22 @@ def _probe_filesystem(block: bytes) -> dict | None:
                 "total_sectors": struct.unpack_from("<Q", block, 40)[0],
                 "mft_cluster": struct.unpack_from("<Q", block, 48)[0],
                 "volume_serial": f"{struct.unpack_from('<Q', block, 72)[0]:016X}"}
-    if block[3:11] == b"-FVE-FS-":
+    if block[3:11] == b"-FVE-FS-" or block[424:440] in BITLOCKER_TO_GO_IDS:
         return {"filesystem": "BitLocker encrypted volume", "note": "Content is encrypted; analysis requires lawful key recovery."}
     if block[3:11] == b"EXFAT   ":
         return {"filesystem": "exFAT", "volume_serial": f"{u32(100):08X}" if u32(100) is not None else None}
     if block[82:90] == b"FAT32   ":
-        return {"filesystem": "FAT32", "oem_name": _ascii(block[3:11]), "volume_label": _ascii(block[71:82]),
+        return {"filesystem": "FAT32", "oem_name": _label(block[3:11]), "volume_label": _label(block[71:82]),
                 "volume_serial": f"{u32(67):08X}"}
     if block[54:62] in (b"FAT12   ", b"FAT16   ", b"FAT     "):
-        return {"filesystem": _ascii(block[54:62]) or "FAT", "oem_name": _ascii(block[3:11]),
-                "volume_label": _ascii(block[43:54]), "volume_serial": f"{u32(39):08X}"}
+        return {"filesystem": _label(block[54:62]) or "FAT", "oem_name": _label(block[3:11]),
+                "volume_label": _label(block[43:54]), "volume_serial": f"{u32(39):08X}"}
     if block[0:6] == b"LUKS\xba\xbe":
         return {"filesystem": "LUKS encrypted container", "version": u16(6, ">"),
                 "note": "Content is encrypted; analysis requires lawful key recovery."}
     if block[0:4] == b"XFSB" and len(block) >= 120:
         return {"filesystem": "XFS", "block_bytes": u32(4, ">"), "uuid": str(uuid.UUID(bytes=bytes(block[32:48]))),
-                "volume_label": _ascii(block[108:120])}
+                "volume_label": _label(block[108:120], "utf-8")}
     if len(block) >= 1024 + 264 and u16(1024 + 56) == 0xEF53:
         sb = block[1024:2048]
         compat, incompat = struct.unpack_from("<I", sb, 92)[0], struct.unpack_from("<I", sb, 96)[0]
@@ -266,23 +287,23 @@ def _probe_filesystem(block: bytes) -> dict | None:
         log_block = struct.unpack_from("<I", sb, 24)[0]
         return {"filesystem": variant, "block_bytes": 1024 << log_block if log_block <= 16 else None,
                 "inodes": struct.unpack_from("<I", sb, 0)[0], "blocks": struct.unpack_from("<I", sb, 4)[0],
-                "uuid": str(uuid.UUID(bytes=bytes(sb[104:120]))), "volume_label": _ascii(sb[120:136]),
-                "last_mounted_path": _ascii(sb[136:200]),
+                "uuid": str(uuid.UUID(bytes=bytes(sb[104:120]))), "volume_label": _label(sb[120:136], "utf-8"),
+                "last_mounted_path": _label(sb[136:200], "utf-8"),
                 "last_mount_utc": _iso(struct.unpack_from("<I", sb, 44)[0]),
                 "last_write_utc": _iso(struct.unpack_from("<I", sb, 48)[0]),
                 "last_check_utc": _iso(struct.unpack_from("<I", sb, 64)[0]),
                 "created_utc": _iso(struct.unpack_from("<I", sb, 264)[0]) if len(sb) >= 268 else None,
                 "mount_count": struct.unpack_from("<H", sb, 52)[0],
-                "state": "clean" if struct.unpack_from("<H", sb, 58)[0] & 1 else "not cleanly unmounted"}
+                "state": _ext_state(struct.unpack_from("<H", sb, 58)[0], incompat)}
     if block[1024:1026] in (b"H+", b"HX"):
         return {"filesystem": "HFS+" if block[1024:1026] == b"H+" else "HFSX"}
     if block[32:36] == b"NXSB":
         return {"filesystem": "APFS container"}
     if len(block) > 0x8006 and block[0x8001:0x8006] == b"CD001":
-        return {"filesystem": "ISO 9660", "volume_label": _ascii(block[0x8028:0x8048])}
+        return {"filesystem": "ISO 9660", "volume_label": _label(block[0x8028:0x8048])}
     if len(block) >= 0x10048 and block[0x10040:0x10048] == b"_BHRfS_M":
         return {"filesystem": "Btrfs", "uuid": str(uuid.UUID(bytes=bytes(block[0x10020:0x10030]))),
-                "volume_label": _ascii(block[0x1012B:0x1022B])}
+                "volume_label": _label(block[0x1012B:0x1022B], "utf-8")}
     if block[4086:4096] in (b"SWAPSPACE2", b"SWAP-SPACE"):
         return {"filesystem": "Linux swap"}
     if block[512:520] == b"LABELONE" and block[536:544] == b"LVM2 001":
@@ -307,9 +328,19 @@ def _parse_gpt(stream, total: int, sector: int, cancel) -> dict | None:
     if entry_size < 128 or entry_size > 4096 or entry_size % 8:
         return {"sector_bytes": sector, "valid": False, "problems": problems + ["GPT entry size is invalid."], "partitions": []}
     truncated = count > MAX_GPT_ENTRIES
-    table = _read_at(stream, entries_lba * sector, min(count, MAX_GPT_ENTRIES) * entry_size, total)
-    if not truncated and (zlib.crc32(table) & 0xFFFFFFFF) != entries_crc:
-        problems.append("GPT partition entry array CRC32 does not match.")
+    table_offset, table_bytes = entries_lba * sector, count * entry_size
+    table = _read_at(stream, table_offset, min(count, MAX_GPT_ENTRIES) * entry_size, total)
+    if table_bytes > MAX_GPT_TABLE_BYTES:
+        problems.append(f"GPT partition entry array is larger than {MAX_GPT_TABLE_BYTES >> 20} MiB; its CRC32 was not verified.")
+    elif table_offset + table_bytes > total:
+        problems.append("GPT partition entry array is cut off by the end of the image; its CRC32 was not verified.")
+    else:
+        crc = 0
+        for start in range(table_offset, table_offset + table_bytes, CHUNK_BYTES):
+            _check_cancel(cancel)
+            crc = zlib.crc32(_read_at(stream, start, min(CHUNK_BYTES, table_offset + table_bytes - start), total), crc)
+        if crc != entries_crc:
+            problems.append("GPT partition entry array CRC32 does not match.")
     partitions = []
     for index in range(len(table) // entry_size):
         _check_cancel(cancel)
@@ -331,8 +362,9 @@ def _parse_gpt(stream, total: int, sector: int, cancel) -> dict | None:
             "entries_declared": count, "entries_truncated": truncated, "partitions": partitions}
 
 
-def _parse_mbr(stream, mbr: bytes, total: int, cancel) -> list[dict]:
-    partitions = []
+def _parse_mbr(stream, mbr: bytes, total: int, sector: int, cancel) -> tuple[list[dict], bool]:
+    """Return primary and logical partitions, and whether the logical chain was cut at the limit."""
+    partitions, truncated = [], False
     for slot in range(4):
         entry = mbr[446 + slot * 16:462 + slot * 16]
         kind = entry[4]
@@ -341,8 +373,8 @@ def _parse_mbr(stream, mbr: bytes, total: int, cancel) -> list[dict]:
             continue
         partitions.append({"slot": slot + 1, "bootable": entry[0] == 0x80, "type_id": f"0x{kind:02X}",
                            "type": MBR_TYPES.get(kind, "Unknown"), "first_lba": start, "sectors": sectors,
-                           "start_offset": start * 512, "size_bytes": sectors * 512,
-                           "beyond_image_end": (start + sectors) * 512 > total, "logical": False})
+                           "start_offset": start * sector, "size_bytes": sectors * sector,
+                           "beyond_image_end": (start + sectors) * sector > total, "logical": False})
         if kind in EXTENDED_TYPES:
             base, current, visited = start, start, set()
             while current and len(visited) < MAX_LOGICAL_PARTITIONS:
@@ -350,7 +382,7 @@ def _parse_mbr(stream, mbr: bytes, total: int, cancel) -> list[dict]:
                 if current in visited:
                     break
                 visited.add(current)
-                ebr = _read_at(stream, current * 512, 512, total)
+                ebr = _read_at(stream, current * sector, 512, total)
                 if len(ebr) < 512 or ebr[510:512] != b"\x55\xaa":
                     break
                 logical = ebr[446:462]
@@ -359,12 +391,125 @@ def _parse_mbr(stream, mbr: bytes, total: int, cancel) -> list[dict]:
                     absolute = current + l_start
                     partitions.append({"slot": f"logical {len(visited)}", "bootable": logical[0] == 0x80,
                                        "type_id": f"0x{logical[4]:02X}", "type": MBR_TYPES.get(logical[4], "Unknown"),
-                                       "first_lba": absolute, "sectors": l_sectors, "start_offset": absolute * 512,
-                                       "size_bytes": l_sectors * 512,
-                                       "beyond_image_end": (absolute + l_sectors) * 512 > total, "logical": True})
+                                       "first_lba": absolute, "sectors": l_sectors, "start_offset": absolute * sector,
+                                       "size_bytes": l_sectors * sector,
+                                       "beyond_image_end": (absolute + l_sectors) * sector > total, "logical": True})
                 link = ebr[462:478]
                 current = base + struct.unpack_from("<I", link, 8)[0] if link[4] in EXTENDED_TYPES else 0
-    return partitions
+            truncated = truncated or bool(current and current not in visited)
+    return partitions, truncated
+
+
+def _volumes(partitions: list[dict]) -> list[dict]:
+    """Partitions that can hold a filesystem: no extended containers or protective entries."""
+    return [p for p in partitions if "type_id" not in p or p["logical"]
+            or int(p["type_id"], 16) not in EXTENDED_TYPES | {PROTECTIVE_TYPE}]
+
+
+def _read_mbr(stream, head: bytes, total: int, gpt: dict | None, protective: bool, probe, cancel) -> dict | None:
+    """Parse the MBR and decide whether its partitions are in effect; None when no entry is used.
+
+    An MBR does not record its sector size, so the first size that puts a recognized filesystem in a
+    partition is used, or the first candidate when there is none.
+    """
+    sizes = (4096, 512) if gpt is not None and gpt["sector_bytes"] == 4096 else (512, 4096)
+    if gpt is not None and protective:
+        sizes = sizes[:1]
+    mbr, recognized = None, False
+    for sector in sizes:
+        partitions, truncated = _parse_mbr(stream, head[:512], total, sector, cancel)
+        if not partitions:
+            return None
+        recognized = any(p["start_offset"] and probe(p["start_offset"]) for p in _volumes(partitions)[:MAX_FILESYSTEM_PROBES])
+        if mbr is None or recognized:
+            mbr = {"active": False, "sector_bytes": sector, "partitions": partitions,
+                   "partitions_truncated": truncated, "problems": []}
+        if recognized:
+            break
+    problems = mbr["problems"]
+    if mbr["sector_bytes"] != sizes[0]:
+        problems.append(f"Filesystems were recognized only with {mbr['sector_bytes']}-byte sectors, not with {sizes[0]}-byte "
+                        "sectors; offsets and sizes use the former.")
+    if mbr["partitions_truncated"]:
+        problems.append(f"More than {MAX_LOGICAL_PARTITIONS} logical partitions; the rest are not listed.")
+    if gpt is not None and protective:
+        return mbr
+    flags_valid = all(flag in (0x00, 0x80) for flag in head[446:510:16])
+    boot_volume = _probe_filesystem(head[:512])
+    if not flags_valid:
+        problems.append("Not a plausible partition table: a boot flag is neither 0x00 nor 0x80, as in boot code.")
+    elif not any(p["start_offset"] < total for p in mbr["partitions"]):
+        problems.append("Every partition starts outside the image.")
+    elif not _volumes(mbr["partitions"]) and protective:
+        problems.append("Only a protective entry (type 0xEE), but no GPT header was found; the GPT can be damaged or wiped.")
+    elif boot_volume is not None and not recognized:
+        problems.append(f"Not confirmed: sector 0 is also the start of a {boot_volume['filesystem']} volume, and no filesystem "
+                        "was recognized in these partitions. They can be an earlier or a later layout of the same disk.")
+    else:
+        mbr["active"] = True
+        return mbr
+    if gpt is None and probe(0) is None:
+        mbr["active"] = True                # Nothing else explains the image, so show the table as found.
+    elif not flags_valid:
+        mbr.update(partitions=[], partitions_truncated=False)
+    return mbr
+
+
+def _disk_layout(stream, head: bytes, total: int, cancel) -> dict:
+    """Report the layout in effect, any other layout found next to it, and the filesystems in both."""
+    probed = {0: _probe_filesystem(head)}
+
+    def probe(offset: int) -> dict | None:
+        if offset not in probed:
+            _check_cancel(cancel)
+            probed[offset] = _probe_filesystem(_read_at(stream, offset, FS_PROBE_BYTES, total))
+        return probed[offset]
+
+    signature = head[510:512] == b"\x55\xaa"
+    gpt = _parse_gpt(stream, total, 512, cancel) or _parse_gpt(stream, total, 4096, cancel)
+    protective = signature and PROTECTIVE_TYPE in head[450:512:16]
+    mbr = _read_mbr(stream, head, total, gpt, protective, probe, cancel) if signature else None
+    scheme, active, other, other_label = "none detected", None, None, ""
+    if mbr is not None and mbr["active"]:
+        scheme, active, other, other_label = "MBR", mbr, gpt, "leftover GPT partition"
+    elif gpt is not None:
+        scheme, active, other, other_label = "GPT", gpt, mbr, "unconfirmed MBR partition"
+    else:
+        other, other_label = mbr, "unconfirmed MBR partition"
+    if gpt is not None:
+        gpt["active"] = active is gpt
+        if active is mbr:
+            gpt["problems"].append("Not in effect: the MBR lists its own partitions without a protective entry, so this GPT is "
+                                   "probably left over.")
+        elif not protective:
+            gpt["problems"].append("No protective MBR entry (type 0xEE) was found; other tools may ignore this GPT, and it can be "
+                                   "left over.")
+        elif mbr is not None and (hybrid := _volumes(mbr["partitions"])):
+            other_label = "hybrid MBR partition"
+            listed = {(p["first_lba"], p["last_lba"]) for p in gpt["partitions"]}
+            missing = [p for p in hybrid if (p["first_lba"], p["first_lba"] + p["sectors"] - 1) not in listed]
+            slots, extra = (", ".join(str(p["slot"]) for p in group) or "none" for group in (hybrid[:4], missing[:4]))
+            gpt["problems"].append(f"Hybrid MBR: slot(s) {slots} next to the protective entry; not in the GPT: {extra}. "
+                                   "MBR-only systems use those.")
+    partitions = active["partitions"] if active else []
+    offsets = [(f"partition {p.get('index', p.get('slot'))}", p["start_offset"]) for p in _volumes(partitions)]
+    if active is None:
+        offsets.append(("whole image", 0))
+    covered = {offset for _, offset in offsets}
+    offsets += [(f"{other_label} {p.get('index', p.get('slot'))}", p["start_offset"])
+                for p in _volumes(other["partitions"] if other else []) if p["start_offset"] not in covered]
+    filesystems = [{"location": label, "offset": offset, **(probe(offset) or {"filesystem": "not recognized"})}
+                   for label, offset in offsets[:MAX_FILESYSTEM_PROBES]]
+    if active is not None and probe(0) is not None:
+        note = ("The image also carries the signature of a single volume: a leftover from an earlier format, or a hybrid "
+                "image such as a bootable ISO.")
+        filesystems.append({"location": "whole image (leftover or hybrid)", "offset": 0, **probe(0),
+                            "note": " ".join(filter(None, (probe(0).get("note"), note)))})
+    return {"partition_scheme": scheme, "sector_bytes": active["sector_bytes"] if active else None, "partitions": partitions,
+            "partitions_truncated": any(table is not None and bool(table.get("partitions_truncated") or table.get("entries_truncated"))
+                                        for table in (gpt, mbr)),
+            "gpt": gpt, "mbr": mbr, "mbr_signature": signature, "filesystems": filesystems,
+            "filesystem_probes_truncated": len(offsets) > MAX_FILESYSTEM_PROBES}
 
 
 def analyze_disk_image(path: str, cancel: threading.Event | None = None) -> dict:
@@ -374,38 +519,20 @@ def analyze_disk_image(path: str, cancel: threading.Event | None = None) -> dict
         total = before.st_size
         head = _read_at(stream, 0, FS_PROBE_BYTES, total)
         container = next((name for magic, name in CONTAINER_SIGNATURES if head.startswith(magic)), None)
-        if container is None and total >= 512 and _read_at(stream, total - 512, 8, total) == b"conectix":
-            container = "Microsoft VHD (fixed)"
+        footer = _read_at(stream, total - 512, 512, total)
+        if container is None and footer.startswith(b"conectix"):
+            container = f"Microsoft VHD ({VHD_TYPES.get(struct.unpack_from('>I', footer, 60)[0], 'unknown type')})"
         result = _identity(source, before)
         result.update({"operation": "disk_image", "image_format": container or "raw (assumed)",
-                       "partition_scheme": "none detected", "partitions": [], "gpt": None, "mbr_signature": False,
-                       "filesystems": []})
+                       "partition_scheme": "none detected", "sector_bytes": None, "partitions": [],
+                       "partitions_truncated": False, "gpt": None, "mbr": None, "mbr_signature": False, "filesystems": []})
         if container:
             result["note"] = (f"{container} is a container format. Convert it to a raw image with a validated tool "
                               "(for example ewfexport or qemu-img) and analyze the raw copy.")
+            if container == "Microsoft VHD (differencing)":
+                result["note"] += " It holds only changes, so the parent VHD file is needed as well."
         else:
-            result["mbr_signature"] = head[510:512] == b"\x55\xaa"
-            gpt = None
-            for sector in (512, 4096):
-                gpt = _parse_gpt(stream, total, sector, cancel)
-                if gpt is not None:
-                    break
-            if gpt is not None:
-                result.update(partition_scheme="GPT", gpt=gpt, partitions=gpt["partitions"])
-            elif result["mbr_signature"]:
-                partitions = _parse_mbr(stream, head[:512], total, cancel)
-                if partitions and not _probe_filesystem(head):
-                    result.update(partition_scheme="MBR", partitions=partitions)
-            offsets = [("whole image", 0)] if result["partition_scheme"] == "none detected" else []
-            offsets += [(f"partition {p.get('index', p.get('slot'))}", p["start_offset"])
-                        for p in result["partitions"]
-                        if not (p.get("type_id") and int(p["type_id"], 16) in EXTENDED_TYPES and not p["logical"])]
-            for label, offset in offsets[:MAX_FILESYSTEM_PROBES]:
-                _check_cancel(cancel)
-                found = _probe_filesystem(_read_at(stream, offset, FS_PROBE_BYTES, total))
-                result["filesystems"].append({"location": label, "offset": offset,
-                                              **(found or {"filesystem": "not recognized"})})
-            result["filesystem_probes_truncated"] = len(offsets) > MAX_FILESYSTEM_PROBES
+            result.update(_disk_layout(stream, head, total, cancel))
         _check_cancel(cancel)
         _verify_unchanged(source, stream, before)
     result["limitations"] = [
@@ -413,6 +540,8 @@ def analyze_disk_image(path: str, cancel: threading.Event | None = None) -> dict
         "To review file-level activity, mount a verified copy read-only (ro,noexec,nodev,nosuid) and run Timeline.",
         "Header timestamps are values recorded by the filesystem and can be wrong or manipulated.",
     ]
+    if result["partition_scheme"] == "MBR":
+        result["limitations"].append(f"An MBR does not record its sector size; offsets and sizes assume {result['sector_bytes']}-byte sectors.")
     return result
 
 
