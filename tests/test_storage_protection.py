@@ -1,7 +1,9 @@
 """Evidence protection, custody verification, project names and stored text that is not valid UTF-8."""
 
 from contextlib import closing
+import contextlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -10,6 +12,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from networkluki_cyberlab import __main__ as command_line
 from networkluki_cyberlab import development, forensic_lab, forensics, storage
 from networkluki_cyberlab.storage import Store
 
@@ -292,6 +295,48 @@ class GraphSearchTests(StoreTestCase):
                                  "acme ab": names[1], "% åkeri_ö": names[2], "STRASSE": names[3],
                                  "%": names[2], "_": names[2]})
         self.assertIsNone(self.store.intel_find("lab", "Växjö"))
+
+
+class CollectDueCommandTests(StoreTestCase):
+    def run_command(self):
+        output, errors = io.StringIO(), io.StringIO()
+        with patch("sys.argv", ["cyberlab", "--intel-collect-due"]), \
+                patch.object(storage, "data_directory", return_value=self.store.directory), \
+                contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            status = command_line.main()
+        return status, output.getvalue(), errors.getvalue()
+
+    def test_damaged_or_locked_database_is_reported_without_a_traceback(self):
+        self.assertEqual(self.run_command(), (0, "", ""))
+        with patch.object(Store, "_connect", side_effect=sqlite3.OperationalError("database is locked")):
+            status, _, errors = self.run_command()
+        self.assertEqual((status, errors), (1, "Could not open the CyberLab data directory: database is locked\n"))
+        self.store.path.write_bytes(b"this is not a database file" * 100)
+        status, _, errors = self.run_command()
+        self.assertEqual(status, 1)
+        self.assertRegex(errors, r"\ACould not open the CyberLab data directory: .*not a database.*\n\Z")
+
+    def test_failure_while_reading_the_watchlist_is_reported(self):
+        with patch.object(Store, "list_intel_watches", side_effect=sqlite3.OperationalError("database is locked")):
+            status, _, errors = self.run_command()
+        self.assertEqual((status, errors), (1, "Infrastructure-intel collection stopped: database is locked\n"))
+
+
+class TestFileNameTests(StoreTestCase):
+    def test_common_javascript_and_typescript_test_names_are_found(self):
+        cases = {name: True for name in (
+            "src/app.test.ts", "src/app.test.tsx", "src/app.test.js", "src/app.spec.js", "src/app.spec.jsx",
+            "src/app.spec.ts", "src/App.Test.TSX", "src/app.test.mjs", "src/app.spec.cjs", "src/app.test.mts",
+            "src/app.spec.cts", "src/__tests__/a.js", "src/test_a.py", "src/a_test.py", "src/a_test.go", "tests/a.ts")}
+        cases.update({name: False for name in ("src/app.ts", "src/latest.js", "src/test.ts", "src/app.test.json",
+                                               "src/app.testing.ts", "src/contest.spec", "src/a_test.txt")})
+        for number, (name, expected) in enumerate(cases.items()):
+            with self.subTest(name=name):
+                project = self.root / f"project{number}"
+                path = project / name
+                path.parent.mkdir(parents=True)
+                path.write_text("", encoding="utf-8")
+                self.assertIs(development.inspect_project(str(project))["tests_found"], expected)
 
 
 @unittest.skipUnless(QT_AVAILABLE, "Install project dependencies for GUI tests")

@@ -35,6 +35,7 @@ MANIFESTS = frozenset({
     "pyproject.toml", "requirements.txt", "package.json", "go.mod", "Cargo.toml",
     "composer.json", "Gemfile", "Makefile", "CMakeLists.txt", "pom.xml", "build.gradle",
 })
+_TEST_FILE = re.compile(r"test_.*|.*_test\.(?:py|go)|.*\.(?:test|spec)\.(?:[jt]sx?|[cm][jt]s)", re.DOTALL)
 RULES = ("python_shell_true", "python_dynamic_execution", "python_tls_verify_false", "literal_credential")
 _CREDENTIAL_NAME = re.compile(r"(?:^|_)(?:password|passwd|pwd|secret|token|api_key|apikey|access_key|private_key)(?:$|_)")
 _DIRECTORY_FDS = (os.name == "posix" and hasattr(os, "O_NOFOLLOW")
@@ -95,7 +96,7 @@ def inspect_project(path: str, cancel: threading.Event | None = None) -> dict:
                             skipped["excluded_directories"] += 1
                             continue
                         state["directories_count"] += 1
-                        if entry.name.lower() in {"test", "tests"}:
+                        if entry.name.lower() in {"test", "tests", "__tests__"}:
                             state["tests_found"] = True
                         if depth >= MAX_PROJECT_DEPTH:
                             skipped["depth_limit_directories"] += 1
@@ -130,7 +131,7 @@ def inspect_project(path: str, cancel: threading.Event | None = None) -> dict:
                         lower = entry.name.lower()
                         if lower == "readme" or lower.startswith("readme."):
                             state["readme_found"] = True
-                        if lower.startswith("test_") or lower.endswith(("_test.py", "_test.go", ".test.js", ".spec.ts")):
+                        if _TEST_FILE.fullmatch(lower):
                             state["tests_found"] = True
                         if entry.name == ".gitignore":
                             state["gitignore_found"] = True
