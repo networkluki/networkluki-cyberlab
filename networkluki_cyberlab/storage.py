@@ -16,6 +16,8 @@ from . import intel as _intel
 
 MAX_RESULT_BYTES = 2 * 1024 * 1024
 MAX_HISTORY_BYTES = 16 * 1024 * 1024
+MAX_CASE_RESULTS = 1000
+CASE_MODULES = ("evidence", "disk_image", "memory", "metadata", "timeline", "assistant")
 MAX_TASKS_PER_PROJECT = 1000
 TASK_CATEGORIES = frozenset({"daily", "server", "development"})
 TASK_STATUSES = frozenset({"open", "done"})
@@ -892,6 +894,43 @@ class Store:
                 return int(cursor.lastrowid)
         finally:
             connection.close()
+
+    def case_records(self, project: str) -> tuple[list[dict], dict[str, int]]:
+        """Load the saved results for a case report and count, per module, the older ones left out.
+
+        Evidence records are loaded first, against a size budget of their own, so that later analyses,
+        AI drafts or results of other modules can never push out a baseline or a hash mismatch.
+        """
+        project = _text(project, "Project", 100)
+        records: list[dict] = []
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN")  # One consistent view for the counts and the records.
+            marks = ", ".join("?" * len(CASE_MODULES))
+            omitted = {row["module"]: row["total"] for row in connection.execute(
+                f"SELECT module, COUNT(*) AS total FROM results WHERE project = ? AND module IN ({marks}) GROUP BY module",
+                (project, *CASE_MODULES))}
+            for modules, limit in ((CASE_MODULES[:1], -1), (CASE_MODULES[1:], MAX_CASE_RESULTS)):  # -1: no row limit
+                marks = ", ".join("?" * len(modules))
+                total_bytes = 0
+                for row in connection.execute(
+                        "SELECT id, project, module, created_at, CASE WHEN length(CAST(payload AS BLOB)) <= ? THEN payload "
+                        f"ELSE NULL END AS payload FROM results WHERE project = ? AND module IN ({marks}) "
+                        "ORDER BY id DESC LIMIT ?", (MAX_RESULT_BYTES, project, *modules, limit)):
+                    if not isinstance(row["payload"], str):
+                        raise ValueError("Stored result is invalid or exceeds the size limit")
+                    total_bytes += len(row["payload"].encode("utf-8"))
+                    if total_bytes > MAX_HISTORY_BYTES:
+                        break
+                    result = json.loads(row["payload"], parse_constant=_invalid_constant)
+                    if not isinstance(result, dict):
+                        raise ValueError("Stored result must be a JSON object")
+                    records.append({"id": row["id"], "project": row["project"], "module": row["module"],
+                                    "created_at": row["created_at"], "result": result})
+                    omitted[row["module"]] -= 1
+        finally:
+            connection.close()
+        return records, {module: omitted[module] for module in CASE_MODULES if omitted.get(module)}
 
     def list_results(self, project: str | None = None, limit: int = 200) -> list[dict]:
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
