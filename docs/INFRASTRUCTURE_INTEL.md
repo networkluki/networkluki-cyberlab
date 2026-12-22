@@ -6,23 +6,25 @@ Collection is **passive by default**: queries go to DNS resolvers, RDAP registri
 
 ## Sources
 
-Only these sources are contacted. HTTPS sources are restricted to an exact host allowlist, verified with the system's CA store, pinned to a public address returned by DNS (private, loopback and other non-global addresses are refused), never accessed through environment proxies, and followed through at most three HTTPS redirects that stay inside the allowlist.
+Only these sources are contacted. HTTPS sources are restricted to an exact host allowlist, verified with the system's CA store, pinned to a public address returned by DNS (private, loopback, multicast, reserved and other non-global addresses are refused), never accessed through environment proxies, and followed through at most three HTTPS redirects that stay inside the allowlist.
 
 | Checkbox | Source | Data | Notes |
 | --- | --- | --- | --- |
-| DNS | The resolver you enter (default `9.9.9.9`) | A, AAAA, NS, MX, TXT, CAA, SOA, `_dmarc` TXT, PTR | CyberLab's own RFC 1035 client over UDP with EDNS0 (1,232 bytes) and TCP fallback. Random query ID, connected UDP socket and question matching; DNSSEC is validated by CyberLab itself when selected (see below). Use `127.0.0.53` or your own resolver to keep queries local |
+| DNS | The resolver you enter (default `9.9.9.9`) | A, AAAA, NS, MX, TXT, CAA, SOA, `_dmarc` TXT, PTR | CyberLab's own RFC 1035 client over UDP with EDNS0 (1,232 bytes) and TCP fallback. A query without an answer is sent once more after half of its three seconds. Random query ID, connected UDP socket and question matching; DNSSEC is validated by CyberLab itself when selected (see below). Use `127.0.0.53` or your own resolver to keep queries local |
 | DNSSEC validation | The same resolver, with DO and CD set | DNSKEY and DS from the root down, also for the zone of a CNAME target and of a delegated `_dmarc`; RRSIG, NSEC and NSEC3 for the collected records | On by default. Validation is CyberLab's own; the resolver's verdict is not trusted. See [DNSSEC validation](#dnssec-validation) |
 | ASN (Team Cymru) | Team Cymru IP-to-ASN DNS zones (`origin.asn.cymru.com`, `origin6.asn.cymru.com`, `asn.cymru.com`) through the same resolver | Origin AS, routed prefix, registry, country, AS name | Routing view of Team Cymru, not a BGP feed of your own |
 | RDAP | `data.iana.org` bootstrap registries (RFC 9224), then the RDAP server they list (RFC 9082/9083) | Domain registrar, status, events, name servers, DNSSEC delegation; IP network, CIDR, holder; AS holder | Bootstrap files are cached for 24 hours per process. Registrar RDAP servers referenced by `related` links are **not** followed because they are not in the IANA allowlist |
-| Certificate Transparency | `crt.sh` JSON search for the exact domain | Certificates (deduplicated pre-certificate/certificate), issuer, validity, subject alternative names | One request per run; at most 200 certificates and 1,000 related names |
+| Certificate Transparency | `crt.sh` JSON search for the exact domain | Certificates (deduplicated pre-certificate/certificate), issuer, validity, subject alternative names | One request per run; at most 200 certificates and 1,000 related names. Wildcard names are kept in the certificate's record, see [below](#graph-model-and-history) |
 | RIPEstat | `stat.ripe.net` Data API `announced-prefixes`, with `sourceapp=networkluki-cyberlab` | Prefixes announced by an AS seed | Used for AS seeds only; at most 500 prefixes |
-| Live TLS handshake | The investigated host, TCP 443 | Presented certificate, SHA-256 fingerprint, TLS version | Off by default. Verified handshake with SNI; a failed verification is recorded as an error without certificate data |
+| Live TLS handshake | The investigated host, TCP 443 | Presented certificate and SHA-256 fingerprint; address, server name and TLS version of each handshake in the run's history record | Off by default. Verified handshake with SNI; a failed verification is recorded as an error without certificate data |
 
-Rate limits are applied per host: 1 request per second by default and 1 per 5 seconds for crt.sh. HTTP 429/503 responses are recorded with their `Retry-After` value and are not retried within the run. Each run is limited to 40 HTTPS requests and 120 DNS queries. Each source's terms of use and fair-use expectations apply to your use. Review them before scheduling frequent collection, and do not use the watchlist to bulk-enumerate third-party infrastructure.
+Rate limits are applied per host: 1 request per second by default and 1 per 5 seconds for crt.sh. HTTP 429/503 responses are recorded with their `Retry-After` value and are not retried within the run. Each run is limited to 40 HTTPS requests and 120 DNS queries. An HTTPS request has 20 seconds in all (45 for crt.sh), from name lookup to the last byte, and a live TLS handshake has 8 seconds. **Cancel** interrupts a pending connection, handshake or answer within a fraction of a second. Each source's terms of use and fair-use expectations apply to your use. Review them before scheduling frequent collection, and do not use the watchlist to bulk-enumerate third-party infrastructure.
 
 ## What a run collects
 
-A seed is a domain, a public IP address or an AS number. Private, loopback, documentation and other non-global addresses are rejected.
+A seed is a domain, a public IP address or an AS number. Private, loopback, documentation, multicast, reserved and other non-global addresses are rejected. An IPv4-mapped address (`::ffff:a.b.c.d`) is treated as the IPv4 address, and a NAT64 address (`64:ff9b::/96`) is accepted when the IPv4 address inside it is public.
+
+Internationalized names are converted to their `xn--` form. The versions of IDNA encode the characters ß and ς and the zero-width joiners differently, so `faß.de` could mean two different domains. CyberLab rejects such a name and asks for the `xn--` form, for example `xn--fa-hia.de`.
 
 - **Domain:** DNS records, PTR and origin AS for up to 16 addresses, RDAP for the domain, up to 4 addresses and up to 4 AS numbers, Certificate Transparency and, optionally, live TLS for up to 2 addresses.
 - **IP address:** PTR, origin AS, RDAP for the address and its AS numbers, and optionally live TLS without SNI.
@@ -31,6 +33,16 @@ A seed is a domain, a public IP address or an AS number. Private, loopback, docu
 Related names discovered through name servers, mail exchangers, SPF includes, PTR records or certificate SANs become graph entities but are **not** collected recursively. To expand the graph, collect them as new seeds.
 
 RDAP contact data is minimized before storage. Only name/organization, kind, country, roles, registrar IDs and abuse-role e-mail addresses are kept. Postal addresses, telephone numbers and non-abuse e-mail addresses are dropped, and organizations whose names indicate redaction (for example "REDACTED FOR PRIVACY") are not linked.
+
+### Failed and incomplete sources
+
+A run continues when a source fails, and reports the failure as a source error. What a source reports is recorded completely or not at all: an answer with an unexpected structure records nothing from that source and does not affect the others. A RIPEstat answer without a list of prefixes, for example an error page, is a failure and not an empty list.
+
+In DNS, only NOERROR and NXDOMAIN say what exists. A timeout or another response code (SERVFAIL, REFUSED) means that nothing is known about that record type in this run. The stored record then keeps the previous values of that type, and its DNSSEC status, and a change entry lists those types under `kept`. A type that has never been answered is listed under `unanswered`. The run's own DNSSEC result still says indeterminate. If nothing else changed, `confirmed_at` is not updated.
+
+CyberLab reads at most 100 answers per query. Very large record sets are cut so that they fit in one stored observation. In both cases, `truncated` lists the record types concerned.
+
+A single value that cannot be stored, for example an oversized one, is skipped. The run's history record lists it under `graph_update.skipped`.
 
 ## DNSSEC validation
 
@@ -67,7 +79,12 @@ History is change-based:
 
 - Every observation, meaning one entity from one source, is hashed. A new snapshot is stored only when the content changes; otherwise the latest snapshot's `confirmed_at` is updated.
 - A changed snapshot records a path-level difference (added, removed and changed values).
-- A relation that a source reports again is refreshed. A relation that a source **fully re-observed** no longer reports is marked ended, and is restored if it reappears. A failing source never ends relations, because missing data is not evidence of removal. Capped result sets (for example more than 500 announced prefixes or the 1,000-name certificate cap) and SNI-dependent TLS relations are never used to end relations.
+- A relation that a source reports again is refreshed. A relation that a source **fully re-observed** no longer reports is marked ended, and is restored if it reappears. For DNS this is decided per relation: `mail_exchanger` can end only when the MX query was answered, and `resolves_to` only when both A and AAAA were. An alias ends when an answer shows another CNAME, or data, at its name. A failing source never ends relations, because missing data is not evidence of removal. Capped result sets (for example more than 100 DNS answers, 500 announced prefixes or the 1,000-name certificate cap) and SNI-dependent TLS relations are never used to end relations.
+- Order is not content. Lists that a server returns in another order, and the time that an RDAP server reports for its own database, are not changes.
+
+The graph has no wildcard entities. A certificate for `*.example.com` is linked to `example.com` with `covers`, so that link alone does not show that the certificate is valid for `example.com` itself. The `names` in the certificate's record show exactly which names it contains.
+
+`in_netblock` names the block of the RDAP network that contains the address. A network that is not aligned to one CIDR block has several; `cidrs` lists them.
 
 Organizations are matched by exact name. Different organizations can share a name, and one organization can appear under several names.
 
@@ -103,9 +120,11 @@ Exports are written atomically, at most 64 MiB, and are refused inside the appli
 Add a seed to the **Watchlist** with an interval (hourly, every 6 hours, daily or weekly), and with the sources and resolver selected when it was added. There are two ways to run it:
 
 - **While CyberLab is open:** enable *Collect due watchlist items automatically*. The app checks every minute and collects one due item of the current project at a time.
-- **Headless:** `networkluki-cyberlab --intel-collect-due` collects every due, enabled item in all projects and exits. The exit status is 1 if any item failed. It never starts the GUI or imports Qt.
+- **Headless:** `networkluki-cyberlab --intel-collect-due` collects every due, enabled item in all projects and exits. The exit status is 1 if any item failed. An item has failed when no source answered at all, or when its result could not be stored; single source errors are counted in the output and do not change the exit status. An item that is removed or paused while the run is going on is not a failure. It never starts the GUI or imports Qt.
 
 A run advances the item's schedule even when it fails, so a broken source is not retried every minute.
+
+In the app, the next collection is due one interval after the previous one ended. A headless run treats items as due up to 15 minutes early and counts the interval from its own start, or from the planned time if that is later. Without this, a timer with the same interval as the item would find the item not quite due and skip every other run. Keep the random delay of your timer below 15 minutes. A timer that runs more often than the interval does not collect more often on average.
 
 Example systemd user units on Linux. Adjust the executable path, which is `/usr/bin/networkluki-cyberlab` for the Debian package and `.venv/bin/networkluki-cyberlab` in a source install:
 
