@@ -317,7 +317,7 @@ SWEDISH: dict[str, str] = {
     "JSON · up to 128 KiB · nesting depth up to 64": "JSON · upp till 128 KiB · nästlingsdjup upp till 64",
     'Paste JSON, for example {"service": "apache"}': 'Klistra in JSON, till exempel {"service": "apache"}',
     "JSON input": "JSON-indata",
-    "Validate & format JSON": "Validera och formatera JSON",
+    "Validate and format JSON": "Validera och formatera JSON",
     "JSON formatter": "JSON-formaterare",
     "Each text: up to 128 KiB and 1,000 lines. Output: up to 256 KiB.":
         "Varje text: upp till 128 KiB och 1 000 rader. Utdata: upp till 256 KiB.",

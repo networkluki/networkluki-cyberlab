@@ -12,14 +12,14 @@ from typing import Callable
 
 from datetime import datetime, timezone
 
-from PySide6.QtCore import QLibraryInfo, QLineF, QPointF, Qt, QThread, QTimer, QTranslator, Signal
+from PySide6.QtCore import QEvent, QLibraryInfo, QLineF, QPointF, QSize, Qt, QThread, QTimer, QTranslator, Signal
 from PySide6.QtGui import QBrush, QCloseEvent, QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractButton, QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QGraphicsEllipseItem, QGraphicsItem,
     QGraphicsLineItem, QGraphicsScene, QGraphicsSimpleTextItem, QGraphicsView, QGridLayout, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
     QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
-    QSplitter, QStackedWidget, QTabBar, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout,
+    QSplitter, QStackedWidget, QTabBar, QTableWidget, QTableWidgetItem, QTabWidget, QToolTip, QVBoxLayout,
     QWidget,
 )
 
@@ -213,6 +213,46 @@ def label(text: str, name: str | None = None, wrap: bool = False, fixed: bool = 
     return widget
 
 
+class StatusLabel(QLabel):
+    """One line of status text that ends in an ellipsis when the header is too narrow for it.
+
+    text() stays complete, so a screen reader reads all of it, and the tooltip shows what was cut off.
+    """
+
+    MINIMUM_WIDTH = 90
+
+    def __init__(self, text: str):
+        super().__init__(text)
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setObjectName("status")
+
+    def minimumSizeHint(self) -> QSize:
+        hint = super().minimumSizeHint()
+        return QSize(min(hint.width(), self.MINIMUM_WIDTH), hint.height())
+
+    def shown_text(self) -> str:
+        if self.width() >= self.sizeHint().width():
+            return self.text()
+        return self.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight, self.contentsRect().width())
+
+    def paintEvent(self, event) -> None:
+        shown = self.shown_text()
+        if shown == self.text():
+            super().paintEvent(event)
+            return
+        painter = QPainter(self)
+        self.drawFrame(painter)
+        self.style().drawItemText(painter, self.contentsRect(), self.alignment(), self.palette(), self.isEnabled(),
+                                  shown, self.foregroundRole())
+        painter.end()
+
+    def event(self, event) -> bool:
+        if event.type() == QEvent.Type.ToolTip and self.shown_text() != self.text():
+            QToolTip.showText(event.globalPos(), literal_tooltip(self.text()), self)
+            return True
+        return super().event(event)
+
+
 def card() -> tuple[QFrame, QVBoxLayout]:
     frame = QFrame()
     frame.setObjectName("card")
@@ -234,11 +274,22 @@ def show_message(parent: QWidget | None, title: str, text: str,
     dialog.exec()
 
 
+def record_table(columns: int, name: str) -> QTableWidget:
+    """Create a read-only table of stored records; Tab leaves it and the arrow keys move inside it."""
+    table = QTableWidget(0, columns)
+    table.setAccessibleName(name)
+    table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+    table.setTabKeyNavigation(False)
+    table.verticalHeader().setVisible(False)
+    return table
+
+
 def scrollable(widget: QWidget) -> QScrollArea:
     area = QScrollArea()
     area.setWidgetResizable(True)
     area.setWidget(widget)
-    area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    # Pages are laid out to fit the minimum window; with unusually wide fonts they must still be reachable.
+    area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
     return area
 
 
@@ -520,6 +571,7 @@ class MainWindow(QMainWindow):
         side.addSpacing(14)
         self.navigation = QListWidget()
         self.navigation.setObjectName("navigation")
+        self.navigation.setAccessibleName("Pages")
         for name in PAGE_NAMES:
             self.navigation.addItem(QListWidgetItem(name))
         self.navigation.currentRowChanged.connect(self._navigate)
@@ -537,12 +589,14 @@ class MainWindow(QMainWindow):
         header_layout.addWidget(label("PROJECT", "eyebrow"))
         self.project = QLineEdit("Local lab")
         self.project.setMaxLength(100)
-        self.project.setFixedWidth(240)
+        # 240 pixels where they fit; in a narrow window a long status takes some of them.
+        self.project.setMinimumWidth(150)
+        self.project.setMaximumWidth(240)
         self.project.setAccessibleName("Project name")
         self.project.editingFinished.connect(self.refresh_history)
-        header_layout.addWidget(self.project)
+        header_layout.addWidget(self.project, 1)
         header_layout.addStretch()
-        self.status = label("Ready", "status")
+        self.status = StatusLabel("Ready")
         header_layout.addWidget(self.status)
         self.cancel_button = QPushButton("Cancel")
         self.cancel_button.setEnabled(False)
@@ -578,6 +632,8 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(scrollable(self._utilities_page()))
         self.pages.addWidget(scrollable(self._lab_page()))
         self.pages.addWidget(scrollable(self._intel_page()))
+        for index, name in enumerate(PAGE_NAMES):
+            self.pages.widget(index).setAccessibleName(name)
         body.addWidget(self.pages, 1)
         footer = QWidget()
         footer_layout = QHBoxLayout(footer)
@@ -704,11 +760,13 @@ class MainWindow(QMainWindow):
         target_column.addWidget(label("Target · IPv4 or IPv6", "muted"))
         self.network_target = QLineEdit("127.0.0.1")
         self.network_target.setMaxLength(64)
+        self.network_target.setAccessibleName("Target · IPv4 or IPv6")
         target_column.addWidget(self.network_target)
         ports_column = QVBoxLayout()
         ports_column.addWidget(label("TCP ports · comma-separated or ranges", "muted"))
         self.network_ports = QLineEdit("22,80,443,8080,8443")
         self.network_ports.setMaxLength(1500)
+        self.network_ports.setAccessibleName("TCP ports · comma-separated or ranges")
         ports_column.addWidget(self.network_ports)
         row.addLayout(target_column)
         row.addLayout(ports_column, 2)
@@ -731,6 +789,7 @@ class MainWindow(QMainWindow):
         content.addWidget(label("URL · http:// or https://", "muted"))
         self.web_url = QLineEdit()
         self.web_url.setMaxLength(2048)
+        self.web_url.setAccessibleName("URL · http:// or https://")
         self.web_url.setPlaceholderText("https://your-test-environment.example/")
         content.addWidget(self.web_url)
         self.web_authorized = QCheckBox("I am authorized to check the specified web target.")
@@ -756,6 +815,7 @@ class MainWindow(QMainWindow):
         field = QLineEdit()
         field.setReadOnly(True)
         field.setPlaceholderText("Select a regular file to inspect…")
+        field.setAccessibleName("Local file")
         button = QPushButton("Choose file…")
         button.clicked.connect(lambda: self.choose_file(field))
         self.context_fields.append(field)
@@ -806,6 +866,7 @@ class MainWindow(QMainWindow):
         field = QPlainTextEdit()
         field.setPlaceholderText(placeholder)
         field.setAccessibleName(accessible_name)
+        field.setTabChangesFocus(True)
         field.setFont(QFont("monospace", 10))
         field.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         field.setMinimumHeight(130)
@@ -819,12 +880,13 @@ class MainWindow(QMainWindow):
             "avoid pasting secrets you do not want in local history.",
         )
         tabs = QTabWidget()
+        tabs.setAccessibleName("Utilities")
         json_page = QWidget()
         json_layout = QVBoxLayout(json_page)
         json_layout.addWidget(label("JSON · up to 128 KiB · nesting depth up to 64", "muted", True))
         self.json_input = self._text_input('Paste JSON, for example {"service": "apache"}', "JSON input")
         json_layout.addWidget(self.json_input)
-        json_layout.addWidget(self._run_button("Validate & format JSON", self.start_json),
+        json_layout.addWidget(self._run_button("Validate and format JSON", self.start_json),
                               0, Qt.AlignmentFlag.AlignLeft)
         tabs.addTab(json_page, "JSON formatter")
         diff_page = QWidget()
@@ -882,6 +944,9 @@ class MainWindow(QMainWindow):
         result.setPlaceholderText("Verifiable observations appear here after a run.")
         result.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         result.setMinimumHeight(140)
+        name = Text("Results: {module}", module=Text(MODULE_NAMES[module]))  # some pages have several results
+        self._record(result, "accessible", name)
+        result.setAccessibleName(str(name))
         self.result_views[module] = result
         layout.addWidget(result, 1)
 
@@ -910,13 +975,11 @@ class MainWindow(QMainWindow):
         toolbar.addWidget(self.history_task)
         layout.addLayout(toolbar)
         splitter = QSplitter(Qt.Orientation.Vertical)
-        self.history = QTableWidget(0, 4)
+        self.history = record_table(4, "History")
         self.history.setHorizontalHeaderLabels(["Time (UTC)", "Module", "Target / file", "ID"])
         self.history.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.history.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
-        self.history.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.history.setAlternatingRowColors(True)
-        self.history.verticalHeader().setVisible(False)
         self.history.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         self.history.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         self.history.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
@@ -928,6 +991,7 @@ class MainWindow(QMainWindow):
         self.history_preview.setFont(QFont("monospace", 10))
         self.history_preview.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.history_preview.setPlaceholderText("Select a saved result above.")
+        self.history_preview.setAccessibleName("Selected result")
         splitter.addWidget(self.history_preview)
         splitter.setSizes([250, 300])
         layout.addWidget(splitter, 1)
@@ -966,13 +1030,11 @@ class MainWindow(QMainWindow):
         self.task_toggle.clicked.connect(self.toggle_task)
         toolbar.addWidget(self.task_toggle)
         layout.addLayout(toolbar)
-        self.tasks = QTableWidget(0, 4)
+        self.tasks = record_table(4, "Daily tasks")
         self.tasks.setHorizontalHeaderLabels(["Task", "Area", "Due", "Status"])
         self.tasks.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.tasks.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
-        self.tasks.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.tasks.setAlternatingRowColors(True)
-        self.tasks.verticalHeader().setVisible(False)
         self.tasks.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         for column in (1, 2, 3):
             self.tasks.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
@@ -1075,12 +1137,14 @@ class MainWindow(QMainWindow):
         content.addWidget(label("Question", "muted"))
         self.ai_question = QPlainTextEdit()
         self.ai_question.setMaximumHeight(84)
+        self.ai_question.setTabChangesFocus(True)
         self.ai_question.setPlaceholderText("What should be explained or reviewed?")
         self.ai_question.setAccessibleName("Question for the AI assistant")
         content.addWidget(self.ai_question)
         content.addWidget(label("Evidence preview · edit or remove sensitive details before sending", "muted", True))
         self.ai_evidence = QPlainTextEdit()
         self.ai_evidence.setMinimumHeight(170)
+        self.ai_evidence.setTabChangesFocus(True)
         self.ai_evidence.setPlaceholderText("Paste the text to review, or select a saved result in History and choose Use in AI.")
         self.ai_evidence.setAccessibleName("Reviewed evidence to send to Ollama")
         content.addWidget(self.ai_evidence)
@@ -1134,6 +1198,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(frame)
         self.input_widgets.append(frame)
         tabs = QTabWidget()
+        tabs.setAccessibleName("Forensics lab")
         self.lab_tabs = tabs
 
         evidence_tab = QWidget()
@@ -1200,7 +1265,8 @@ class MainWindow(QMainWindow):
         self.custody_note.setPlaceholderText("Note, e.g. transferred from A to B, sealed, stored in safe 3")
         self.custody_note.setAccessibleName("Custody note")
         content.addWidget(self.custody_note)
-        actions = QHBoxLayout()
+        # Two rows: with wide fonts, one row of Swedish labels does not fit the minimum window.
+        actions = QGridLayout()
         add_button = QPushButton("Add custody entry")
         add_button.clicked.connect(self.add_custody_entry)
         verify_button = QPushButton("Verify chain")
@@ -1210,20 +1276,18 @@ class MainWindow(QMainWindow):
         report_button.clicked.connect(self.generate_case_report)
         hypothesis_button = QPushButton("Prepare AI hypotheses")
         hypothesis_button.clicked.connect(self.prepare_hypotheses)
-        for button in (add_button, verify_button, report_button, hypothesis_button):
-            actions.addWidget(button)
-        actions.addStretch()
+        for index, button in enumerate((add_button, verify_button, report_button, hypothesis_button)):
+            actions.addWidget(button, index // 2, index % 2)
+        actions.setColumnStretch(2, 1)
         content.addLayout(actions)
         custody_layout.addWidget(frame)
         self.input_widgets.append(frame)
         self.custody_status = label("No custody entries yet.", "muted", True)
         custody_layout.addWidget(self.custody_status)
-        self.custody_table = QTableWidget(0, 7)
+        self.custody_table = record_table(7, "Chain of custody")
         self.custody_table.setHorizontalHeaderLabels(["#", "Time (UTC)", "Action", "Examiner", "Evidence", "SHA-256", "Note"])
-        self.custody_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.custody_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.custody_table.setAlternatingRowColors(True)
-        self.custody_table.verticalHeader().setVisible(False)
         header = self.custody_table.horizontalHeader()
         for column in range(7):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.Stretch if column in (4, 6)
@@ -1424,7 +1488,8 @@ class MainWindow(QMainWindow):
         column.addWidget(self.intel_resolver)
         row.addLayout(column, 1)
         content.addLayout(row)
-        # A grid keeps the page within the default window width, also with longer Swedish labels.
+        # A grid with labels of similar length in each column keeps the page within the minimum window width,
+        # also with longer Swedish labels.
         sources = QGridLayout()
         sources.setHorizontalSpacing(18)
         sources.setVerticalSpacing(0)
@@ -1433,10 +1498,10 @@ class MainWindow(QMainWindow):
             ("dns", "DNS", "A, AAAA, NS, MX, TXT, CAA, SOA, DMARC and PTR through the resolver above"),
             ("dnssec", "DNSSEC validation", "Validate the domain's records from the IANA root trust anchor; "
                                             "queries set DO and CD so CyberLab, not the resolver, decides"),
-            ("cymru", "ASN (Team Cymru)", "IP-to-ASN and AS names through DNS TXT queries"),
-            ("rdap", "RDAP", "Registration data from servers listed in IANA's RDAP bootstrap"),
             ("ct", "Certificate Transparency", "crt.sh search for certificates naming the domain"),
+            ("rdap", "RDAP", "Registration data from servers listed in IANA's RDAP bootstrap"),
             ("ripestat", "RIPEstat", "Announced prefixes for AS seeds"),
+            ("cymru", "ASN (Team Cymru)", "IP-to-ASN and AS names through DNS TXT queries"),
             ("tls", "Live TLS handshake", "Connects to port 443 of the investigated host itself"),
         )):
             box = QCheckBox(title)
@@ -1465,6 +1530,7 @@ class MainWindow(QMainWindow):
         self.input_widgets.append(frame)
 
         tabs = QTabWidget()
+        tabs.setAccessibleName("Infrastructure intel")
         self.intel_tabs = tabs
         graph_tab = QWidget()
         graph_layout = QVBoxLayout(graph_tab)
@@ -1485,9 +1551,8 @@ class MainWindow(QMainWindow):
         latest_button.clicked.connect(lambda: self.show_intel_graph(None))
         ai_button = QPushButton("Analyze relations with AI")
         ai_button.clicked.connect(self.prepare_intel_ai)
-        for widget in (self.intel_search,):
-            toolbar.addWidget(widget, 1)
-        for widget in (self.intel_depth, focus_button, latest_button, ai_button):
+        toolbar.addWidget(self.intel_search, 1)
+        for widget in (self.intel_depth, focus_button, latest_button):
             toolbar.addWidget(widget)
         graph_layout.addLayout(toolbar)
         export_row = QHBoxLayout()
@@ -1516,19 +1581,27 @@ class MainWindow(QMainWindow):
         graph_layout.addLayout(legend)
         splitter = QSplitter(Qt.Orientation.Horizontal)
         self.intel_view = GraphView(colors)
+        self.intel_view.setAccessibleName("Knowledge graph")
         self.intel_view.scene().selectionChanged.connect(self._intel_selection)
         splitter.addWidget(self.intel_view)
         self.intel_details = QPlainTextEdit()
         self.intel_details.setReadOnly(True)
         self.intel_details.setFont(QFont("monospace", 9))
         self.intel_details.setPlaceholderText("Select a node to view its sources, history and relations.")
+        self.intel_details.setAccessibleName("Entity details")
         splitter.addWidget(self.intel_details)
         splitter.setSizes([640, 360])
         graph_layout.addWidget(splitter, 1)
-        graph_layout.addWidget(label("Shared infrastructure", "section"))
+        # The AI button is here and not in the toolbar, which would be wider than the minimum window in Swedish.
+        shared = QHBoxLayout()
+        shared.addWidget(label("Shared infrastructure", "section"))
+        shared.addStretch()
+        shared.addWidget(ai_button)
+        graph_layout.addLayout(shared)
         self.intel_pivots = QPlainTextEdit()
         self.intel_pivots.setReadOnly(True)
         self.intel_pivots.setMaximumHeight(150)
+        self.intel_pivots.setAccessibleName("Shared infrastructure")
         self.intel_pivots.setPlaceholderText("Infrastructure shared by two or more domains in the current view appears here.")
         graph_layout.addWidget(self.intel_pivots)
         tabs.addTab(graph_tab, "Knowledge graph")
@@ -1537,11 +1610,9 @@ class MainWindow(QMainWindow):
         changes_layout = QVBoxLayout(changes_tab)
         changes_layout.addWidget(label("Changes detected between collections: new or ended relations and changed source "
                                        "data. The first collection of an entity establishes its baseline.", "muted", True))
-        self.intel_changes_table = QTableWidget(0, 5)
+        self.intel_changes_table = record_table(5, "Changes")
         self.intel_changes_table.setHorizontalHeaderLabels(["Detected (UTC)", "Entity", "Source", "Change", "Detail"])
-        self.intel_changes_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.intel_changes_table.setAlternatingRowColors(True)
-        self.intel_changes_table.verticalHeader().setVisible(False)
         header = self.intel_changes_table.horizontalHeader()
         for column in range(5):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.Stretch if column == 4
@@ -1561,12 +1632,10 @@ class MainWindow(QMainWindow):
         watch_layout.addWidget(label("For collection while the app is closed, schedule `networkluki-cyberlab "
                                      "--intel-collect-due` with a systemd user timer or Task Scheduler. One item is "
                                      "collected at a time; failed runs wait for their next interval.", "muted", True))
-        self.intel_watch_table = QTableWidget(0, 6)
+        self.intel_watch_table = record_table(6, "Watchlist")
         self.intel_watch_table.setHorizontalHeaderLabels(["Seed", "Interval", "Sources", "Enabled", "Last run (UTC)", "Next run (UTC)"])
-        self.intel_watch_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.intel_watch_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.intel_watch_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
-        self.intel_watch_table.verticalHeader().setVisible(False)
         header = self.intel_watch_table.horizontalHeader()
         for column in range(6):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.Stretch if column == 2
@@ -1753,6 +1822,9 @@ class MainWindow(QMainWindow):
             self._set_status("No matching entity")
             return
         self.show_intel_graph(found)
+        node = self.intel_view.nodes.get(found)
+        if node is not None:
+            node.setSelected(True)  # shows its details, which would otherwise need a mouse click
 
     def _intel_selection(self) -> None:
         try:
