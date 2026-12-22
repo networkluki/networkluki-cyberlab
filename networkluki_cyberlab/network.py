@@ -180,6 +180,9 @@ def _parse_url(url: str) -> tuple[str, str, int, str, str, str]:
         host = str(_validated_ip(str(numeric)))
         host_header = f"[{host}]" if numeric.version == 6 else host
     else:
+        if any(character in "ßς\u200c\u200d" for character in host):
+            # Python's codec follows IDNA 2003 and would contact fass.de when "faß.de" was entered.
+            raise ValueError("IDNA versions encode ß, ς and zero-width joiners differently. Enter the xn-- form of this hostname.")
         try:
             host = host.removesuffix(".").encode("idna").decode("ascii").lower()
         except UnicodeError as exc:

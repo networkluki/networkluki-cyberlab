@@ -14,7 +14,8 @@ by their sources; they are not verified ownership or attribution.
 from __future__ import annotations
 
 from collections import Counter, defaultdict, deque
-from datetime import datetime, timezone
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 import hashlib
 import http.client
 import ipaddress
@@ -55,10 +56,13 @@ MAX_HTTP_BYTES = 2 * 1024 * 1024
 MAX_CT_BYTES = 16 * 1024 * 1024
 MAX_REDIRECTS = 3
 MAX_DNS_QUERIES = 120
+MAX_DNS_ANSWERS = 100
+MAX_RECORD_BYTES = 160 * 1024
 MAX_HTTP_REQUESTS = 40
 MAX_IPS = 16
 MAX_RDAP_IPS = 4
 MAX_RDAP_ASNS = 4
+MAX_RDAP_ENTITIES = 100
 MAX_CERTIFICATES = 200
 MAX_CERT_NAMES = 50
 MAX_RELATED_NAMES = 1000
@@ -68,12 +72,17 @@ HOST_INTERVALS = {CRTSH_HOST: 5.0, RIPESTAT_HOST: 1.0}
 DEFAULT_HOST_INTERVAL = 1.0
 BOOTSTRAP_TTL = 24 * 3600
 MAX_RETRY_AFTER = 60.0
+DUE_TOLERANCE = timedelta(minutes=15)  # headless runs only; must exceed the random delay of the documented timer
 
 TYPE_CODES = {"A": 1, "NS": 2, "CNAME": 5, "SOA": 6, "PTR": 12, "MX": 15, "TXT": 16, "AAAA": 28, "CAA": 257,
               "DS": 43, "DNSKEY": 48}
 TYPE_NAMES = {code: name for name, code in TYPE_CODES.items()}
 _LABEL = re.compile(r"[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?\Z")
 _HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
+_IDNA_DEVIATIONS = "ßς\u200c\u200d"  # sharp s, final sigma, zero-width non-joiner and joiner
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")  # RFC 6052: the last 32 bits are an IPv4 address
+_SPF_TARGET = re.compile(r"(?:^|\s)(?:[+?~-]?include:|redirect=)(\S+)", re.IGNORECASE)
+_RCODE_NAMES = {1: "FORMERR", 2: "SERVFAIL", 4: "NOTIMP", 5: "REFUSED"}
 
 
 class SourceError(RuntimeError):
@@ -104,6 +113,9 @@ def normalize_domain(value: str, *, allow_underscore: bool = False) -> str:
     text = value.strip().rstrip(".").lower()
     if any(ord(c) <= 32 or ord(c) == 127 for c in text) or "/" in text or ":" in text or "@" in text:
         raise ValueError("Enter a bare domain name without a scheme, path, port or user.")
+    if any(c in _IDNA_DEVIATIONS for c in text):
+        # Python's codec follows IDNA 2003 and would turn "faß.de" into fass.de, which is another domain.
+        raise ValueError("IDNA versions encode ß, ς and zero-width joiners differently. Enter the xn-- form of this name.")
     try:
         text = text.encode("idna").decode("ascii")
     except UnicodeError as exc:
@@ -118,10 +130,18 @@ def normalize_domain(value: str, *, allow_underscore: bool = False) -> str:
 
 def _public_ip(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
     address = ipaddress.ip_address(value)
-    mapped = getattr(address, "ipv4_mapped", None)
-    if not (mapped or address).is_global:
+    address = getattr(address, "ipv4_mapped", None) or address  # ::ffff:192.0.2.1 is the IPv4 address itself
+    # A NAT64 address reaches the IPv4 address inside it. Python calls the whole prefix reserved, so look inside first.
+    target = ipaddress.IPv4Address(address.packed[12:]) if address.version == 6 and address in _NAT64 else address
+    if not target.is_global or target.is_multicast or target.is_reserved or getattr(target, "is_site_local", False):
         raise ValueError("Only globally routable public IP addresses are accepted.")
     return address
+
+
+def _network(value: object) -> ipaddress.IPv4Network | ipaddress.IPv6Network:
+    if not isinstance(value, str) or "%" in value:  # ipaddress accepts any text as an IPv6 zone
+        raise ValueError("Invalid IP prefix.")
+    return ipaddress.ip_network(value, strict=False)
 
 
 def normalize_seed(value: str) -> tuple[str, str]:
@@ -199,6 +219,16 @@ def _read_name(message: bytes, offset: int) -> tuple[str, int]:
     return ".".join(labels), (end if end is not None else offset)
 
 
+def _read_exact_name(message: bytes, offset: int) -> tuple[str, int]:
+    """Like _read_name, with dots and unprintable bytes inside a label escaped. Answers are matched to the queried name
+    by this text, so the single label "www.example" must not read as the two labels "www" and "example"."""
+    try:
+        labels, end = _dnssec._read_name(message, offset)
+    except ValueError as exc:
+        raise SourceError(f"{exc}.") from exc
+    return _dnssec.name_to_text(labels), end
+
+
 def _rdata(message: bytes, rtype: int, start: int, size: int):
     data = message[start:start + size]
     if len(data) != size:
@@ -207,7 +237,9 @@ def _rdata(message: bytes, rtype: int, start: int, size: int):
         return str(ipaddress.IPv4Address(data))
     if rtype == 28 and size == 16:
         return str(ipaddress.IPv6Address(data))
-    if rtype in (2, 5, 12):
+    if rtype == 5:
+        return _read_exact_name(message, start)[0]
+    if rtype in (2, 12):
         return _read_name(message, start)[0]
     if rtype == 15 and size >= 3:
         return {"preference": struct.unpack(">H", data[:2])[0], "exchange": _read_name(message, start + 2)[0]}
@@ -230,7 +262,14 @@ def _rdata(message: bytes, rtype: int, start: int, size: int):
     return None
 
 
-def _parse_response(message: bytes, query_id: int, name: str, rtype: int) -> dict:
+def _parse_response(message: bytes, query_id: int, name: str, rtype: int, *, tcp: bool = False) -> dict:
+    try:
+        return _parse_answers(message, query_id, name, rtype, tcp)
+    except struct.error as exc:
+        raise SourceError("Truncated DNS response.") from exc
+
+
+def _parse_answers(message: bytes, query_id: int, name: str, rtype: int, tcp: bool) -> dict:
     if len(message) < 12:
         raise SourceError("Short DNS response.")
     response_id, flags, qdcount, ancount, _, _ = struct.unpack(">HHHHHH", message[:12])
@@ -244,9 +283,11 @@ def _parse_response(message: bytes, query_id: int, name: str, rtype: int) -> dic
     offset += 4
     if question != name.lower() or qtype != rtype or qclass != 1:
         raise SourceError("DNS response question does not match the query.")
+    truncated = bool(flags & 0x0200)
     answers = []
-    for _ in range(min(ancount, 100)):
-        owner, offset = _read_name(message, offset)
+    # What is left of a truncated UDP answer can end inside a record; the caller asks again over TCP.
+    for _ in range(min(ancount, MAX_DNS_ANSWERS) if tcp or not truncated else 0):
+        owner, offset = _read_exact_name(message, offset)
         if offset + 10 > len(message):
             raise SourceError("Truncated DNS record.")
         answer_type, answer_class, ttl, size = struct.unpack(">HHIH", message[offset:offset + 10])
@@ -255,14 +296,15 @@ def _parse_response(message: bytes, query_id: int, name: str, rtype: int) -> dic
         offset += size
         if value is not None and answer_type in TYPE_NAMES:
             answers.append({"name": owner, "type": TYPE_NAMES[answer_type], "ttl": ttl, "data": value})
-    return {"rcode": flags & 0x000F, "truncated": bool(flags & 0x0200),
+    return {"rcode": flags & 0x000F, "truncated": truncated, "capped": truncated or ancount > MAX_DNS_ANSWERS,
             "authenticated_data": bool(flags & 0x0020), "answers": answers}
 
 
 def dns_query(resolver: str, name: str, rtype: str, cancel: threading.Event | None = None,
               timeout: float = DNS_TIMEOUT, *, dnssec: bool = False) -> dict:
-    """One RD query over UDP (EDNS0, 1232 bytes) with TCP fallback on truncation.
+    """One RD query over UDP (EDNS0, 1232 bytes), repeated once at half the timeout, with TCP fallback on truncation.
 
+    "capped" in the result means that the answer has more records than were read.
     With dnssec=True the query sets DO (return RRSIG/NSEC data) and CD (do not let the resolver
     discard data it considers bogus), and the raw response is returned for CyberLab's own validation.
     """
@@ -277,6 +319,7 @@ def dns_query(resolver: str, name: str, rtype: str, cancel: threading.Event | No
     with socket.socket(family, socket.SOCK_DGRAM) as udp:
         udp.connect((resolver, DNS_PORT))  # connected UDP drops datagrams from other sources
         udp.send(packet)
+        resend_at = deadline - timeout / 2  # one lost datagram must not look like a dead resolver
         while True:
             _check_cancel(cancel)
             remaining = deadline - time.monotonic()
@@ -284,6 +327,9 @@ def dns_query(resolver: str, name: str, rtype: str, cancel: threading.Event | No
                 raise SourceError(f"DNS {rtype} query for {name} timed out.")
             udp.settimeout(min(0.25, remaining))
             try:
+                if resend_at is not None and time.monotonic() >= resend_at:
+                    resend_at = None
+                    udp.send(packet)
                 message = udp.recv(4096)
             except socket.timeout:
                 continue
@@ -313,7 +359,7 @@ def dns_query(resolver: str, name: str, rtype: str, cancel: threading.Event | No
                 raise SourceError("DNS TCP response too large.")
     length = struct.unpack(">H", received[:2])[0]
     message = bytes(received[2:2 + length])
-    result = _parse_response(message, query_id, name, code)
+    result = _parse_response(message, query_id, name, code, tcp=True)
     if dnssec:
         result["raw"] = message
     return result
@@ -336,22 +382,104 @@ def _rate_limit(host: str, cancel: threading.Event | None) -> None:
         wait -= 0.1
 
 
-class _PinnedHTTPSConnection(http.client.HTTPSConnection):
-    """Connect to a validated, pinned address while verifying the certificate for the host name."""
+def _interruptible(call, cancel: threading.Event | None, deadline: float, discard=None):
+    """Return call(), but stop waiting for it on cancel or at the deadline.
 
-    def __init__(self, host: str, address: str, timeout: float, context: ssl.SSLContext):
+    Name lookups and connects cannot be interrupted portably. A daemon thread makes the call; when nobody waits for the
+    result any more, the thread passes it to discard.
+    """
+    lock, finished = threading.Lock(), threading.Event()
+    outcome: dict = {}
+
+    def run() -> None:
+        try:
+            result = {"value": call()}
+        except Exception as exc:
+            result = {"error": exc}
+        with lock:
+            abandoned = "abandoned" in outcome
+            outcome.update(result)
+        if abandoned and discard is not None and "value" in result:
+            discard(result["value"])
+        finished.set()
+
+    threading.Thread(target=run, name="cyberlab-intel-connect", daemon=True).start()
+    while not finished.wait(0.05):
+        if (cancel is not None and cancel.is_set()) or time.monotonic() > deadline:
+            with lock:
+                if not outcome:
+                    outcome["abandoned"] = True
+                    _check_cancel(cancel)
+                    raise TimeoutError("timed out")
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["value"]
+
+
+@contextmanager
+def _watchdog(cancel: threading.Event | None, deadline: float):
+    """Yield a function that registers a socket; the socket is shut down on cancel or at the deadline.
+
+    That ends whatever read or handshake is blocked on it. http.client drops its own reference to the socket as soon as
+    a response says "Connection: close", so the caller registers the socket itself. The reader sees the shutdown as an
+    ordinary end of data and must check cancel and the deadline afterwards.
+    """
+    sockets: list[socket.socket] = []
+    done = threading.Event()
+
+    def watch() -> None:
+        while not done.wait(0.05):
+            if (cancel is not None and cancel.is_set()) or time.monotonic() > deadline:
+                for sock in list(sockets):
+                    try:
+                        socket.socket.shutdown(sock, socket.SHUT_RDWR)  # leaves the TLS state to the reading thread
+                    except OSError:
+                        pass
+
+    watcher = threading.Thread(target=watch, name="cyberlab-intel-watchdog", daemon=True)
+    watcher.start()
+    try:
+        yield sockets.append
+    finally:
+        done.set()
+        watcher.join(0.2)
+
+
+def _connect_tls(address: str, server_name: str | None, context: ssl.SSLContext, cancel, deadline: float,
+                 register) -> ssl.SSLSocket:
+    """Connect to a validated, pinned address and finish the TLS handshake for server_name."""
+    raw = _interruptible(lambda: socket.create_connection((address, 443), max(0.1, deadline - time.monotonic())),
+                         cancel, deadline, lambda late: late.close())
+    try:  # wrap_socket detaches raw, so the handshake waits until the TLS socket is registered
+        tls = context.wrap_socket(raw, server_hostname=server_name, do_handshake_on_connect=False)
+    except BaseException:
+        raw.close()
+        raise
+    register(tls)
+    try:
+        tls.do_handshake()
+    except BaseException:
+        tls.close()
+        raise
+    return tls
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """An HTTPS connection over a socket that connect_tls has pinned and verified."""
+
+    def __init__(self, host: str, timeout: float, context: ssl.SSLContext, connect_tls):
         super().__init__(host, 443, timeout=timeout, context=context)
-        self._address = address
+        self._connect_tls = connect_tls
 
     def connect(self) -> None:
-        raw = socket.create_connection((self._address, self.port), self.timeout)
-        self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
+        self.sock = self._connect_tls()
 
 
-def _resolve_public(host: str, cancel) -> str:
+def _resolve_public(host: str, cancel, deadline: float | None = None) -> str:
     _check_cancel(cancel)
     try:
-        infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+        infos = _interruptible(lambda: socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM), cancel,
+                               deadline if deadline is not None else time.monotonic() + HTTP_TIMEOUT)
     except OSError as exc:
         raise SourceError(f"Could not resolve {host}: {exc}") from exc
     for family, _, _, _, address in infos:
@@ -388,10 +516,13 @@ def https_json(url: str, allowed_hosts: frozenset[str] | set[str], budget: Budge
                timeout: float = HTTP_TIMEOUT, opener=None) -> object:
     """GET JSON over verified HTTPS from an allow-listed host, following bounded redirects."""
     for _ in range(MAX_REDIRECTS + 1):
-        parts = urlsplit(url)
-        host = (parts.hostname or "").lower()
+        try:
+            parts = urlsplit(url)
+            host, port = (parts.hostname or "").lower(), parts.port
+        except ValueError as exc:
+            raise SourceError(f"Refused request to a malformed URL: {url[:60]}") from exc
         if parts.scheme != "https" or host not in allowed_hosts or parts.username or parts.password \
-                or parts.port not in (None, 443):
+                or port not in (None, 443):
             raise SourceError(f"Refused request to a host that is not an allowed source: {host or url[:60]}")
         _check_cancel(cancel)
         budget.take("http")
@@ -412,7 +543,7 @@ def https_json(url: str, allowed_hosts: frozenset[str] | set[str], budget: Budge
             continue
         if status in (429, 503):
             retry = headers.get("retry-after", "")
-            delay = float(retry) if retry.isdigit() else None
+            delay = float(retry) if re.fullmatch(r"[0-9]{1,9}", retry) else None
             raise SourceError(f"{host} asked to slow down (HTTP {status}"
                               + (f", retry after {delay:.0f} s)" if delay is not None else ")") + "; not retried in this run.")
         if status == 404:
@@ -430,50 +561,41 @@ def https_json(url: str, allowed_hosts: frozenset[str] | set[str], budget: Budge
 
 
 def _fetch(host: str, target: str, cancel, max_bytes: int, timeout: float) -> tuple[int, dict, bytes]:
-    address = _resolve_public(host, cancel)
+    """One GET request. The timeout covers all of it: name lookup, connection, handshake, headers and body."""
     deadline = time.monotonic() + timeout
-    connection = _PinnedHTTPSConnection(host, address, timeout, ssl.create_default_context())
-    done = threading.Event()
 
-    def watch():
-        while not done.wait(0.05):
-            if (cancel is not None and cancel.is_set()) or time.monotonic() > deadline:
-                sock = connection.sock
-                if sock is not None:
-                    try:
-                        sock.shutdown(socket.SHUT_RDWR)
-                    except OSError:
-                        pass
-                return
-
-    watcher = threading.Thread(target=watch, name="cyberlab-intel-http", daemon=True)
-    watcher.start()
-    try:
-        connection.request("GET", target, headers={"User-Agent": USER_AGENT, "Accept-Encoding": "identity",
-                                                   "Accept": "application/rdap+json, application/json"})
-        response = connection.getresponse()
-        headers = {name.lower(): value for name, value in response.getheaders()}
-        if headers.get("content-encoding", "identity").lower() != "identity":
-            raise SourceError(f"{host} returned compressed content.")
-        body = bytearray()
-        while True:
-            _check_cancel(cancel)
-            part = response.read(65536)
-            if not part:
-                break
-            body += part
-            if len(body) > max_bytes:
-                raise SourceError(f"{host} response exceeds {max_bytes:,} bytes.")
-        return response.status, headers, bytes(body)
-    except (OSError, http.client.HTTPException) as exc:
+    def check_time() -> None:
         _check_cancel(cancel)
         if time.monotonic() > deadline:
-            raise SourceError(f"{host} request timed out.") from exc
-        raise SourceError(f"{host} request failed: {exc}") from exc
-    finally:
-        done.set()
-        connection.close()
-        watcher.join(0.2)
+            raise SourceError(f"{host} request timed out.")
+
+    address = _resolve_public(host, cancel, deadline)
+    context = ssl.create_default_context()
+    with _watchdog(cancel, deadline) as register:
+        connection = _PinnedHTTPSConnection(host, timeout, context, lambda: _connect_tls(
+            address, host, context, cancel, deadline, register))
+        try:
+            connection.request("GET", target, headers={"User-Agent": USER_AGENT, "Accept-Encoding": "identity",
+                                                       "Accept": "application/rdap+json, application/json"})
+            with connection.getresponse() as response:
+                headers = {name.lower(): value for name, value in response.getheaders()}
+                if headers.get("content-encoding", "identity").lower() != "identity":
+                    raise SourceError(f"{host} returned compressed content.")
+                body = bytearray()
+                while True:
+                    part = response.read(65536)
+                    check_time()  # a socket that the watchdog shut down reads like the end of the body
+                    if not part:
+                        break
+                    body += part
+                    if len(body) > max_bytes:
+                        raise SourceError(f"{host} response exceeds {max_bytes:,} bytes.")
+                return response.status, headers, bytes(body)
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            check_time()
+            raise SourceError(f"{host} request failed: {exc}") from exc
+        finally:
+            connection.close()
 
 
 # --------------------------------------------------------------------------- RDAP bootstrap
@@ -555,11 +677,12 @@ def _vcard(entity: dict) -> dict:
 
 
 def _rdap_entities(data: dict, depth: int = 0) -> list[dict]:
+    """Contacts of an RDAP object and of its direct contacts, in an order that does not depend on the server."""
     found = []
     for entity in (data.get("entities") or [])[:50]:
         if not isinstance(entity, dict):
             continue
-        roles = [r for r in (entity.get("roles") or []) if isinstance(r, str)][:10]
+        roles = sorted({_clean(r, 60) for r in (entity.get("roles") or []) if isinstance(r, str)})[:10]
         card = _vcard(entity)
         registrar_id = next((p.get("identifier") for p in entity.get("publicIds") or []
                              if isinstance(p, dict) and p.get("type") == "IANA Registrar ID"), None)
@@ -569,38 +692,61 @@ def _rdap_entities(data: dict, depth: int = 0) -> list[dict]:
                       "redacted": redacted})
         if depth < 1:
             found += _rdap_entities(entity, depth + 1)
-    return found
+    return sorted(found, key=lambda item: (item["roles"], item["handle"], json.dumps(item, sort_keys=True)))
 
 
 def _rdap_events(data: dict) -> dict:
+    """Events of the object itself. "last update of RDAP database" is about the server and moves with every request."""
     return {_clean(event.get("eventAction"), 40): _clean(event.get("eventDate"), 40)
             for event in (data.get("events") or [])[:20]
-            if isinstance(event, dict) and event.get("eventAction") and event.get("eventDate")}
+            if isinstance(event, dict) and event.get("eventAction") and event.get("eventDate")
+            and str(event["eventAction"]).strip().lower() != "last update of rdap database"}
+
+
+def _rdap_cidrs(data: dict) -> tuple[list[str], bool]:
+    """The CIDR blocks of an RDAP network, and whether every entry could be read."""
+    items = data.get("cidr0_cidrs") or []
+    cidrs = []
+    for item in items[:1000]:
+        try:
+            cidrs.append(str(_network(f"{item.get('v4prefix') or item.get('v6prefix')}/{int(item['length'])}")))
+        except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+            continue
+    return cidrs, len(cidrs) == len(items)
+
+
+def _rdap_capped(data: dict) -> bool:
+    """Whether the object has more contacts or name servers than are read."""
+    contacts = data.get("entities") or []
+    levels = [contacts] + [entity.get("entities") or [] for entity in contacts[:50] if isinstance(entity, dict)]
+    return any(len(level) > 50 for level in levels) or sum(map(len, levels)) > MAX_RDAP_ENTITIES \
+        or len(data.get("nameservers") or []) > 20
+
+
+def _autnum(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value < 2 ** 32 else None
 
 
 def _rdap_summary(kind: str, data: dict) -> dict:
-    summary = {"handle": _clean(data.get("handle", ""), 100), "status": [_clean(s, 60) for s in (data.get("status") or [])[:20]],
-               "events": _rdap_events(data), "entities": _rdap_entities(data),
+    summary = {"handle": _clean(data.get("handle", ""), 100),
+               "status": sorted({_clean(s, 60) for s in data.get("status") or []})[:20],
+               "events": _rdap_events(data), "entities": _rdap_entities(data)[:MAX_RDAP_ENTITIES],
                "port43": _clean(data.get("port43", ""), 100)}
     if kind == "domain":
         summary["ldh_name"] = _clean(str(data.get("ldhName", "")).lower(), 253)
         summary["nameservers"] = sorted({_clean(str(ns.get("ldhName", "")).lower().rstrip("."), 253)
-                                         for ns in (data.get("nameservers") or [])[:20] if isinstance(ns, dict) and ns.get("ldhName")})
+                                         for ns in data.get("nameservers") or [] if isinstance(ns, dict) and ns.get("ldhName")})[:20]
         secure = data.get("secureDNS")
-        summary["dnssec_delegation_signed"] = secure.get("delegationSigned") if isinstance(secure, dict) else None
+        signed = secure.get("delegationSigned") if isinstance(secure, dict) else None
+        summary["dnssec_delegation_signed"] = signed if isinstance(signed, bool) else None
     elif kind == "ip":
-        cidrs = []
-        for item in (data.get("cidr0_cidrs") or [])[:8]:
-            prefix = item.get("v4prefix") or item.get("v6prefix") if isinstance(item, dict) else None
-            if prefix is not None and isinstance(item.get("length"), int):
-                cidrs.append(f"{prefix}/{item['length']}")
         summary.update(name=_clean(data.get("name", ""), 100), type=_clean(data.get("type", ""), 60),
                        country=_clean(data.get("country", ""), 10), parent_handle=_clean(data.get("parentHandle", ""), 100),
                        start_address=_clean(data.get("startAddress", ""), 60), end_address=_clean(data.get("endAddress", ""), 60),
-                       cidrs=cidrs)
+                       cidrs=_rdap_cidrs(data)[0][:8])
     else:
         summary.update(name=_clean(data.get("name", ""), 100), country=_clean(data.get("country", ""), 10),
-                       start_autnum=data.get("startAutnum"), end_autnum=data.get("endAutnum"))
+                       start_autnum=_autnum(data.get("startAutnum")), end_autnum=_autnum(data.get("endAutnum")))
     return summary
 
 
@@ -614,11 +760,31 @@ class _Collection:
         self.entities: set[tuple[str, str]] = {(seed_kind, seed_value)}
         self.errors: list[dict] = []
         self.coverage: list[dict] = []
+        self.tls: list[dict] = []
         self._edge_keys: set[tuple] = set()
 
-    def cover(self, kind: str, value: str, provenance: str, direction: str) -> None:
-        """Declare that this run saw the complete current edge set for an entity and source."""
-        self.coverage.append({"kind": kind, "value": value, "provenance": provenance, "direction": direction})
+    @contextmanager
+    def source(self, name: str, subject: str):
+        """Record what one source reports completely or not at all: a failure becomes an error entry.
+
+        Data with an unexpected structure is a failure of that source only; the other sources go on.
+        """
+        lists = (self.observations, self.edges, self.coverage, self.tls)
+        lengths, sets = [len(items) for items in lists], (set(self.entities), set(self._edge_keys))
+        try:
+            yield
+        except (SourceError, OSError, TypeError, ValueError, AttributeError, LookupError, OverflowError) as exc:
+            for items, length in zip(lists, lengths):
+                del items[length:]
+            self.entities, self._edge_keys = sets
+            if not isinstance(exc, (SourceError, OSError)):
+                exc = SourceError(f"The source returned unexpected data ({type(exc).__name__}: {exc}).")
+            self.fail(name, subject, exc)
+
+    def cover(self, kind: str, value: str, provenance: str, direction: str, relations: list[str] | None = None) -> None:
+        """Declare that this run saw the complete current edge set for an entity and source, or only for some relations."""
+        item = {"kind": kind, "value": value, "provenance": provenance, "direction": direction}
+        self.coverage.append(item if relations is None else {**item, "relations": relations})
 
     def observe(self, kind: str, value: str, provenance: str, payload: dict, *, covered: bool = True) -> None:
         self.entities.add((kind, value))
@@ -657,21 +823,73 @@ def _host(value: str) -> str | None:
         return None
 
 
+def _follow_answers(answers: list[dict], name: str, rtype: str) -> tuple[list[dict], list]:
+    """Return the CNAMEs that lead from name to rtype data, and that data without repeated records.
+
+    Records with any other owner name were not asked for and are ignored: a resolver can add them to a signed answer
+    without breaking it. The DNSSEC validator walks the same way, so its verdict covers exactly what is returned here.
+    """
+    aliases, data, seen, pending = [], [], {name}, [name]
+    while pending:
+        owner = pending.pop()
+        direct = [answer["data"] for answer in answers if answer["type"] == rtype and answer["name"] == owner]
+        data += [value for index, value in enumerate(direct) if value not in direct[:index]]
+        if direct:
+            continue  # a name with data of its own is not an alias
+        found = [answer["data"] for answer in answers if answer["type"] == "CNAME" and answer["name"] == owner]
+        for target in dict.fromkeys(found):
+            aliases.append({"owner": owner, "target": target})
+            if target not in seen:
+                seen.add(target)
+                pending.append(target)
+    return aliases, data
+
+
 def _validate_dnssec(domain: str, raw: dict[str, bytes], options: dict, budget: Budget, cancel) -> dict:
     """Validate the chain of trust and the collected responses; never raises for DNS failures."""
     def query(name: tuple, code: int) -> bytes:
         _check_cancel(cancel)
-        budget.take("dns")
         rtype = TYPE_NAMES[code]
         try:
+            budget.take("dns")
             return dns_query(options["resolver"], _dnssec.name_to_text(name).rstrip("."), rtype, cancel, dnssec=True)["raw"]
+        except SourceError as exc:
+            raise _dnssec.LookupFailed(_clean(str(exc))) from exc
         except OSError as exc:
-            raise SourceError(f"DNSSEC {rtype} query failed: {exc}") from exc
+            raise _dnssec.LookupFailed(_clean(f"DNSSEC {rtype} query failed: {exc}")) from exc
 
-    try:
-        return _dnssec.validate_domain(domain, raw, query, TYPE_CODES, options.get("trust_anchors", _dnssec.ROOT_TRUST_ANCHORS))
-    except SourceError as exc:
-        return {"status": "indeterminate", "reason": _clean(str(exc)), "chain": [], "rrsets": {}}
+    return _dnssec.validate_domain(domain, raw, query, TYPE_CODES, options.get("trust_anchors", _dnssec.ROOT_TRUST_ANCHORS),
+                                   checkpoint=lambda: _check_cancel(cancel))
+
+
+def _require_answer(response: dict) -> None:
+    """Only NOERROR and NXDOMAIN say what exists. Any other response code is a failure, not an empty answer."""
+    if response["rcode"] not in (0, 3):
+        name = _RCODE_NAMES.get(response["rcode"], f"RCODE {response['rcode']}")
+        raise SourceError(f"The resolver answered with {name}.")
+
+
+def _lookup(resolver: str, name: str, rtype: str, budget: Budget, cancel) -> tuple[list, bool]:
+    """Return the data that name leads to, and whether the answer was read completely."""
+    budget.take("dns")
+    response = dns_query(resolver, name, rtype, cancel)
+    _require_answer(response)
+    return _follow_answers(response["answers"], name, rtype)[1], not response["capped"]
+
+
+def _bound_records(records: dict[str, list]) -> dict[str, list]:
+    """Cut the largest record lists, so that a seed with huge record sets still fits in one stored observation."""
+    sizes = {label: [len(json.dumps(item, ensure_ascii=False).encode("utf-8")) + 1 for item in items]
+             for label, items in records.items()}
+    left, bounded = MAX_RECORD_BYTES, dict(records)
+    for index, label in enumerate(sorted(records, key=lambda key: (sum(sizes[key]), key))):
+        share, used, count = left // (len(records) - index), 0, 0
+        while count < len(sizes[label]) and used + sizes[label][count] <= share:
+            used += sizes[label][count]
+            count += 1
+        left -= used
+        bounded[label] = records[label][:count]
+    return bounded
 
 
 def _collect_dns_domain(state: _Collection, domain: str, options: dict, budget: Budget, cancel) -> list[str]:
@@ -680,39 +898,49 @@ def _collect_dns_domain(state: _Collection, domain: str, options: dict, budget: 
     records: dict[str, list] = {}
     raw: dict[str, bytes] = {}
     rcodes = {}
-    for rtype in ("A", "AAAA", "NS", "MX", "TXT", "CAA", "SOA"):
+    unanswered: list[str] = []  # failed queries: nothing is known about these record types in this run
+    capped: list[str] = []
+    settled: list[str] = []  # names in the answers whose CNAME, or lack of one, this run saw
+    for label in ("A", "AAAA", "NS", "MX", "TXT", "CAA", "SOA", "DMARC"):
+        name, rtype = (f"_dmarc.{domain}", "TXT") if label == "DMARC" else (domain, label)
         try:
             budget.take("dns")
-            response = dns_query(resolver, domain, rtype, cancel, dnssec=validate)
+            response = dns_query(resolver, name, rtype, cancel, dnssec=validate)
+            if validate:
+                raw[label] = response["raw"]
+            _require_answer(response)
         except (SourceError, OSError) as exc:
-            state.fail("dns", f"{domain} {rtype}", exc)
+            state.fail("dns", f"{name} {rtype}", exc)
+            unanswered.append(label)
             continue
-        if validate:
-            raw[rtype] = response["raw"]
+        aliases, data = _follow_answers(response["answers"], name, rtype)
+        records[label] = sorted(data, key=lambda item: json.dumps(item, sort_keys=True))
+        if response["capped"]:
+            capped.append(label)
+        if label == "DMARC":
+            continue
         rcodes[rtype] = response["rcode"]
-        records[rtype] = sorted((a["data"] for a in response["answers"] if a["type"] == rtype),
-                                key=lambda item: json.dumps(item, sort_keys=True))
-        for answer in response["answers"]:
-            if answer["type"] == "CNAME":
-                records.setdefault("CNAME", [])
-                if {"owner": answer["name"], "target": answer["data"]} not in records["CNAME"]:
-                    records["CNAME"].append({"owner": answer["name"], "target": answer["data"]})
-    try:
-        budget.take("dns")
-        dmarc = dns_query(resolver, f"_dmarc.{domain}", "TXT", cancel, dnssec=validate)
-        records["DMARC"] = sorted(a["data"] for a in dmarc["answers"] if a["type"] == "TXT")
-        if validate:
-            raw["DMARC"] = dmarc["raw"]
-    except (SourceError, OSError) as exc:
-        state.fail("dns", f"_dmarc.{domain} TXT", exc)
+        for alias in aliases:
+            if alias not in records.setdefault("CNAME", []):
+                records["CNAME"].append(alias)
+        reached = {domain, *(alias["target"] for alias in aliases)}
+        settled += [alias["owner"] for alias in aliases] + [answer["name"] for answer in response["answers"]
+                                                            if answer["type"] == rtype and answer["name"] in reached]
+        if not response["capped"]:
+            settled.append(domain)
     if not records:
         return []
-    payload = {"resolver": resolver, "records": records, "rcodes": rcodes}
+    stored = _bound_records(records)
+    payload = {"resolver": resolver, "records": stored, "rcodes": rcodes}
+    if unanswered:
+        payload["unanswered"] = unanswered
+    if (truncated := sorted(set(capped) | {label for label in records if len(stored[label]) < len(records[label])})):
+        payload["truncated"] = truncated
     if validate:
-        payload["dnssec"] = _validate_dnssec(domain, raw, options, budget, cancel)
-        if payload["dnssec"]["status"] == "bogus":
-            state.fail("dnssec", domain, SourceError(f"DNSSEC validation failed: {payload['dnssec'].get('reason') or 'bogus RRset'}"))
-    state.observe("domain", domain, "dns", payload)
+        validation = payload["dnssec"] = _validate_dnssec(domain, raw, options, budget, cancel)
+        if validation["status"] == "bogus":
+            state.fail("dnssec", domain, SourceError(f"DNSSEC validation failed: {validation['reason']}"))
+    state.observe("domain", domain, "dns", payload, covered=False)
     me = ("domain", domain)
     for item in records.get("CNAME", []):
         owner, target = _host(item["owner"]), _host(item["target"])
@@ -733,11 +961,23 @@ def _collect_dns_domain(state: _Collection, domain: str, options: dict, budget: 
     for value in records.get("MX", []):
         if isinstance(value, dict) and (target := _host(value["exchange"])):
             state.link(me, "mail_exchanger", ("domain", target), "dns")
+    all_includes = True
     for value in records.get("TXT", []):
         if isinstance(value, str) and value.lower().startswith("v=spf1"):
-            for include in re.findall(r"(?:^|\s)(?:include|redirect)[:=]([^\s]+)", value, re.IGNORECASE)[:20]:
+            includes = _SPF_TARGET.findall(value)
+            all_includes = all_includes and len(includes) <= 20 and not value.endswith("[truncated]")
+            for include in includes[:20]:
                 if (target := _host(include)):
                     state.link(me, "spf_includes", ("domain", target), "dns")
+    # A relation can end only when every record type behind it was answered and read completely.
+    complete = set(records) - set(capped)
+    relations = [relation for relation, needed in (("resolves_to", {"A", "AAAA"}), ("nameserver", {"NS"}),
+                                                   ("mail_exchanger", {"MX"}), ("spf_includes", {"TXT"}))
+                 if needed <= complete and (all_includes or relation != "spf_includes")]
+    state.cover("domain", domain, "dns", "out", relations)
+    for name in dict.fromkeys(settled):  # a name has one CNAME at most, so seeing it, or other data, settles the old one
+        if (owner := _host(name)):
+            state.cover("domain", owner, "dns", "out", ["alias_of"])
     return addresses[:MAX_IPS]
 
 
@@ -746,13 +986,28 @@ def _reverse_name(address: str) -> tuple[str, str]:
     if ip.version == 4:
         reversed_ip = ".".join(reversed(address.split(".")))
         return f"{reversed_ip}.in-addr.arpa", f"{reversed_ip}.origin.asn.cymru.com"
-    nibbles = ".".join(reversed(ip.exploded.replace(":", "")))
+    nibbles = ".".join(reversed(ip.packed.hex()))
     return f"{nibbles}.ip6.arpa", f"{nibbles}.origin6.asn.cymru.com"
 
 
-def _txt(resolver: str, name: str, budget: Budget, cancel) -> list[str]:
-    budget.take("dns")
-    return [a["data"] for a in dns_query(resolver, name, "TXT", cancel)["answers"] if a["type"] == "TXT"]
+def _cymru_origins(texts: list[str]) -> tuple[list[dict], bool]:
+    """Routed prefixes with their origin AS numbers in a fixed order, and whether every row was read completely."""
+    origins: dict[str, dict] = {}
+    complete = True
+    for text in sorted(texts):
+        fields = [part.strip() for part in text.split("|")]
+        if len(fields) < 5 or not fields[1]:
+            complete = False
+            continue
+        network = _network(fields[1])
+        row = origins.setdefault(str(network), {"network": network, "asns": set(), "country": _clean(fields[2], 8),
+                                                "registry": _clean(fields[3], 20), "allocated": _clean(fields[4], 20)})
+        row["asns"].update(int(number) for number in fields[0].split() if re.fullmatch(r"[0-9]{1,10}", number))
+    rows = sorted(origins.values(), key=lambda row: (row["network"].version, row["network"]))
+    complete = complete and len(rows) <= 8 and all(len(row["asns"]) <= 8 for row in rows)
+    return [{"asns": [f"AS{number}" for number in sorted(row["asns"])[:8]], "prefix": str(row["network"]),
+             "country": row["country"], "registry": row["registry"], "allocated": row["allocated"]}
+            for row in rows[:8]], complete
 
 
 def _collect_ip(state: _Collection, address: str, options: dict, budget: Budget, cancel) -> list[str]:
@@ -762,96 +1017,80 @@ def _collect_ip(state: _Collection, address: str, options: dict, budget: Budget,
     me = ("ip", address)
     asns: list[str] = []
     if "dns" in options["sources"]:
-        try:
-            budget.take("dns")
-            names = sorted({a["data"] for a in dns_query(resolver, ptr_name, "PTR", cancel)["answers"] if a["type"] == "PTR"})
-            state.observe("ip", address, "dns", {"ptr": names})
+        with state.source("dns", f"PTR {address}"):
+            found, complete = _lookup(resolver, ptr_name, "PTR", budget, cancel)
+            names = sorted(found)
+            state.observe("ip", address, "dns", {"ptr": names}, covered=complete and len(names) <= 10)
             for name in names[:10]:
                 if (target := _host(name)):
                     state.link(me, "reverse_dns", ("domain", target), "dns")
-        except (SourceError, OSError) as exc:
-            state.fail("dns", f"PTR {address}", exc)
     if "cymru" in options["sources"]:
-        try:
-            rows = []
-            for text in _txt(resolver, cymru_name, budget, cancel)[:8]:
-                fields = [part.strip() for part in text.split("|")]
-                if len(fields) >= 5 and fields[1]:
-                    rows.append({"asns": [f"AS{n}" for n in fields[0].split() if n.isdigit()][:8],
-                                 "prefix": str(ipaddress.ip_network(fields[1], strict=False)),
-                                 "country": _clean(fields[2], 8), "registry": _clean(fields[3], 20),
-                                 "allocated": _clean(fields[4], 20)})
-            state.observe("ip", address, "cymru", {"origins": rows})
+        with state.source("cymru", address):
+            texts, complete = _lookup(resolver, cymru_name, "TXT", budget, cancel)
+            rows, whole = _cymru_origins(texts)
+            complete = complete and whole
+            state.observe("ip", address, "cymru", {"origins": rows}, covered=complete)
             for row in rows:
                 prefix = ("prefix", row["prefix"])
                 state.link(me, "in_prefix", prefix, "cymru")
                 state.observe("prefix", row["prefix"], "cymru", {"origin_asns": row["asns"], "country": row["country"],
-                                                                 "registry": row["registry"], "allocated": row["allocated"]})
+                                                                 "registry": row["registry"], "allocated": row["allocated"]},
+                              covered=complete)
                 for asn in row["asns"]:
                     state.link(prefix, "originated_by", ("asn", asn), "cymru")
-                    if asn not in asns:
-                        asns.append(asn)
-        except (SourceError, OSError, ValueError) as exc:
-            state.fail("cymru", address, exc)
+            asns = list(dict.fromkeys(asn for row in rows for asn in row["asns"]))
     return asns
 
 
 def _collect_asn_name(state: _Collection, asn: str, options: dict, budget: Budget, cancel) -> None:
-    try:
-        rows = _txt(options["resolver"], f"{asn}.asn.cymru.com", budget, cancel)
+    with state.source("cymru", asn):
+        rows = sorted(_lookup(options["resolver"], f"{asn.lower()}.asn.cymru.com", "TXT", budget, cancel)[0])
         fields = [part.strip() for part in rows[0].split("|")] if rows else []
         if len(fields) >= 5:
             state.observe("asn", asn, "cymru", {"country": _clean(fields[1], 8), "registry": _clean(fields[2], 20),
                                                "allocated": _clean(fields[3], 20), "name": _clean(fields[4], 200)})
-    except (SourceError, OSError) as exc:
-        state.fail("cymru", asn, exc)
 
 
 def _collect_rdap(state: _Collection, kind: str, value: str, budget: Budget, cancel, opener=None) -> None:
     bootstrap = {"domain": "dns", "asn": "asn"}.get(kind) or ("ipv6" if ":" in value else "ipv4")
-    try:
+    with state.source("rdap", value):
         base, allowed = _rdap_base(bootstrap, value, budget, cancel, opener)
         path = {"domain": "domain/", "ip": "ip/", "asn": "autnum/"}[kind] + quote(value[2:] if kind == "asn" else value, safe="")
         data = https_json(base + path, allowed, budget, cancel, opener=opener)
-    except SourceError as exc:
-        state.fail("rdap", value, exc)
-        return
-    if data is None:
-        state.fail("rdap", value, SourceError("RDAP object not found (HTTP 404)."))
-        return
-    if not isinstance(data, dict):
-        state.fail("rdap", value, SourceError("RDAP response is not an object."))
-        return
-    summary = _rdap_summary(kind, data)
-    summary["server"] = urlsplit(base).hostname
-    state.observe(kind, value, "rdap", summary)
-    me = (kind, value)
-    for entity in summary["entities"]:
-        organization = _organization(entity.get("org") or entity.get("fn"))
-        if organization is None:
-            continue
-        roles = set(entity.get("roles", []))
-        if kind == "domain" and "registrar" in roles:
-            state.link(me, "registered_with", organization, "rdap")
-        elif kind == "domain" and "registrant" in roles:
-            state.link(me, "registrant", organization, "rdap")
-        elif kind == "ip" and roles & {"registrant", "administrative"}:
-            target = ("netblock", summary["cidrs"][0]) if summary.get("cidrs") else None
-            if target:
-                state.link(target, "allocated_to", organization, "rdap")
-            else:
-                state.link(me, "allocated_to", organization, "rdap")
-        elif kind == "asn" and roles & {"registrant", "administrative"}:
-            state.link(me, "operated_by", organization, "rdap")
-    if kind == "domain":
-        for nameserver in summary["nameservers"]:
+        if data is None:
+            raise SourceError("RDAP object not found (HTTP 404).")
+        if not isinstance(data, dict):
+            raise SourceError("RDAP response is not an object.")
+        summary = _rdap_summary(kind, data)
+        summary["server"] = urlsplit(base).hostname
+        cidrs, complete = _rdap_cidrs(data) if kind == "ip" else ([], True)
+        complete = complete and not _rdap_capped(data)
+        state.observe(kind, value, "rdap", summary, covered=complete)
+        me = holder = (kind, value)
+        if kind == "ip":  # a network that is not CIDR-aligned has several blocks; only one of them holds the address
+            blocks = [block for block in cidrs if ipaddress.ip_address(value) in ipaddress.ip_network(block)]
+            if blocks:
+                holder = ("netblock", blocks[0])
+                state.link(me, "in_netblock", holder, "rdap")
+                state.observe("netblock", blocks[0], "rdap", {"handle": summary["handle"], "name": summary.get("name"),
+                                                              "country": summary.get("country"), "server": summary["server"]},
+                              covered=complete)
+        for entity in summary["entities"]:
+            organization = _organization(entity.get("org") or entity.get("fn"))
+            if organization is None:
+                continue
+            roles = set(entity.get("roles", []))
+            if kind == "domain" and "registrar" in roles:
+                state.link(me, "registered_with", organization, "rdap")
+            elif kind == "domain" and "registrant" in roles:
+                state.link(me, "registrant", organization, "rdap")
+            elif kind == "ip" and roles & {"registrant", "administrative"}:
+                state.link(holder, "allocated_to", organization, "rdap")
+            elif kind == "asn" and roles & {"registrant", "administrative"}:
+                state.link(me, "operated_by", organization, "rdap")
+        for nameserver in summary.get("nameservers", []):
             if (target := _host(nameserver)):
                 state.link(me, "nameserver", ("domain", target), "rdap")
-    if kind == "ip" and summary.get("cidrs"):
-        block = summary["cidrs"][0]
-        state.link(me, "in_netblock", ("netblock", block), "rdap")
-        state.observe("netblock", block, "rdap", {"handle": summary["handle"], "name": summary.get("name"),
-                                                 "country": summary.get("country"), "server": summary["server"]})
 
 
 def _cert_id(serial: str, issuer: str) -> str:
@@ -863,76 +1102,79 @@ def _issuer_org(issuer: str) -> str | None:
     return match.group(1).strip('"') if match else None
 
 
+def _linked_names(names) -> list[str]:
+    """Domains that certificate names stand for in the graph; a wildcard name is linked to its base name."""
+    return sorted({name.removeprefix("*.") for name in names})[:MAX_CERT_NAMES]
+
+
 def _collect_ct(state: _Collection, domain: str, budget: Budget, cancel, opener=None) -> None:
-    try:
+    with state.source("ct", domain):
         rows = https_json(f"https://{CRTSH_HOST}/?q={quote(domain)}&output=json", {CRTSH_HOST}, budget, cancel,
                           max_bytes=MAX_CT_BYTES, timeout=CT_TIMEOUT, opener=opener)
-    except SourceError as exc:
-        state.fail("ct", domain, exc)
-        return
-    if not isinstance(rows, list):
-        state.fail("ct", domain, SourceError("crt.sh returned an unexpected structure."))
-        return
-    certificates: dict[str, dict] = {}
-    for row in sorted((r for r in rows if isinstance(r, dict)), key=lambda r: -int(r.get("id") or 0)):
-        serial, issuer = str(row.get("serial_number") or ""), str(row.get("issuer_name") or "")
-        if not re.fullmatch(r"[0-9a-fA-F]{1,80}", serial) or not issuer:
-            continue
-        key = _cert_id(serial, issuer)
-        names = {n.strip().lower().lstrip("*.") for n in str(row.get("name_value") or "").split("\n")} | \
-                {str(row.get("common_name") or "").strip().lower().lstrip("*.")}
-        entry = certificates.setdefault(key, {"crtsh_ids": [], "issuer": _clean(issuer, 300), "names": set(),
-                                              "not_before": _clean(row.get("not_before", ""), 40),
-                                              "not_after": _clean(row.get("not_after", ""), 40),
-                                              "serial": serial.lower()})
-        entry["crtsh_ids"].append(int(row.get("id") or 0))
-        entry["names"].update(n for n in names if n)
-        if len(certificates) >= MAX_CERTIFICATES:
-            break
-    related = 0
-    for key, entry in certificates.items():
-        names = sorted(entry.pop("names"))
-        entry["names"] = names[:MAX_CERT_NAMES]
-        entry["names_truncated"] = len(names) > MAX_CERT_NAMES
-        entry["crtsh_ids"] = sorted(entry["crtsh_ids"])[:4]
-        cert = ("certificate", key)
-        state.observe("certificate", key, "ct", entry, covered=False)
-        complete = True
-        for name in entry["names"]:
-            if related >= MAX_RELATED_NAMES:
-                complete = False  # a capped edge set cannot prove that a name was removed
-                break
-            if (target := _host(name)):
-                state.link(cert, "covers", ("domain", target), "ct")
-                related += 1
-        if complete:
-            state.cover("certificate", key, "ct", "out")
-        if (organization := _organization(_issuer_org(entry["issuer"]))):
-            state.link(cert, "issued_by", organization, "ct")
-    state.observe("domain", domain, "ct", {"certificates": len(certificates), "entries": len(rows),
-                                           "truncated": len(certificates) >= MAX_CERTIFICATES})
+        if not isinstance(rows, list):
+            raise SourceError("crt.sh returned an unexpected structure.")
+        certificates: dict[str, dict] = {}
+        truncated = False
+        for row in sorted((r for r in rows if isinstance(r, dict)), key=lambda r: -int(r.get("id") or 0)):
+            serial, issuer = str(row.get("serial_number") or ""), str(row.get("issuer_name") or "")
+            if not re.fullmatch(r"[0-9a-fA-F]{1,80}", serial) or not issuer:
+                continue
+            key = _cert_id(serial, issuer)
+            if key not in certificates and len(certificates) >= MAX_CERTIFICATES:
+                truncated = True  # go on: later rows can still belong to a certificate that is already listed
+                continue
+            names = [*str(row.get("name_value") or "").split("\n"), str(row.get("common_name") or "")]
+            entry = certificates.setdefault(key, {"crtsh_ids": [], "issuer": _clean(issuer, 300), "names": set(),
+                                                  "not_before": _clean(row.get("not_before", ""), 40),
+                                                  "not_after": _clean(row.get("not_after", ""), 40),
+                                                  "serial": serial.lower()})
+            entry["crtsh_ids"].append(int(row.get("id") or 0))
+            entry["names"].update(_clean(name.strip().lower(), 255) for name in names if name.strip())
+        related = 0
+        for key, entry in certificates.items():
+            names = entry["names"]
+            linked = _linked_names(names)
+            entry["names"] = sorted(name for name in names if name.removeprefix("*.") in linked)
+            entry["names_truncated"] = len(entry["names"]) < len(names)
+            entry["crtsh_ids"] = sorted(entry["crtsh_ids"])[:4]
+            cert = ("certificate", key)
+            state.observe("certificate", key, "ct", entry, covered=False)
+            complete = not entry["names_truncated"]
+            for name in linked:
+                if related >= MAX_RELATED_NAMES:
+                    complete = False  # a capped edge set cannot prove that a name was removed
+                    break
+                if (target := _host(name)):
+                    state.link(cert, "covers", ("domain", target), "ct")
+                    related += 1
+            if complete:
+                state.cover("certificate", key, "ct", "out")
+            if (organization := _organization(_issuer_org(entry["issuer"]))):
+                state.link(cert, "issued_by", organization, "ct")
+        state.observe("domain", domain, "ct", {"certificates": len(certificates), "entries": len(rows),
+                                               "truncated": truncated})
 
 
 def _collect_ripestat(state: _Collection, asn: str, budget: Budget, cancel, opener=None) -> None:
-    try:
-        data = https_json(f"https://{RIPESTAT_HOST}/data/announced-prefixes/data.json?resource={asn}"
-                          "&sourceapp=networkluki-cyberlab", {RIPESTAT_HOST}, budget, cancel, opener=opener)
-    except SourceError as exc:
-        state.fail("ripestat", asn, exc)
-        return
-    prefixes = []
-    for item in ((data or {}).get("data") or {}).get("prefixes") or []:
-        try:
-            prefixes.append(str(ipaddress.ip_network(item["prefix"], strict=False)))
-        except (KeyError, TypeError, ValueError):
-            continue
-    prefixes = sorted(set(prefixes))
-    state.observe("asn", asn, "ripestat", {"announced_prefixes": len(prefixes), "prefixes": prefixes[:MAX_PREFIXES],
-                                          "truncated": len(prefixes) > MAX_PREFIXES})
-    if len(prefixes) <= MAX_PREFIXES:  # a truncated list cannot prove that a prefix was withdrawn
-        state.cover("asn", asn, "ripestat", "in")
-    for prefix in prefixes[:MAX_PREFIXES]:
-        state.link(("prefix", prefix), "originated_by", ("asn", asn), "ripestat")
+    with state.source("ripestat", asn):
+        answer = https_json(f"https://{RIPESTAT_HOST}/data/announced-prefixes/data.json?resource={asn}"
+                            "&sourceapp=networkluki-cyberlab", {RIPESTAT_HOST}, budget, cancel, opener=opener)
+        data = answer.get("data") if isinstance(answer, dict) and answer.get("status") == "ok" else None
+        if not isinstance(data, dict) or not isinstance(data.get("prefixes"), list):
+            raise SourceError("RIPEstat did not return a list of prefixes.")  # an error page is not "no prefixes"
+        found, complete = set(), True
+        for item in data["prefixes"]:
+            try:
+                found.add(str(_network(item["prefix"])))
+            except (KeyError, TypeError, ValueError):
+                complete = False
+        prefixes = sorted(found)
+        state.observe("asn", asn, "ripestat", {"announced_prefixes": len(prefixes), "prefixes": prefixes[:MAX_PREFIXES],
+                                              "truncated": len(prefixes) > MAX_PREFIXES})
+        if complete and len(prefixes) <= MAX_PREFIXES:  # a truncated list cannot prove that a prefix was withdrawn
+            state.cover("asn", asn, "ripestat", "in")
+        for prefix in prefixes[:MAX_PREFIXES]:
+            state.link(("prefix", prefix), "originated_by", ("asn", asn), "ripestat")
 
 
 def _dn(parts) -> str:
@@ -947,30 +1189,39 @@ def _collect_tls(state: _Collection, address: str, server_name: str | None, canc
     context = ssl.create_default_context()
     if server_name is None:
         context.check_hostname = False  # no host name to check for a bare IP; the chain is still verified
-    try:
-        with socket.create_connection((address, 443), timeout=TLS_TIMEOUT) as raw:
-            with context.wrap_socket(raw, server_hostname=server_name) as tls:
+    deadline = time.monotonic() + TLS_TIMEOUT
+    with state.source("tls", f"{server_name or address}:443"):
+        try:
+            with _watchdog(cancel, deadline) as register, \
+                    _connect_tls(address, server_name, context, cancel, deadline, register) as tls:
                 certificate, der = tls.getpeercert(), tls.getpeercert(binary_form=True)
                 version = tls.version()
-    except (OSError, ssl.SSLError) as exc:
-        state.fail("tls", f"{server_name or address}:443", exc)
-        return
-    issuer = _dn(certificate.get("issuer"))
-    serial = str(certificate.get("serialNumber", ""))
-    key = _cert_id(serial, issuer)
-    names = sorted({value.lower().lstrip("*.") for kind, value in certificate.get("subjectAltName", ()) if kind == "DNS"})
-    payload = {"sha256": hashlib.sha256(der).hexdigest(), "subject": _dn(certificate.get("subject")), "issuer": issuer,
-               "serial": serial.lower(), "not_before": certificate.get("notBefore"), "not_after": certificate.get("notAfter"),
-               "names": names[:MAX_CERT_NAMES], "tls_version": version, "server_name": server_name, "address": address}
-    cert = ("certificate", key)
-    state.observe("certificate", key, "tls", payload)
-    # No coverage for ip -> presents: the presented certificate depends on the SNI name.
-    state.link(("ip", address), "presents", cert, "tls")
-    for name in names[:MAX_CERT_NAMES]:
-        if (target := _host(name)):
-            state.link(cert, "covers", ("domain", target), "tls")
-    if (organization := _organization(_issuer_org(issuer))):
-        state.link(cert, "issued_by", organization, "tls")
+        except (OSError, ValueError) as exc:
+            _check_cancel(cancel)
+            if time.monotonic() > deadline:
+                raise SourceError("The TLS handshake timed out.") from exc
+            raise
+        issuer = _dn(certificate.get("issuer"))
+        serial = str(certificate.get("serialNumber", ""))
+        key = _cert_id(serial, issuer)
+        names = {value.lower() for kind, value in certificate.get("subjectAltName", ()) if kind == "DNS"}
+        linked = _linked_names(names)
+        stored = sorted(name for name in names if name.removeprefix("*.") in linked)
+        cert = ("certificate", key)
+        # The certificate's record holds only what every server presents alike. What belongs to this connection goes to
+        # the run record; otherwise two addresses with one certificate would look like a change on every run.
+        state.observe("certificate", key, "tls", {
+            "sha256": hashlib.sha256(der).hexdigest(), "subject": _dn(certificate.get("subject")), "issuer": issuer,
+            "serial": serial.lower(), "not_before": certificate.get("notBefore"), "not_after": certificate.get("notAfter"),
+            "names": stored}, covered=len(stored) == len(names))
+        state.tls.append({"address": address, "server_name": server_name, "tls_version": version, "certificate": key})
+        # No coverage for ip -> presents: the presented certificate depends on the SNI name.
+        state.link(("ip", address), "presents", cert, "tls")
+        for name in linked:
+            if (target := _host(name)):
+                state.link(cert, "covers", ("domain", target), "tls")
+        if (organization := _organization(_issuer_org(issuer))):
+            state.link(cert, "issued_by", organization, "tls")
 
 
 def collect(seed: str, options: dict | None = None, cancel: threading.Event | None = None, *, opener=None) -> dict:
@@ -1022,6 +1273,8 @@ def collect(seed: str, options: dict | None = None, cancel: threading.Event | No
     seed_dns = next((o["payload"] for o in state.observations
                      if o["provenance"] == "dns" and o["kind"] == "domain" and o["value"] == value), {})
     summary = {"dnssec": {"domain": value, "status": seed_dns["dnssec"]["status"]}} if "dnssec" in seed_dns else {}
+    if state.tls:
+        summary["tls"] = state.tls
     return {"module": "intel", "seed": state.seed, "started_at": started, "finished_at": _now(), **summary,
             "sources": sorted(sources), "resolver": options["resolver"],
             "observations": state.observations, "edges": state.edges, "coverage": state.coverage,
@@ -1031,37 +1284,65 @@ def collect(seed: str, options: dict | None = None, cancel: threading.Event | No
             "limitations": ["Observations are claims by DNS, RDAP, CT and routing sources; they do not prove ownership "
                             "or control.",
                             "Related names from certificates and DNS are recorded but not collected recursively.",
-                            "With DNSSEC validation selected, the seed domain's own records are validated from the "
-                            "root trust anchor; CNAME targets in other zones, PTR names and related names are not.",
+                            "With DNSSEC validation selected, the seed domain's records are validated from the root "
+                            "trust anchor, including the CNAME targets they are reached through; PTR names and "
+                            "related names are not.",
                             "Organizations are matched by name; different organizations can share a name."]}
 
 
 def run_summary(collection: dict, graph_update: dict) -> dict:
     """The compact history record for a collection run; full observations live in the graph tables."""
     summary = {key: collection.get(key) for key in ("module", "seed", "started_at", "finished_at", "sources",
-                                                     "resolver", "dnssec", "stats", "errors", "limitations")
+                                                     "resolver", "dnssec", "tls", "stats", "errors", "limitations")
                if key in collection}
     summary["graph_update"] = graph_update
     return summary
 
 
-def collect_due(store, now: datetime | None = None, limit: int = 50, log=print) -> int:
-    """Collect every due, enabled watchlist item across projects; used by --intel-collect-due."""
-    now = now or datetime.now(timezone.utc)
+def collect_due(store, now: datetime | None = None, log=print) -> int:
+    """Collect every due, enabled watchlist item across projects; used by --intel-collect-due. Returns the failures.
+
+    Timers do not fire at exact intervals: the documented one adds up to 10 minutes at random. An item is therefore due
+    DUE_TOLERANCE early here. The next time counts from the start of this run, not from its end, so that the next timer
+    finds the item due again; after an early run it counts from the planned time, so that early runs do not add up.
+    """
+    started = now or datetime.now(timezone.utc)
+    due_before = (started + DUE_TOLERANCE).isoformat()
     failures = 0
-    for watch in store.list_intel_watches(due_before=now.isoformat())[:limit]:
+    attempted: set[int] = set()
+    while True:
+        try:  # read again for every item: the user can remove or pause items while a long run is going on
+            watch = next((item for item in store.list_intel_watches(due_before=due_before) if item["id"] not in attempted), None)
+        except Exception as exc:
+            log(f"Could not read the watchlist: {exc}")
+            return failures + 1
+        if watch is None:
+            return failures
+        attempted.add(watch["id"])
+        name = f"{watch['project']}: {watch['value']}"
         try:
             collection = collect(watch["value"], watch["options"])
             update = store.ingest_intel(watch["project"], collection)
             store.add_result(watch["project"], "intel", {**run_summary(collection, update), "watchlist_item": watch["id"]})
-            log(f"{watch['project']}: {watch['value']} collected; {update['changes']} change(s), "
-                f"{len(collection['errors'])} source error(s)")
+            errors = collection["errors"]
+            if errors and not collection["observations"]:
+                failures += 1
+                log(f"{name} failed: no source answered; {len(errors)} source error(s), first: {errors[0]['error']}")
+            else:
+                skipped = f", {len(update['skipped'])} value(s) not stored" if update["skipped"] else ""
+                log(f"{name} collected; {update['changes']} change(s), {len(errors)} source error(s){skipped}")
         except Exception as exc:  # one failing seed must not stop the others
             failures += 1
-            log(f"{watch['project']}: {watch['value']} failed: {exc}")
-        finally:
-            store.update_intel_watch(watch["project"], watch["id"], ran_at=datetime.now(timezone.utc))
-    return failures
+            log(f"{name} failed: {exc}")
+        try:
+            planned = max(datetime.fromisoformat(watch["next_run_at"]), started)
+            store.update_intel_watch(watch["project"], watch["id"], ran_at=datetime.now(timezone.utc),
+                                     next_run_at=planned + timedelta(minutes=watch["interval_minutes"]))
+        except ValueError:
+            log(f"{name} was removed from the watchlist during the run")
+        except Exception as exc:
+            failures += 1
+            log(f"{name}: could not update the schedule: {exc}")
 
 
 # --------------------------------------------------------------------------- analysis
@@ -1304,6 +1585,46 @@ def relationship_brief(project: str, graph: dict, shared: list[dict], changes: l
     return text
 
 
+def keep_unanswered(before: dict, payload: dict) -> tuple[dict, list[str]]:
+    """Fill the record types that a DNS run got no answer for from the previous snapshot; return the filled types too.
+
+    A failed query says nothing about the records, so it must not look as if they were removed. Types that the previous
+    snapshot does not know either stay listed as unanswered.
+    """
+    known = [label for label in payload["unanswered"] if label in before.get("records", {})
+             and before.get("rcodes", {}).get(label, 0) in (0, 3)]
+    if not known:
+        return payload, []
+    merged = {key: value for key, value in payload.items() if key not in ("unanswered", "truncated")}
+    for section in ("records", "rcodes"):
+        # Any answer for the seed itself shows its CNAMEs; with none, they are unknown as well.
+        labels = known + (["CNAME"] if section == "records" and not payload["rcodes"] else [])
+        kept = {label: before[section][label] for label in labels if label in before.get(section, {})}
+        merged[section] = {**payload[section], **kept}
+    for key, labels in (("unanswered", [label for label in payload["unanswered"] if label not in known]),
+                        ("truncated", sorted({*payload.get("truncated", []), *(set(before.get("truncated", [])) & set(known))}))):
+        if labels:
+            merged[key] = labels
+    if payload.get("dnssec", {}).get("rrsets") and before.get("dnssec", {}).get("rrsets"):
+        merged["dnssec"] = _keep_verdicts(before["dnssec"], payload["dnssec"], known)
+    return merged, known
+
+
+def _keep_verdicts(before: dict, current: dict, labels: list[str]) -> dict:
+    """The DNSSEC verdict of a run, with the previous verdict for the record types that it kept."""
+    rrsets = {label: item for label, item in current["rrsets"].items() if label not in labels}
+    rrsets.update((label, before["rrsets"][label]) for label in labels if label in before["rrsets"])
+    statuses = {item["status"] for item in rrsets.values()}
+    status = next((s for s in ("bogus", "indeterminate", "insecure", "secure") if s in statuses), current["status"])
+    reasons = [f"{label}: {item['reason']}" for label, item in sorted(rrsets.items())
+               if item["status"] == status and "reason" in item]
+    reason = reasons[0] if reasons else (current if current["status"] == status else before).get("reason")
+    chain = before.get("chain", []) if all(link in before.get("chain", []) for link in current["chain"]) else current["chain"]
+    merged = {**current, "status": status, "chain": chain, "rrsets": rrsets}
+    merged.pop("reason", None)
+    return {**merged, "reason": reason} if reason else merged
+
+
 def diff_payloads(before: object, after: object, limit: int = 50) -> dict:
     """Path-level difference between two JSON payloads, bounded for storage."""
     def flatten(value, prefix="", out=None):
@@ -1330,4 +1651,4 @@ def diff_payloads(before: object, after: object, limit: int = 50) -> dict:
     return {"added": [_clean(k + ("" if new[k] is None else f" = {new[k]}"), 300) for k in added[:limit]],
             "removed": [_clean(k + ("" if old[k] is None else f" = {old[k]}"), 300) for k in removed[:limit]],
             "changed": [_clean(f"{k}: {old[k]} -> {new[k]}", 300) for k in changed[:limit]],
-            "truncated": max(len(added), len(removed), len(changed)) > limit}
+            "truncated": max(len(added), len(removed), len(changed)) > limit or max(len(old), len(new)) >= 4000}

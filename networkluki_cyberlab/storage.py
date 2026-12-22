@@ -512,12 +512,24 @@ class Store:
         return int(entity_id)
 
     @staticmethod
+    def _intel_payload(payload: dict) -> str:
+        canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        if len(canonical.encode("utf-8")) > MAX_INTEL_PAYLOAD_BYTES:
+            raise ValueError("An intelligence observation exceeds 256 KiB")
+        return canonical
+
+    @staticmethod
     def _intel_change(connection, project: str, now: str, entity_id: int, provenance: str, change: dict) -> None:
         connection.execute("INSERT INTO intel_changes(project, detected_at, entity_id, provenance, change) VALUES (?, ?, ?, ?, ?)",
                            (project, now, entity_id, provenance, json.dumps(change, ensure_ascii=False, sort_keys=True)))
 
     def ingest_intel(self, project: str, collection: dict) -> dict:
-        """Merge one validated collection into the graph and record what changed since the last run."""
+        """Merge one validated collection into the graph and record what changed since the last run.
+
+        A value from a source that cannot be stored is skipped and listed in "skipped", so that one source cannot
+        discard what the others found. An unknown kind, relation or source name rejects the whole collection.
+        A coverage item with "relations" ends only those relations.
+        """
         project = _task_text(project, "Project", 100)
         if not isinstance(collection, dict):
             raise ValueError("Collection must be an object")
@@ -528,7 +540,14 @@ class Store:
             raise ValueError("Collection structure is invalid or exceeds limits")
         now = datetime.now(timezone.utc).isoformat()
         summary = {"run_at": now, "snapshots_new": 0, "snapshots_unchanged": 0, "edges_new": 0,
-                   "edges_restored": 0, "edges_ended": 0, "changes": 0}
+                   "edges_restored": 0, "edges_ended": 0, "changes": 0, "skipped": []}
+        unsure: set[tuple] = set()  # (kind, value, source) of entities with a relation that was skipped
+
+        def skip(source: str, subject: object, error: Exception) -> None:
+            if len(summary["skipped"]) < 100:
+                summary["skipped"].append({"source": source, "subject": _intel._clean(subject, 120),
+                                           "error": _intel._clean(error)})
+
         connection = self._connect()
         try:
             with connection:
@@ -537,39 +556,52 @@ class Store:
                 seed_id = self._intel_entity(connection, project, seed.get("kind"), seed.get("value"), now, cache)
                 for observation in observations:
                     provenance = observation.get("provenance")
-                    if provenance not in _intel.PROVENANCES or not isinstance(observation.get("payload"), dict):
+                    if provenance not in _intel.PROVENANCES or not isinstance(observation.get("payload"), dict) \
+                            or observation.get("kind") not in _intel.ENTITY_KINDS:
                         raise ValueError("Invalid intelligence observation")
-                    entity_id = self._intel_entity(connection, project, observation.get("kind"),
-                                                   observation.get("value"), now, cache)
-                    canonical = json.dumps(observation["payload"], ensure_ascii=False, sort_keys=True,
-                                           separators=(",", ":"), allow_nan=False)
-                    if len(canonical.encode("utf-8")) > MAX_INTEL_PAYLOAD_BYTES:
-                        raise ValueError("An intelligence observation exceeds 256 KiB")
+                    payload, kept = observation["payload"], []
+                    try:
+                        canonical = self._intel_payload(payload)
+                        entity_id = self._intel_entity(connection, project, observation["kind"],
+                                                       observation.get("value"), now, cache)
+                        previous = connection.execute(
+                            "SELECT id, digest, payload FROM intel_snapshots WHERE entity_id = ? AND provenance = ? "
+                            "ORDER BY id DESC LIMIT 1", (entity_id, provenance)).fetchone()
+                        if previous is not None and payload.get("unanswered"):
+                            payload, kept = _intel.keep_unanswered(json.loads(previous["payload"]), payload)
+                            canonical = self._intel_payload(payload)
+                    except (TypeError, ValueError) as exc:
+                        skip(provenance, observation.get("value"), exc)
+                        continue
                     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-                    previous = connection.execute(
-                        "SELECT id, digest, payload FROM intel_snapshots WHERE entity_id = ? AND provenance = ? "
-                        "ORDER BY id DESC LIMIT 1", (entity_id, provenance)).fetchone()
                     if previous is not None and previous["digest"] == digest:
-                        connection.execute("UPDATE intel_snapshots SET confirmed_at = ? WHERE id = ?", (now, previous["id"]))
+                        if not kept:  # a value that was kept from the last snapshot has not been confirmed
+                            connection.execute("UPDATE intel_snapshots SET confirmed_at = ? WHERE id = ?", (now, previous["id"]))
                         summary["snapshots_unchanged"] += 1
                         continue
                     connection.execute(
                         "INSERT INTO intel_snapshots(project, entity_id, provenance, collected_at, confirmed_at, digest, payload) "
                         "VALUES (?, ?, ?, ?, ?, ?, ?)", (project, entity_id, provenance, now, now, digest, canonical))
                     summary["snapshots_new"] += 1
-                    if previous is not None:
-                        change = {"type": "observation_changed",
-                                  **_intel.diff_payloads(json.loads(previous["payload"]), observation["payload"])}
+                    difference = _intel.diff_payloads(json.loads(previous["payload"]), payload) if previous is not None else {}
+                    if any(difference.values()):  # a list in another order has no difference to report
+                        change = {"type": "observation_changed", **difference, **({"kept": kept} if kept else {})}
                         self._intel_change(connection, project, now, entity_id, provenance, change)
                         summary["changes"] += 1
                 for edge in edges:
                     relation, provenance = edge.get("relation"), edge.get("provenance")
                     source, target = edge.get("source"), edge.get("target")
                     if relation not in _intel.RELATIONS or provenance not in _intel.PROVENANCES \
-                            or not isinstance(source, list) or not isinstance(target, list) or len(source) != 2 or len(target) != 2:
+                            or not isinstance(source, list) or not isinstance(target, list) or len(source) != 2 or len(target) != 2 \
+                            or source[0] not in _intel.ENTITY_KINDS or target[0] not in _intel.ENTITY_KINDS:
                         raise ValueError("Invalid intelligence relation")
-                    source_id = self._intel_entity(connection, project, source[0], source[1], now, cache)
-                    target_id = self._intel_entity(connection, project, target[0], target[1], now, cache)
+                    try:
+                        source_id = self._intel_entity(connection, project, source[0], source[1], now, cache)
+                        target_id = self._intel_entity(connection, project, target[0], target[1], now, cache)
+                    except ValueError as exc:
+                        skip(provenance, f"{relation}: {source[1]} -> {target[1]}", exc)
+                        unsure.update({(source[0], str(source[1]), provenance), (target[0], str(target[1]), provenance)})
+                        continue
                     row = connection.execute(
                         "SELECT id, ended_at FROM intel_edges WHERE project = ? AND source_id = ? AND target_id = ? "
                         "AND relation = ? AND provenance = ?", (project, source_id, target_id, relation, provenance)).fetchone()
@@ -592,10 +624,18 @@ class Store:
                         self._intel_change(connection, project, now, source_id, provenance, {"type": "relation_added", **detail})
                         summary["changes"] += 1
                 for item in coverage:
+                    relations = item.get("relations") if isinstance(item, dict) else None
                     if not isinstance(item, dict) or item.get("provenance") not in _intel.PROVENANCES \
-                            or item.get("direction") not in ("out", "in"):
+                            or item.get("direction") not in ("out", "in") or item.get("kind") not in _intel.ENTITY_KINDS \
+                            or relations is not None and not (isinstance(relations, list) and all(r in _intel.RELATIONS for r in relations)):
                         raise ValueError("Invalid intelligence coverage")
-                    entity_id = self._intel_entity(connection, project, item.get("kind"), item.get("value"), now, cache)
+                    if (item["kind"], str(item.get("value")), item["provenance"]) in unsure:
+                        continue  # the relation that was skipped may be one that is already stored
+                    try:
+                        entity_id = self._intel_entity(connection, project, item["kind"], item.get("value"), now, cache)
+                    except ValueError as exc:
+                        skip(item["provenance"], item.get("value"), exc)
+                        continue
                     column, other = ("source_id", "target_id") if item["direction"] == "out" else ("target_id", "source_id")
                     stale = connection.execute(
                         f"SELECT e.id, e.relation, e.source_id, o.kind, o.value FROM intel_edges e "
@@ -603,6 +643,8 @@ class Store:
                         "AND e.provenance = ? AND e.ended_at IS NULL AND e.last_seen < ?",
                         (project, entity_id, item["provenance"], now)).fetchall()
                     for edge in stale:
+                        if relations is not None and edge["relation"] not in relations:
+                            continue
                         connection.execute("UPDATE intel_edges SET ended_at = ? WHERE id = ?", (now, edge["id"]))
                         self._intel_change(connection, project, now, entity_id, item["provenance"],
                                            {"type": "relation_ended", "relation": edge["relation"],
@@ -616,7 +658,7 @@ class Store:
                 stats = collection.get("stats") if isinstance(collection.get("stats"), dict) else {}
                 connection.execute("INSERT INTO intel_runs(project, seed_kind, seed_value, run_at, stats, errors) VALUES (?, ?, ?, ?, ?, ?)",
                                    (project, seed["kind"], seed["value"], now, json.dumps({**stats, **summary}),
-                                    json.dumps(errors[:100], ensure_ascii=False)))
+                                    json.dumps((errors + summary["skipped"])[:100], ensure_ascii=False)))
                 summary["seed_entity_id"] = seed_id
                 return summary
         finally:
@@ -808,7 +850,8 @@ class Store:
             connection.close()
 
     def update_intel_watch(self, project: str, watch_id: int, *, enabled: bool | None = None,
-                           ran_at: datetime | None = None, remove: bool = False) -> None:
+                           ran_at: datetime | None = None, next_run_at: datetime | None = None, remove: bool = False) -> None:
+        """Change one entry. After a run, the next one is due an interval after ran_at unless next_run_at is given."""
         project = _task_text(project, "Project", 100)
         watch_id = _positive_id(watch_id, "Watch ID")
         connection = self._connect()
@@ -824,9 +867,9 @@ class Store:
                 if enabled is not None:
                     connection.execute("UPDATE intel_watchlist SET enabled = ? WHERE id = ?", (1 if enabled else 0, watch_id))
                 if ran_at is not None:
+                    due = next_run_at or ran_at + timedelta(minutes=row["interval_minutes"])
                     connection.execute("UPDATE intel_watchlist SET last_run_at = ?, next_run_at = ? WHERE id = ?",
-                                       (ran_at.isoformat(), (ran_at + timedelta(minutes=row["interval_minutes"])).isoformat(),
-                                        watch_id))
+                                       (ran_at.isoformat(), due.isoformat(), watch_id))
         finally:
             connection.close()
 
