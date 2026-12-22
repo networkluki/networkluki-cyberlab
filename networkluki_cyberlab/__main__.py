@@ -167,14 +167,19 @@ def main() -> int:
     if args.smoke_test is not None:
         return smoke_test(args.smoke_test)
     if args.intel_collect_due:
+        import sqlite3
         from .intel import collect_due
         from .storage import Store
         try:
             store = Store()
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, sqlite3.Error) as exc:
             print(f"Could not open the CyberLab data directory: {exc}", file=sys.stderr)
             return 1
-        failures = collect_due(store, log=lambda line: print(line, flush=True))
+        try:
+            failures = collect_due(store, log=lambda line: print(line, flush=True))
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            print(f"Infrastructure-intel collection stopped: {exc}", file=sys.stderr)
+            return 1
         return 1 if failures else 0
     if args.collect_snapshot is not None:
         from .operations import collect_system_snapshot

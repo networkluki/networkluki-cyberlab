@@ -1308,7 +1308,7 @@ class MainWindow(QMainWindow):
         if not path:
             return
         try:
-            self.store.export_text_report(report, Path(path))
+            self.store.export_text_report(report, Path(path), protected_sources=self.store.source_paths(project))
         except Exception as exc:
             LOGGER.exception("Could not export case report")
             show_message(self, "Export failed", str(exc))
@@ -1768,7 +1768,8 @@ class MainWindow(QMainWindow):
         try:
             render = intel.graph_to_json if as_json else intel.graph_to_graphml
             self.store.export_text_report(render(project, graph, scope, positions), Path(path),
-                                          max_bytes=MAX_GRAPH_EXPORT_BYTES)
+                                          max_bytes=MAX_GRAPH_EXPORT_BYTES,
+                                          protected_sources=self.store.source_paths(project))
         except Exception as exc:
             LOGGER.exception("Could not export graph")
             show_message(self, "Export failed", str(exc))

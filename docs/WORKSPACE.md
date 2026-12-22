@@ -8,6 +8,8 @@ This guide describes CyberLab 0.3.0. Releases up to 0.1.2 do not contain these w
 
 Choose a project label, enter a title, select Daily work, Server operations, or Development, and optionally enter a due date as `YYYY-MM-DD`. Add the task explicitly, then mark it done or reopen it as work progresses. Due dates are calendar dates; overdue counts use the computer's local date.
 
+A project label pasted with no-break spaces or invisible characters means the project with ordinary spaces, on every page. A project that 0.3.0 or earlier already saved under exactly such a label keeps it, and its results stay available under that label.
+
 A project can contain at most **1,000 tasks**, including completed tasks. The table displays the latest 200. Tasks are local checklist records, without reminders, scheduled execution, or automatic system changes.
 
 In **History**, select a result and choose **Create review task** to record a follow-up item linked to that result in the same project. Creating or completing the task does not verify a finding or perform remediation.
@@ -82,7 +84,7 @@ The default endpoint is `http://127.0.0.1:11434`. Only literal loopback HTTP add
 4. Confirm that you reviewed the text and disabled Ollama cloud features, then choose **Generate explanation**. Editing the endpoint, model, question, or evidence clears confirmation.
 5. Treat the answer as an unverified draft and check its factual claims and references against the original evidence. Prompts and model output never execute commands or make changes.
 
-Questions are limited to **2,000 characters** and evidence to **24,000 UTF-8 bytes**. Requests have a **60-second overall limit**, a **3-second connection limit**, **64 KiB** of response-header budget, and a **1 MiB** response-body limit. Responses must be complete JSON with at most **64,000 answer characters**. A cold or large model may exceed these limits. Listing models accepts at most 128 entries.
+Questions are limited to **2,000 characters** and evidence to **24,000 UTF-8 bytes**. Requests have a **60-second overall limit**, a **3-second connection limit**, **64 KiB** of response-header budget, and a **1 MiB** response-body limit. Responses must be complete JSON with at most **64,000 answer characters**. An answer is limited to **512 output tokens**: a longer one is cut off, starts with an "Incomplete answer" notice and lists the cut in its limitations. A reasoning model can use the whole limit before it answers, which is reported as an error. CyberLab does not set or check the model's context size, so Ollama may drop part of a long input; choose a smaller excerpt if the answer seems to ignore evidence. A cold or large model may exceed these limits. Listing models accepts at most 128 entries.
 
 Successful AI results save the exact `input_evidence`, `question`, `response`, model, endpoint, and evidence SHA-256 in the local database **without encryption**. The hash identifies submitted evidence text, not its accuracy. Sending sanitized evidence does not remove an unsanitized original result from History. The model can still be wrong or influenced by malicious source text; the system prompt is guidance, not a proof against prompt injection. **A real model has not been tested for this preview; AI protocol and error handling were exercised with fixtures.**
 
