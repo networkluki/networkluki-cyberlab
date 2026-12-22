@@ -3,6 +3,9 @@
 Every signed record comes from the BIND fixture (tests/fixtures/record_dnssec_fixture.py); no test has a key. An attacker
 between CyberLab and its resolver can rename owners, drop or repeat records and add unsigned ones. None of that may give
 "secure", or a clean "insecure" where the genuine answer is signed.
+
+A hostile zone owner can also sign. WorkLimitTests and the tests of larger record sets stand in for that with a verifier
+that accepts the signature GOOD.
 """
 
 import base64
@@ -105,6 +108,34 @@ def collect(domain: str, overrides: dict[str, bytes] | None = None, sources=("dn
 
 def targets(result: dict, relation: str) -> list[str]:
     return sorted(edge["target"][1] for edge in result["edges"] if edge["relation"] == relation)
+
+
+GOOD = b"good"
+
+
+def accept_good():
+    """Accept the signature GOOD for every key and algorithm, beside the real signatures of the fixture."""
+    def accepting(verify):
+        return lambda key, signature, data, algorithm: signature == GOOD or verify(key, signature, data, algorithm)
+    return mock.patch.dict(dnssec.VERIFIERS, {algorithm: accepting(verify) for algorithm, verify in dnssec.VERIFIERS.items()})
+
+
+def key_of(zone: str) -> "dnssec.DNSKEY":
+    keys = [dnssec.parse_dnskey(rr.rdata) for rr in answer_of(f"{zone}|DNSKEY") if rr.rtype == dnssec.T_DNSKEY]
+    return next(key for key in keys if key.usable)
+
+
+def signature(owner: str, rtype: str, zone: str, key, *, tag=None, labels=None, signed=GOOD) -> "dnssec.RR":
+    header = struct.pack(">HBBIIIH", CODES[rtype], key.algorithm, dnssec._label_count(name_of(owner)) if labels is None else labels,
+                         300, NOW + 86400, NOW - 86400, key.tag if tag is None else tag)
+    return dnssec.RR(name_of(owner), CODES["RRSIG"], 300, header + dnssec.name_wire(name_of(zone)) + signed)
+
+
+def nsec(owner: str, following: str, *types: str) -> "dnssec.RR":
+    bits = bytearray(7)
+    for code in (CODES["RRSIG"], CODES["NSEC"], *(CODES[rtype] for rtype in types)):
+        bits[code // 8] |= 0x80 >> (code % 8)
+    return dnssec.RR(name_of(owner), CODES["NSEC"], 300, dnssec.name_wire(name_of(following)) + bytes([0, len(bits)]) + bytes(bits))
 
 
 def denied(domain: str, authority: list, types=(*TYPES, "DS")) -> dict[str, bytes]:
@@ -381,6 +412,271 @@ class CollectedDataTests(unittest.TestCase):
         self.assertEqual(payload["records"]["A"], ["8.8.4.4"])  # kept for analysis, as for every bogus answer
         self.assertEqual(result["dnssec"]["status"], "bogus")
         self.assertIn("CNAME target web.corp.test", next(e["error"] for e in result["errors"] if e["source"] == "dnssec"))
+
+
+class IncompleteAnswerTests(unittest.TestCase):
+    """A verdict of "secure" never stands beside records that were not read completely."""
+
+    LABELS = (*TYPES, "DMARC")
+
+    def attack(self, domain, change, labels=LABELS, **options):
+        """Collect with change(records of the genuine answer) as the answer for each label."""
+        overrides = {}
+        for label in labels:
+            key = f"_dmarc.{domain}|TXT" if label == "DMARC" else f"{domain}|{label}"
+            rcode = dnssec.parse_message(RESPONSES[key])["rcode"]
+            overrides |= changed(key, change(answer_of(key), label), authority_of(key), rcode)
+        return collect(domain, overrides, **options)
+
+    @staticmethod
+    def foreign(count, label="TXT"):
+        """Unsigned records that nobody asked for: as short as possible, or of the type that was asked for."""
+        return [{"A": address("x"), "AAAA": address("x", "2001:4860:4860::8844")}.get(label, text("x", "-"))] * count
+
+    def test_unsigned_records_in_front_hide_nothing(self):
+        for domain in ("corp.test", "www.corp.test", "deep.corp.test", "sdele.test"):
+            genuine = collect(domain)
+            self.assertEqual(genuine[1]["dnssec"]["status"], "secure")
+            for title, change in (("in front", lambda records, label: self.foreign(100, label) + records),
+                                  ("between", lambda records, label: records[:1] + self.foreign(100, label) + records[1:])):
+                with self.subTest(domain, position=title):
+                    result, payload = self.attack(domain, change)
+                    self.assertEqual(payload, genuine[1])
+                    self.assertEqual((result["edges"], result["errors"]), (genuine[0]["edges"], genuine[0]["errors"]))
+
+    def test_repeated_genuine_records_hide_nothing(self):
+        for domain in ("corp.test", "www.corp.test", "deep.corp.test"):
+            with self.subTest(domain):
+                payload = self.attack(domain, lambda records, label: records[:1] * 100 + records)[1]
+                self.assertEqual(payload, collect(domain)[1])
+
+    def test_repeated_genuine_record_does_not_hide_the_rest_of_its_set(self):
+        policy = [text("corp.test", value) for value in ("v=spf1 -all", "token")]
+        sign = signature("corp.test", "TXT", "corp.test", key_of("corp.test"))
+        with accept_good():
+            payload = collect("corp.test", changed("corp.test|TXT", policy[:1] * 100 + policy[1:] + [sign]))[1]
+        self.assertEqual((payload["records"]["TXT"], payload["dnssec"]["rrsets"]["TXT"]["status"]),
+                         (["token", "v=spf1 -all"], "secure"))
+
+    def test_answer_beyond_the_limit_is_never_secure(self):
+        for domain in ("corp.test", "www.corp.test"):
+            for title, change in (("behind", lambda records, label: records + self.foreign(501)),
+                                  ("in front", lambda records, label: self.foreign(501) + records)):
+                for label in self.LABELS:
+                    with self.subTest(domain, position=title, label=label):
+                        result, payload = self.attack(domain, change, labels=[label])
+                        verdict = payload["dnssec"]
+                        self.assertEqual((verdict["status"], verdict["rrsets"][label]["status"]), ("indeterminate",) * 2)
+                        self.assertEqual(result["dnssec"]["status"], verdict["status"])
+                        self.assertEqual(payload["truncated"], [label])
+
+    def test_more_records_than_are_read_are_never_secure(self):
+        cases = {"alias and address": ("www.corp.test", {}, "A"),
+                 "large set": ("corp.test", changed("corp.test|TXT", [text("corp.test", f"token-{index}") for index in range(3)]
+                                                    + [signature("corp.test", "TXT", "corp.test", key_of("corp.test"))]), "TXT"),
+                 "large DMARC set": ("corp.test", changed("_dmarc.corp.test|TXT", [
+                     text("_dmarc.corp.test", f"token-{index}") for index in range(3)]
+                     + [signature("_dmarc.corp.test", "TXT", "corp.test", key_of("corp.test"))]), "DMARC")}
+        for title, (domain, overrides, label) in cases.items():
+            with self.subTest(title), accept_good():
+                complete = collect(domain, overrides)[1]
+                self.assertEqual((complete["dnssec"]["status"], "truncated" in complete), ("secure", False))
+                with mock.patch.object(intel, "MAX_DNS_ANSWERS", 1):
+                    result, payload = collect(domain, overrides)
+                verdict = payload["dnssec"]
+                self.assertEqual(payload["truncated"], [label])
+                self.assertEqual(verdict["rrsets"][label],
+                                 {"status": "indeterminate", "reason": "the answer was not read completely"})
+                self.assertEqual({key: item for key, item in verdict["rrsets"].items() if key != label},
+                                 {key: item for key, item in complete["dnssec"]["rrsets"].items() if key != label})
+                self.assertEqual((verdict["status"], verdict["reason"]),
+                                 ("indeterminate", f"{label}: the answer was not read completely"))
+                self.assertEqual(result["dnssec"], {"domain": domain, "status": "indeterminate"})
+                self.assertEqual(result["errors"], [])
+
+    def test_unreadable_record_of_a_signed_set_is_not_ignored(self):
+        broken = dnssec.RR(name_of("corp.test"), CODES["A"], 300, b"\x01\x02\x03")
+        sign = signature("corp.test", "A", "corp.test", key_of("corp.test"))
+        with accept_good():
+            payload = collect("corp.test", changed("corp.test|A", [address("corp.test"), broken, sign]))[1]
+        self.assertEqual((payload["records"]["A"], payload["truncated"]), (["8.8.4.4"], ["A"]))
+        self.assertEqual(payload["dnssec"]["rrsets"]["A"]["status"], "indeterminate")
+
+    def test_incomplete_answers_keep_every_other_verdict(self):
+        for domain, label, status in (("tampered.test", "A", "bogus"), ("dele.test", "DMARC", "insecure"),
+                                      ("cdn.corp.test", "A", "insecure"), ("secure.test", "A", "indeterminate")):
+            with self.subTest(domain):
+                responses = {rtype: RESPONSES[f"{domain}|{rtype}"] for rtype in TYPES}
+                responses["DMARC"] = RESPONSES[f"_dmarc.{domain}|TXT"]
+                query = lambda name, code: RESPONSES[f"{dnssec.name_to_text(name).rstrip('.')}|{intel.TYPE_NAMES[code]}"]
+                verdict = dnssec.validate_domain(domain, responses, query, intel.TYPE_CODES, ANCHORS, NOW, incomplete=[label])
+                self.assertEqual((verdict["status"], verdict["rrsets"][label]["status"]), (status, status))
+
+    def test_foreign_records_are_harmless_without_validation(self):
+        genuine = collect("corp.test", sources=("dns",))[1]
+        self.assertEqual(self.attack("corp.test", lambda records, label: self.foreign(100, label) + records,
+                                     sources=("dns",))[1], genuine)
+
+
+class WorkLimitTests(unittest.TestCase):
+    """The owner of an investigated zone chooses its keys and signatures, but not how much work they cause.
+
+    The tests count key tags, hashes and signature checks, not seconds.
+    """
+
+    ZONE, HOPS, JUNK_KEYS = "evil.test", 3, 10
+
+    def setUp(self):
+        self.key = dnssec.parse_dnskey(struct.pack(">HBB", 257, 3, 13) + b"zone key")
+        junk = [struct.pack(">HBB", 256, 3, 13) + bytes([index]) * 40 for index in range(self.JUNK_KEYS)]
+        self.taken = {dnssec.key_tag(rdata) for rdata in junk} | {self.key.tag}
+        digest = struct.pack(">HBB", self.key.tag, 13, 2) + dnssec.ds_digest(name_of(self.ZONE), self.key.rdata, 2)
+        zone = name_of(self.ZONE)
+        self.responses = {
+            **changed(f"{self.ZONE}|DS", [dnssec.RR(zone, CODES["DS"], 300, digest),
+                                          signature(self.ZONE, "DS", "test", key_of("test"))]),
+            **changed(f"{self.ZONE}|DNSKEY", [dnssec.RR(zone, CODES["DNSKEY"], 300, rdata) for rdata in junk + [self.key.rdata]]
+                      + [self.sign(self.ZONE, "DNSKEY")])}
+        patcher = accept_good()
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def sign(self, owner, rtype, **options):
+        return signature(owner, rtype, self.ZONE, self.key, **options)
+
+    def junk(self, owner, rtype, count, **options):
+        """Signatures whose key tags fit none of the keys."""
+        tags = [tag for tag in range(1, count + 100) if tag not in self.taken][:count]
+        return [self.sign(owner, rtype, tag=tag, signed=b"junk", **options) for tag in tags]
+
+    def not_delegated(self, *names):
+        """The zone's own names: each DS query gets a signed NSEC without NS and DS."""
+        for name in names:
+            self.responses |= changed(f"{name}|DS", authority=[nsec(name, f"a.{name}"), self.sign(name, "NSEC")])
+
+    def alias_chain(self, junk):
+        """A name that three wildcard CNAMEs lead to an address, with junk signatures on each of the denial records."""
+        names = [f"x.w{index}.{self.ZONE}" for index in range(self.HOPS)] + [f"end.{self.ZONE}"]
+        answer, authority = [], []
+        for index, (owner, target) in enumerate(zip(names, names[1:])):
+            wildcard = f"*.w{index}.{self.ZONE}"
+            answer += [alias(owner, target), self.sign(owner, "CNAME", labels=3)]
+            authority += [nsec(wildcard, f"zz.w{index}.{self.ZONE}", "CNAME"), *self.junk(wildcard, "NSEC", junk),
+                          self.sign(wildcard, "NSEC")]
+        self.not_delegated(*names, *(name.partition(".")[2] for name in names[:-1]))
+        return names[0], changed(f"{names[0]}|A", answer + [address(names[-1]), self.sign(names[-1], "A")], authority)
+
+    def verdict(self, domain, overrides, label="A"):
+        return collect(domain, {**self.responses, **overrides})[1]["dnssec"]["rrsets"][label]
+
+    def test_each_key_tag_is_computed_once(self):
+        domain, answer = self.alias_chain(junk=20)
+        with mock.patch.object(dnssec, "key_tag", wraps=dnssec.key_tag) as computed:
+            self.assertEqual(self.verdict(domain, answer)["status"], "secure")
+        keys = [call.args[0] for call in computed.call_args_list]
+        self.assertGreater(len(keys), self.JUNK_KEYS)
+        self.assertEqual(len(keys), len(set(keys)))
+
+    def test_denial_records_of_a_response_are_verified_once(self):
+        domain, answer = self.alias_chain(junk=0)
+        checked = []
+        genuine = dnssec.VERIFIERS[13]
+        with mock.patch.dict(dnssec.VERIFIERS, {13: lambda *args: checked.append(args[2]) or genuine(*args)}):
+            self.assertEqual(self.verdict(domain, answer)["status"], "secure")
+        self.assertGreater(len(checked), 2 * self.HOPS)
+        self.assertEqual(len(checked), len(set(checked)))
+
+    def test_every_examined_signature_is_a_checkpoint(self):
+        name, junk = f"www.{self.ZONE}", 30
+        self.not_delegated(name)
+        self.responses |= changed(f"{name}|A", [address(name), *self.junk(name, "A", junk), self.sign(name, "A")])
+        query = lambda asked, code: {**RESPONSES, **self.responses}[f"{dnssec.name_to_text(asked).rstrip('.')}|{intel.TYPE_NAMES[code]}"]
+
+        def validate(checkpoint):
+            return dnssec.validate_domain(name, {"A": self.responses[f"{name}|A"]}, query, intel.TYPE_CODES, ANCHORS, NOW, checkpoint)
+        steps = []
+        self.assertEqual(validate(lambda: steps.append(1))["status"], "secure")
+        self.assertGreater(len(steps), junk)
+
+        def cancel():
+            steps.append(1)
+            if len(steps) == limit:
+                raise RuntimeError("Operation cancelled")
+        limit = len(steps) - 10  # among the signatures that fit no key
+        steps.clear()
+        with self.assertRaisesRegex(RuntimeError, "Operation cancelled"):
+            validate(cancel)
+        self.assertEqual(len(steps), limit)
+
+    def test_signatures_per_record_set_are_limited(self):
+        """With one signature too many a set is indeterminate, wherever it is used, although the first signature is valid."""
+        name, limit = f"www.{self.ZONE}", 32
+        self.not_delegated(name, f"end.{self.ZONE}")
+
+        def signed(owner, rtype, count):
+            return [self.sign(owner, rtype), *self.junk(owner, rtype, count - 1)]
+        cut = nsec(name, f"zz.{self.ZONE}", "NS")
+        cases = {
+            "answer": lambda count: changed(f"{name}|A", [address(name), *signed(name, "A", count)]),
+            "alias": lambda count: changed(f"{name}|A", [
+                alias(name, f"end.{self.ZONE}"), *signed(name, "CNAME", count), address(f"end.{self.ZONE}"),
+                self.sign(f"end.{self.ZONE}", "A")]),
+            "denial": lambda count: changed(f"{name}|A", authority=[nsec(name, f"zz.{self.ZONE}"), *signed(name, "NSEC", count)]),
+            "unsigned delegation": lambda count: {**changed(f"{name}|DS", authority=[cut, *signed(name, "NSEC", count)]),
+                                                  **changed(f"{name}|A", [address(name)])},
+        }
+        for title, build in cases.items():
+            for count in (limit, limit + 1):
+                with self.subTest(title, signatures=count):
+                    verdict = collect(name, {**self.responses, **build(count)})[1]["dnssec"]
+                    expected = "indeterminate" if count > limit else "insecure" if title == "unsigned delegation" else "secure"
+                    self.assertEqual(verdict["status"], expected, verdict)
+                    self.assertEqual("signatures for one RRset" in verdict.get("reason", ""), count > limit)
+
+    def test_rollover_with_several_signers_is_secure(self):
+        """Three signers that each roll a key and the algorithm: twelve signatures, and the last one is the valid one."""
+        name, ed448 = f"www.{self.ZONE}", dnssec.DNSKEY(256, 3, 16, b"", b"")
+        self.not_delegated(name)
+        signatures = [signature(name, "A", self.ZONE, ed448, tag=tag) for tag in range(6)] + self.junk(name, "A", 5)
+        self.assertEqual(self.verdict(name, changed(f"{name}|A", [address(name), *signatures, self.sign(name, "A")])),
+                         {"status": "secure"})
+
+    def test_repeated_signature_counts_once(self):
+        name = f"www.{self.ZONE}"
+        self.not_delegated(name)
+        records = [address(name)] + [self.sign(name, "A")] * 100
+        self.assertEqual(self.verdict(name, changed(f"{name}|A", records)), {"status": "secure"})
+
+    def test_nsec3_name_is_hashed_once(self):
+        name = name_of(".".join(["a"] * 40) + ".z.test")
+        hashed = lambda value: dnssec.nsec3_hash(value, b"", 0)
+        record = lambda owner, following: {"owner_hash": owner, "next_hash": following, "algorithm": 1, "opt_out": False,
+                                           "iterations": 0, "salt": b"", "types": {46}}
+        fillers = [record(bytes([0, index]) + bytes(18), bytes([0, index]) + bytes(17) + b"\x01") for index in range(100)]
+        proof = [record(hashed(name_of("z.test")), hashed(name_of("z.test"))[:-1] + b"\xff"), record(b"", b"\xff" * 21)]
+        with mock.patch.object(dnssec, "_nsec_records", return_value=([], fillers + proof, [])), \
+                mock.patch.object(dnssec, "nsec3_hash", wraps=dnssec.nsec3_hash) as computed:
+            self.assertEqual(dnssec.denial(name, CODES["A"], name_of("z.test"), [], [], NOW, dnssec.Budget())["kind"], "nxdomain")
+        names = [call.args[0] for call in computed.call_args_list]
+        self.assertEqual(len(names), len(set(names)))
+
+    def test_reasons_stay_short(self):
+        name = f"www.{self.ZONE}"
+        self.not_delegated(name)
+        long_name = ".".join(["\x01" * 60] * 4)
+        junk = [signature(name, "A", f"{chr(97 + index)}.{long_name}"[:240], self.key, signed=b"junk") for index in range(20)]
+        aliases = [f"{chr(97 + index) * 60}.{self.ZONE}" for index in range(12)]
+        self.not_delegated(*aliases)
+        chain = [rr for owner, target in zip([name, *aliases], aliases)
+                 for rr in (alias(owner, target), self.sign(owner, "CNAME"))]
+        for title, answer, key, status in (
+                ("reason", [address(name), *junk], "reason", "bogus"),
+                ("detail", chain + [address(aliases[-1]), self.sign(aliases[-1], "A")], "detail", "secure")):
+            with self.subTest(title):
+                item = self.verdict(name, changed(f"{name}|A", answer))
+                self.assertEqual(item["status"], status)
+                self.assertLess(len(item[key]), 600)
+                self.assertTrue(item[key].endswith(" [truncated]"))
 
 
 class DroppedCheckTests(unittest.TestCase):

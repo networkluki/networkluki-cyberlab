@@ -57,7 +57,8 @@ MAX_HTTP_BYTES = 2 * 1024 * 1024
 MAX_CT_BYTES = 16 * 1024 * 1024
 MAX_REDIRECTS = 3
 MAX_DNS_QUERIES = 120
-MAX_DNS_ANSWERS = 100
+MAX_DNS_RECORDS = _dnssec.MAX_RECORDS  # looked at per answer, by the collector and by the validator
+MAX_DNS_ANSWERS = 100  # read per answer, of those that the queried name leads to
 MAX_RECORD_BYTES = 160 * 1024
 MAX_HTTP_REQUESTS = 40
 MAX_IPS = 16
@@ -220,14 +221,13 @@ def _read_name(message: bytes, offset: int) -> tuple[str, int]:
     return ".".join(labels), (end if end is not None else offset)
 
 
-def _read_exact_name(message: bytes, offset: int) -> tuple[str, int]:
-    """Like _read_name, with dots and unprintable bytes inside a label escaped. Answers are matched to the queried name
-    by this text, so the single label "www.example" must not read as the two labels "www" and "example"."""
+def _read_labels(message: bytes, offset: int) -> tuple[tuple, int]:
+    """Like _read_name, but returns the labels. Answers are matched to the queried name by them, so the single label
+    "www.example" must not read as the two labels "www" and "example"."""
     try:
-        labels, end = _dnssec._read_name(message, offset)
+        return _dnssec._read_name(message, offset)
     except ValueError as exc:
         raise SourceError(f"{exc}.") from exc
-    return _dnssec.name_to_text(labels), end
 
 
 def _rdata(message: bytes, rtype: int, start: int, size: int):
@@ -239,7 +239,7 @@ def _rdata(message: bytes, rtype: int, start: int, size: int):
     if rtype == 28 and size == 16:
         return str(ipaddress.IPv6Address(data))
     if rtype == 5:
-        return _read_exact_name(message, start)[0]
+        return _dnssec.name_to_text(_read_labels(message, start)[0])  # the text form that owner names have in the answers
     if rtype in (2, 12):
         return _read_name(message, start)[0]
     if rtype == 15 and size >= 3:
@@ -285,19 +285,32 @@ def _parse_answers(message: bytes, query_id: int, name: str, rtype: int, tcp: bo
     if question != name.lower() or qtype != rtype or qclass != 1:
         raise SourceError("DNS response question does not match the query.")
     truncated = bool(flags & 0x0200)
-    answers = []
+    found: dict[tuple, dict[tuple, tuple]] = defaultdict(dict)  # owner -> records that can be part of the answer, each once
     # What is left of a truncated UDP answer can end inside a record; the caller asks again over TCP.
-    for _ in range(min(ancount, MAX_DNS_ANSWERS) if tcp or not truncated else 0):
-        owner, offset = _read_exact_name(message, offset)
+    for _ in range(min(ancount, MAX_DNS_RECORDS) if tcp or not truncated else 0):
+        owner, offset = _read_labels(message, offset)
         if offset + 10 > len(message):
             raise SourceError("Truncated DNS record.")
         answer_type, answer_class, ttl, size = struct.unpack(">HHIH", message[offset:offset + 10])
         offset += 10
-        value = _rdata(message, answer_type, offset, size) if answer_class == 1 else None
+        if offset + size > len(message):
+            raise SourceError("Truncated DNS record data.")
+        if answer_class == 1 and answer_type in (rtype, TYPE_CODES["CNAME"]):
+            found[owner].setdefault((answer_type, message[offset:offset + size]), (ttl, offset))
         offset += size
-        if value is not None and answer_type in TYPE_NAMES:
-            answers.append({"name": owner, "type": TYPE_NAMES[answer_type], "ttl": ttl, "data": value})
-    return {"rcode": flags & 0x000F, "truncated": truncated, "capped": truncated or ancount > MAX_DNS_ANSWERS,
+    # Only records that the queried name leads to count toward the limit. Others can be added to a signed answer
+    # without breaking it, and must not displace the ones that were asked for.
+    answers, owners, complete = [], [_dnssec.name_from_text(name)], not truncated and ancount <= MAX_DNS_RECORDS
+    for owner in owners:  # grows with every alias
+        for (answer_type, data), (ttl, start) in found.pop(owner, {}).items():
+            value = _rdata(message, answer_type, start, len(data)) if len(answers) < MAX_DNS_ANSWERS else None
+            if value is None:
+                complete = False
+                continue
+            answers.append({"name": _dnssec.name_to_text(owner), "type": TYPE_NAMES[answer_type], "ttl": ttl, "data": value})
+            if answer_type == TYPE_CODES["CNAME"]:
+                owners.append(_read_labels(message, start)[0])
+    return {"rcode": flags & 0x000F, "truncated": truncated, "capped": not complete,
             "authenticated_data": bool(flags & 0x0020), "answers": answers}
 
 
@@ -305,7 +318,8 @@ def dns_query(resolver: str, name: str, rtype: str, cancel: threading.Event | No
               timeout: float = DNS_TIMEOUT, *, dnssec: bool = False) -> dict:
     """One RD query over UDP (EDNS0, 1232 bytes), repeated once at half the timeout, with TCP fallback on truncation.
 
-    "capped" in the result means that the answer has more records than were read.
+    "answers" holds the records of the asked type, and the CNAMEs, that name leads to. "capped" means that the answer
+    has more records than were read, so some of them can be missing.
     With dnssec=True the query sets DO (return RRSIG/NSEC data) and CD (do not let the resolver
     discard data it considers bogus), and the raw response is returned for CyberLab's own validation.
     """
@@ -345,17 +359,24 @@ def dns_query(resolver: str, name: str, rtype: str, cancel: threading.Event | No
         if dnssec:
             result["raw"] = message
         return result
-    with socket.create_connection((resolver, DNS_PORT), timeout=max(0.5, deadline - time.monotonic())) as tcp:
+    wait = max(0.5, deadline - time.monotonic())  # for the connection, and then for each part of the answer
+    with _interruptible(lambda: socket.create_connection((resolver, DNS_PORT), wait), cancel, time.monotonic() + wait,
+                        lambda late: late.close()) as tcp:
         tcp.sendall(struct.pack(">H", len(packet)) + packet)
-        received = bytearray()
+        tcp.settimeout(0.25)
+        received, part_deadline = bytearray(), time.monotonic() + wait
         while len(received) < 2 or len(received) < 2 + struct.unpack(">H", received[:2])[0]:
             _check_cancel(cancel)
-            if time.monotonic() > deadline + DNS_TIMEOUT:
+            if time.monotonic() > min(part_deadline, deadline + DNS_TIMEOUT):
                 raise SourceError("DNS TCP query timed out.")
-            part = tcp.recv(65535)
+            try:
+                part = tcp.recv(65535)
+            except socket.timeout:
+                continue
             if not part:
                 raise SourceError("DNS TCP connection closed early.")
             received += part
+            part_deadline = time.monotonic() + wait
             if len(received) > 65537:
                 raise SourceError("DNS TCP response too large.")
     length = struct.unpack(">H", received[:2])[0]
@@ -711,15 +732,15 @@ def _rdap_events(data: dict) -> dict:
 
 
 def _rdap_cidrs(data: dict) -> tuple[list[str], bool]:
-    """The CIDR blocks of an RDAP network, and whether every entry could be read."""
+    """The CIDR blocks of an RDAP network in a fixed order, and whether every entry could be read."""
     items = data.get("cidr0_cidrs") or []
-    cidrs = []
+    networks = []
     for item in items[:1000]:
         try:
-            cidrs.append(str(_network(f"{item.get('v4prefix') or item.get('v6prefix')}/{int(item['length'])}")))
+            networks.append(_network(f"{item.get('v4prefix') or item.get('v6prefix')}/{int(item['length'])}"))
         except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
             continue
-    return cidrs, len(cidrs) == len(items)
+    return [str(network) for network in sorted(networks, key=lambda item: (item.version, item))], len(networks) == len(items)
 
 
 def _rdap_capped(data: dict) -> bool:
@@ -788,10 +809,15 @@ class _Collection:
                 exc = SourceError(f"The source returned unexpected data ({type(exc).__name__}: {exc}).")
             self.fail(name, subject, exc)
 
-    def cover(self, kind: str, value: str, provenance: str, direction: str, relations: list[str] | None = None) -> None:
-        """Declare that this run saw the complete current edge set for an entity and source, or only for some relations."""
+    def cover(self, kind: str, value: str, provenance: str, direction: str, relations: list[str] | None = None,
+              ip_version: int | None = None) -> None:
+        """Declare that this run saw the complete current edge set for an entity and source.
+
+        relations limits that to some relations, and ip_version to the addresses of one family at the other end.
+        """
         item = {"kind": kind, "value": value, "provenance": provenance, "direction": direction}
-        self.coverage.append(item if relations is None else {**item, "relations": relations})
+        self.coverage.append({**item, **({} if relations is None else {"relations": relations}),
+                              **({} if ip_version is None else {"ip_version": ip_version})})
 
     def observe(self, kind: str, value: str, provenance: str, payload: dict, *, covered: bool = True) -> None:
         self.entities.add((kind, value))
@@ -834,7 +860,8 @@ def _follow_answers(answers: list[dict], name: str, rtype: str) -> tuple[list[di
     """Return the CNAMEs that lead from name to rtype data, and that data without repeated records.
 
     Records with any other owner name were not asked for and are ignored: a resolver can add them to a signed answer
-    without breaking it. The DNSSEC validator walks the same way, so its verdict covers exactly what is returned here.
+    without breaking it. The DNSSEC validator walks the same way, so its verdict covers exactly what is returned here,
+    unless the answer was capped: the validator also judges records that were not read here.
     """
     aliases, data, seen, pending = [], [], {name}, [name]
     while pending:
@@ -852,8 +879,11 @@ def _follow_answers(answers: list[dict], name: str, rtype: str) -> tuple[list[di
     return aliases, data
 
 
-def _validate_dnssec(domain: str, raw: dict[str, bytes], options: dict, budget: Budget, cancel) -> dict:
-    """Validate the chain of trust and the collected responses; never raises for DNS failures."""
+def _validate_dnssec(domain: str, raw: dict[str, bytes], capped: list[str], options: dict, budget: Budget, cancel) -> dict:
+    """Validate the chain of trust and the collected responses; never raises for DNS failures.
+
+    No answer in capped is secure: what the collector did not read can be missing from the stored records.
+    """
     def query(name: tuple, code: int) -> bytes:
         _check_cancel(cancel)
         rtype = TYPE_NAMES[code]
@@ -866,7 +896,7 @@ def _validate_dnssec(domain: str, raw: dict[str, bytes], options: dict, budget: 
             raise _dnssec.LookupFailed(_clean(f"DNSSEC {rtype} query failed: {exc}")) from exc
 
     return _dnssec.validate_domain(domain, raw, query, TYPE_CODES, options.get("trust_anchors", _dnssec.ROOT_TRUST_ANCHORS),
-                                   checkpoint=lambda: _check_cancel(cancel))
+                                   checkpoint=lambda: _check_cancel(cancel), incomplete=capped)
 
 
 def _require_answer(response: dict) -> None:
@@ -924,9 +954,9 @@ def _collect_dns_domain(state: _Collection, domain: str, options: dict, budget: 
         records[label] = sorted(data, key=lambda item: json.dumps(item, sort_keys=True))
         if response["capped"]:
             capped.append(label)
+        rcodes[label] = response["rcode"]
         if label == "DMARC":
             continue
-        rcodes[rtype] = response["rcode"]
         for alias in aliases:
             if alias not in records.setdefault("CNAME", []):
                 records["CNAME"].append(alias)
@@ -937,6 +967,8 @@ def _collect_dns_domain(state: _Collection, domain: str, options: dict, budget: 
             settled.append(domain)
     if not records:
         return []
+    if "CNAME" in records:  # the queries can meet the aliases in another order on every run
+        records["CNAME"].sort(key=lambda alias: (alias["owner"], alias["target"]))
     stored = _bound_records(records)
     payload = {"resolver": resolver, "records": stored, "rcodes": rcodes}
     if unanswered:
@@ -944,7 +976,7 @@ def _collect_dns_domain(state: _Collection, domain: str, options: dict, budget: 
     if (truncated := sorted(set(capped) | {label for label in records if len(stored[label]) < len(records[label])})):
         payload["truncated"] = truncated
     if validate:
-        validation = payload["dnssec"] = _validate_dnssec(domain, raw, options, budget, cancel)
+        validation = payload["dnssec"] = _validate_dnssec(domain, raw, capped, options, budget, cancel)
         if validation["status"] == "bogus":
             state.fail("dnssec", domain, SourceError(f"DNSSEC validation failed: {validation['reason']}"))
     state.observe("domain", domain, "dns", payload, covered=False)
@@ -978,10 +1010,13 @@ def _collect_dns_domain(state: _Collection, domain: str, options: dict, budget: 
                     state.link(me, "spf_includes", ("domain", target), "dns")
     # A relation can end only when every record type behind it was answered and read completely.
     complete = set(records) - set(capped)
-    relations = [relation for relation, needed in (("resolves_to", {"A", "AAAA"}), ("nameserver", {"NS"}),
-                                                   ("mail_exchanger", {"MX"}), ("spf_includes", {"TXT"}))
-                 if needed <= complete and (all_includes or relation != "spf_includes")]
+    relations = [relation for relation, needed in (("nameserver", "NS"), ("mail_exchanger", "MX"), ("spf_includes", "TXT"))
+                 if needed in complete and (all_includes or relation != "spf_includes")]
     state.cover("domain", domain, "dns", "out", relations)
+    # Per address family: name servers that never answer AAAA must not keep every old IPv4 address current.
+    for label, version in (("A", 4), ("AAAA", 6)):
+        if label in complete:
+            state.cover("domain", domain, "dns", "out", ["resolves_to"], version)
     for name in dict.fromkeys(settled):  # a name has one CNAME at most, so seeing it, or other data, settles the old one
         if (owner := _host(name)):
             state.cover("domain", owner, "dns", "out", ["alias_of"])
@@ -1597,14 +1632,16 @@ def keep_unanswered(before: dict, payload: dict) -> tuple[dict, list[str]]:
     A failed query says nothing about the records, so it must not look as if they were removed. Types that the previous
     snapshot does not know either stay listed as unanswered.
     """
+    codes = before.get("rcodes", {})
+    # 0.3.0 did not store the response code of the DMARC query. Its empty list can be the result of a failed query.
     known = [label for label in payload["unanswered"] if label in before.get("records", {})
-             and before.get("rcodes", {}).get(label, 0) in (0, 3)]
+             and (codes[label] in (0, 3) if label in codes else before["records"][label])]
     if not known:
         return payload, []
     merged = {key: value for key, value in payload.items() if key not in ("unanswered", "truncated")}
     for section in ("records", "rcodes"):
         # Any answer for the seed itself shows its CNAMEs; with none, they are unknown as well.
-        labels = known + (["CNAME"] if section == "records" and not payload["rcodes"] else [])
+        labels = known + (["CNAME"] if section == "records" and not set(payload["rcodes"]) - {"DMARC"} else [])
         kept = {label: before[section][label] for label in labels if label in before.get(section, {})}
         merged[section] = {**payload[section], **kept}
     for key, labels in (("unanswered", [label for label in payload["unanswered"] if label not in known]),
@@ -1629,6 +1666,17 @@ def _keep_verdicts(before: dict, current: dict, labels: list[str]) -> dict:
     merged = {**current, "status": status, "chain": chain, "rrsets": rrsets}
     merged.pop("reason", None)
     return {**merged, "reason": reason} if reason else merged
+
+
+def snapshot_changes(before: dict, after: dict) -> dict:
+    """diff_payloads for two snapshots of one entity and source.
+
+    Snapshots from 0.3.0 lack the response code of the DMARC query. That it is stored now is not a change of the domain.
+    """
+    codes, code = before.get("rcodes"), (after.get("rcodes") or {}).get("DMARC")
+    if isinstance(codes, dict) and "DMARC" not in codes and "DMARC" in before.get("records", {}) and code is not None:
+        before = {**before, "rcodes": {**codes, "DMARC": code}}
+    return diff_payloads(before, after)
 
 
 def diff_payloads(before: object, after: object, limit: int = 50) -> dict:

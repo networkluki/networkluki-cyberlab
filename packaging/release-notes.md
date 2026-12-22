@@ -13,7 +13,7 @@ Saved results are never rewritten, so review these after upgrading:
 - **Disk images:** an old filesystem signature could hide every MBR partition, and a leftover GPT could be shown instead of the MBR in use. Analyze such images again.
 - **PDF metadata:** titles and dates could come from a bookmark or an attachment. The case report marks values saved by earlier versions.
 - **Infrastructure history:** relations could be shown as ended after a failed DNS query or a RIPEstat error. The next complete collection restores relations that still exist; the wrong end stays in the change history.
-- **DNSSEC:** a `secure` verdict could cover data that was not validated, and correct CNAME names were reported as `bogus`. Collect important seeds again.
+- **DNSSEC:** a `secure` verdict could cover data that was not validated or not read completely, and correct CNAME names were reported as `bogus`. Collect important seeds again.
 
 ### Corrected: Forensics lab
 
@@ -26,8 +26,8 @@ Saved results are never rewritten, so review these after upgrading:
 
 ### Corrected: Infrastructure intel
 
-- **DNSSEC:** a `secure` verdict covers only validated data. Aliases (CNAME, wildcard CNAME and DNAME) are followed and validated in the target's own zone, and a delegated `_dmarc` zone is judged with its own keys. Several rearranged answers that passed as secure are rejected. Records that were not asked for are ignored.
-- **History:** a query that fails, is refused or is cut off no longer ends relations. RDAP, live TLS, Team Cymru and certificate data no longer cause a false change on every run.
+- **DNSSEC:** a `secure` verdict covers only validated data that was read completely; an answer beyond the limits is `indeterminate`. Aliases (CNAME, wildcard CNAME and DNAME) are followed and validated in the target's own zone, and a delegated `_dmarc` zone is judged with its own keys. Several rearranged answers that passed as secure are rejected. Records that were not asked for are ignored and cannot hide the ones that were. A zone with oversized keys or many signatures no longer keeps validation busy for tens of seconds.
+- **History:** a query that fails, is refused or is cut off no longer ends relations. IPv4 and IPv6 addresses are judged separately, so an old address ends even if the other family is never answered. Aliases, RDAP, live TLS, Team Cymru and certificate data no longer cause a false change on every run.
 - **Reliability:** one malformed answer or oversized value no longer discards a run; values that could not be stored are counted and listed. Cancel and time limits work at every stage of a request.
 - **Scheduled collection:** `--intel-collect-due` reaches hourly items on every hourly timer run, has no limit of 50 items, and exits with status 1 when no source answered for an item.
 - **International names:** names with characters that IDNA versions encode differently, such as ß, are refused with an explanation instead of being investigated as another domain. Enter them in their `xn--` form.
@@ -46,7 +46,7 @@ Saved results are never rewritten, so review these after upgrading:
 
 ### Changed behavior
 
-- **One last change entry:** the first collection after the upgrade can record one change for certificates, RDAP objects, addresses with several routed prefixes and DNSSEC verdicts, because they are now stored in a fixed form.
+- **One last change entry:** the first collection after the upgrade can record one change for certificates, RDAP objects, aliases, addresses with several routed prefixes and DNSSEC verdicts, because they are now stored in a fixed form, and for a `_dmarc` query that fails, because 0.3.0 stored that as an empty answer.
 - **Overview:** the counters for network and file results count only what their captions name, so they can be lower than before.
 - **Colors:** placeholder text and graph lines have a higher contrast in both themes. All other colors are unchanged.
 - **Project names:** a name pasted with no-break spaces or invisible characters means the project with ordinary spaces. A project that already exists under exactly the pasted name keeps it.

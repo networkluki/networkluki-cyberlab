@@ -26,7 +26,7 @@ from networkluki_cyberlab.storage import Store
 from tests import test_dnssec, test_intel
 from tests.test_intel import CRTSH, RDAP_DOMAIN, RDAP_IP, ZONE, FakeDNS, encode, opener_for, record, standard_routes, txt
 
-IP = "93.184.216.34"
+IP, IPV6 = "93.184.216.34", "2606:4700:4700::1111"
 PTR = "34.216.184.93.in-addr.arpa"
 ORIGIN = "34.216.184.93.origin.asn.cymru.com"
 SEED_TYPES = ("A", "AAAA", "NS", "MX", "TXT", "CAA", "SOA")
@@ -268,6 +268,109 @@ class PartialDnsTests(ReliabilityTestCase):
             with self.subTest(bad), self.assertRaises(ValueError):
                 self.store.ingest_intel("Case", {**base, "coverage": [{**cover, "relations": bad}]})
 
+    def test_coverage_filter_for_an_address_family(self):
+        seed = {"kind": "domain", "value": "example.com"}
+        targets = {4: ["ip", IP], 6: ["ip", IPV6], None: ["domain", "a.net"]}
+        edges = [{"source": ["domain", "example.com"], "relation": "resolves_to" if version else "alias_of",
+                  "target": target, "provenance": "dns"} for version, target in targets.items()]
+        cover = {**seed, "provenance": "dns", "direction": "out"}
+        base = {"seed": seed, "observations": [], "edges": []}
+        for version, ended in ((4, {IP}), (6, {IPV6}), (None, {IP, IPV6, "a.net"})):
+            with self.subTest(version):
+                self.store.ingest_intel("Case", {**base, "edges": edges})
+                self.store.ingest_intel("Case", {**base, "coverage": [{**cover, "ip_version": version}]})
+                self.assertEqual({target for _, _, target in self.relations(active=False)}, ended)
+        for bad in (5, "4", [4]):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                self.store.ingest_intel("Case", {**base, "coverage": [{**cover, "ip_version": bad}]})
+
+    def test_addresses_end_per_family(self):
+        """Name servers that never answer AAAA (or A) must not keep every old address of the other family current."""
+        def address(value):
+            family, rtype = (socket.AF_INET6, "AAAA") if ":" in value else (socket.AF_INET, "A")
+            return {("example.com", rtype): [record("example.com", rtype, socket.inet_pton(family, value))]}
+
+        cases = {"AAAA": (["1.1.1.10", "1.1.1.11", "1.1.1.12"], "2606:4700:4700::1111"),
+                 "A": (["2606:4700:4700::10", "2606:4700:4700::11", "2606:4700:4700::12"], "1.1.1.1")}
+        for failing, (moves, other) in cases.items():
+            with self.subTest(failing=failing):
+                ingest = lambda zone, faults=None: self.store.ingest_intel(
+                    failing, self.collect(zone={**ZONE, **zone}, sources=["dns"], faults=faults))
+                addresses = lambda active: {
+                    names[edge["target"]] for edge in graph["edges"]
+                    if edge["relation"] == "resolves_to" and bool(edge["ended_at"]) != active}
+                ingest(address(moves[0]) | address(other))
+                for value in moves[1:]:
+                    ingest(address(value), rcode(SERVFAIL, ("example.com", failing)))
+                    graph = self.store.intel_export(failing)
+                    names = {node["id"]: node["value"] for node in graph["nodes"]}
+                    self.assertEqual(addresses(True), {value, other})  # nothing is known about the other family
+                self.assertEqual(addresses(False), set(moves[:-1]))
+
+    def test_moved_address_is_no_shared_address(self):
+        for first, second in (("1.1.1.10", "1.1.1.11"), ("1.1.1.12", "1.1.1.10")):
+            for domain, value in (("example.com", first), ("example.net", second)):
+                zone = {(domain, "A"): [record(domain, "A", socket.inet_aton(value))]}
+                self.run_once(seed=domain, zone=zone, sources=["dns"], faults=rcode(SERVFAIL, (domain, "AAAA")))
+        self.assertEqual(intel.pivots(self.store.intel_export("Case")), [])
+
+    def test_failed_dmarc_query_of_0_3_0_is_not_an_empty_answer(self):
+        """0.3.0 stored [] for a failed DMARC query, and no response code for any."""
+        failed = rcode(SERVFAIL, ("_dmarc.example.com", "TXT"))
+        without = {key: value for key, value in ZONE.items() if key[0] != "_dmarc.example.com"}
+
+        def upgraded(project, zone):
+            collection = self.collect(zone=zone, sources=["dns"])
+            payload = payload_of(collection, "domain", "dns")
+            payload["rcodes"].pop("DMARC", None)
+            self.store.ingest_intel(project, collection)
+
+        def run(project, **options):
+            update = self.store.ingest_intel(project, self.collect(sources=["dns"], **options))
+            entity = self.store.intel_entity(project, self.store.intel_find(project, "example.com"))
+            return update["changes"], entity["snapshots"]["dns"]["payload"]
+
+        with self.subTest("empty list, and the query fails"):
+            upgraded("Failed", without)
+            for changes in (1, 0):
+                found, payload = run("Failed", zone=without, faults=failed)
+                self.assertEqual((found, payload["unanswered"]), (changes, ["DMARC"]))
+                self.assertNotIn("DMARC", payload["records"])
+        with self.subTest("record, and the query fails"):
+            upgraded("Record", ZONE)
+            self.assertEqual(run("Record", faults=failed)[0], 0)
+            self.assertEqual(run("Record", faults=failed)[1]["records"]["DMARC"], ["v=DMARC1; p=reject"])
+        with self.subTest("no record, and the query is answered"):
+            upgraded("Absent", without)
+            self.assertEqual(run("Absent", zone=without)[0], 0)  # the new response code is not a change of the domain
+            changes, payload = run("Absent", zone=without, faults=failed)
+            self.assertEqual((changes, payload["records"]["DMARC"], "unanswered" in payload), (0, [], False))
+
+
+class OrderTests(ReliabilityTestCase):
+    """Finding 56: order is not content."""
+
+    def test_aliases_met_in_another_order(self):
+        """A resolver that alternates between two CNAMEs: every run sees both, but not in the same order."""
+        def zone(*targets):
+            return {("www.example.com", rtype): [record("www.example.com", "CNAME", encode(targets[index % 2]))]
+                    for index, rtype in enumerate(SEED_TYPES)}
+
+        first = self.run_once(seed="www.example.com", zone=zone("a.cdn-one.net", "b.cdn-two.net"), sources=["dns"])[0]
+        second, update = self.run_once(seed="www.example.com", zone=zone("b.cdn-two.net", "a.cdn-one.net"), sources=["dns"])
+        self.assertEqual(payload_of(second, "domain", "dns"), payload_of(first, "domain", "dns"))
+        self.assertEqual((update["snapshots_new"], update["changes"], update["edges_ended"]), (0, 0, 0))
+
+    def test_network_blocks_in_another_order(self):
+        blocks = [{"v4prefix": "93.184.216.0", "length": 24}, {"v4prefix": "93.184.214.0", "length": 23},
+                  {"v6prefix": "2606:2800::", "length": 32}, {"v4prefix": "93.184.128.0", "length": 18}]
+        for turn, order in enumerate((blocks, blocks[::-1], blocks[2:] + blocks[:2])):
+            routes = {**standard_routes(), ("rdap.rir.test", f"/ip/{IP}"): (200, {}, {**RDAP_IP, "cidr0_cidrs": order})}
+            collection, update = self.run_once(seed=IP, sources=["rdap"], routes=routes)
+            self.assertEqual(payload_of(collection, "ip", "rdap")["cidrs"],
+                             ["93.184.128.0/18", "93.184.214.0/23", "93.184.216.0/24", "2606:2800::/32"])
+            self.assertEqual(update["snapshots_new"] == 0, turn > 0)
+
 
 class DnsClientTests(ReliabilityTestCase):
     def query(self, faults, rtype="MX", timeout=intel.DNS_TIMEOUT):
@@ -286,6 +389,47 @@ class DnsClientTests(ReliabilityTestCase):
             with self.subTest(length):
                 result = self.query({("example.com", "MX"): cut(length)}, timeout=1.0)
                 self.assertEqual(result["answers"][0]["data"]["exchange"], "mx.mailhost.net")
+
+    def test_cancel_interrupts_a_query_over_tcp(self):
+        """The UDP answer is cut. The server accepts the TCP connection and stays silent, or nothing accepts it."""
+        cancel, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def wait(*_arguments, **_options):
+            cancel.set()
+            release.wait(5)
+            raise TimeoutError("timed out")
+
+        def silent(query, end, tcp):
+            return wait() if tcp else header(query, end, 0x8380, 0)
+        for title, connect in (("silent server", socket.create_connection), ("no connection", wait)):
+            cancel.clear()
+            with self.subTest(title), closing(FaultyDNS(ZONE, {("example.com", "MX"): silent})) as server, \
+                    mock.patch.object(intel, "DNS_PORT", server.port), \
+                    mock.patch.object(intel.socket, "create_connection", connect), \
+                    self.assertRaisesRegex(RuntimeError, "Operation cancelled"):
+                intel.dns_query("127.0.0.1", "example.com", "MX", cancel)
+
+    def test_silent_tcp_server_ends_at_the_time_limit(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def silent(query, end, tcp):
+            if tcp:
+                release.wait(8)
+            return header(query, end, 0x8380, 0)
+        with self.assertRaisesRegex(intel.SourceError, "DNS TCP query timed out"):
+            self.query({("example.com", "MX"): silent}, timeout=0.3)
+
+    def test_slow_tcp_answer_is_read(self):
+        """Waiting in short steps must not make the client give up earlier."""
+        mx = ZONE[("example.com", "MX")][0]
+
+        def slow(query, end, tcp):
+            time.sleep(0.6 if tcp else 0)
+            return header(query, end, 0x8180, 1, mx) if tcp else header(query, end, 0x8380, 0)
+        result = self.query({("example.com", "MX"): slow})
+        self.assertEqual(result["answers"][0]["data"]["exchange"], "mx.mailhost.net")
 
     def test_broken_datagram_is_ignored_like_an_unrelated_one(self):
         """Finding 15: struct.error left dns_query and ended the whole run."""

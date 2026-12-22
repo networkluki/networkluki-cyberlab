@@ -599,7 +599,8 @@ class Store:
 
         A value from a source that cannot be stored is skipped and listed in "skipped", so that one source cannot
         discard what the others found. An unknown kind, relation or source name rejects the whole collection.
-        A coverage item with "relations" ends only those relations.
+        A coverage item with "relations" ends only those relations, and one with "ip_version" (4 or 6) only relations
+        to addresses of that family.
         """
         project = self.project_name(project)
         if not isinstance(collection, dict):
@@ -655,7 +656,7 @@ class Store:
                         "INSERT INTO intel_snapshots(project, entity_id, provenance, collected_at, confirmed_at, digest, payload) "
                         "VALUES (?, ?, ?, ?, ?, ?, ?)", (project, entity_id, provenance, now, now, digest, canonical))
                     summary["snapshots_new"] += 1
-                    difference = _intel.diff_payloads(json.loads(previous["payload"]), payload) if previous is not None else {}
+                    difference = _intel.snapshot_changes(json.loads(previous["payload"]), payload) if previous is not None else {}
                     if any(difference.values()):  # a list in another order has no difference to report
                         change = {"type": "observation_changed", **difference, **({"kept": kept} if kept else {})}
                         self._intel_change(connection, project, now, entity_id, provenance, change)
@@ -699,8 +700,10 @@ class Store:
                     relations = item.get("relations") if isinstance(item, dict) else None
                     if not isinstance(item, dict) or item.get("provenance") not in _intel.PROVENANCES \
                             or item.get("direction") not in ("out", "in") or item.get("kind") not in _intel.ENTITY_KINDS \
-                            or relations is not None and not (isinstance(relations, list) and all(r in _intel.RELATIONS for r in relations)):
+                            or relations is not None and not (isinstance(relations, list) and all(r in _intel.RELATIONS for r in relations)) \
+                            or item.get("ip_version") not in (None, 4, 6):
                         raise ValueError("Invalid intelligence coverage")
+                    version = item.get("ip_version")
                     if (item["kind"], str(item.get("value")), item["provenance"]) in unsure:
                         continue  # the relation that was skipped may be one that is already stored
                     try:
@@ -716,6 +719,8 @@ class Store:
                         (project, entity_id, item["provenance"], now)).fetchall()
                     for edge in stale:
                         if relations is not None and edge["relation"] not in relations:
+                            continue
+                        if version is not None and (edge["kind"] != "ip" or (6 if ":" in edge["value"] else 4) != version):
                             continue
                         connection.execute("UPDATE intel_edges SET ended_at = ? WHERE id = ?", (now, edge["id"]))
                         self._intel_change(connection, project, now, entity_id, item["provenance"],

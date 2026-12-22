@@ -7,8 +7,10 @@ ECDSAP256SHA256 (13), ECDSAP384SHA384 (14) and ED25519 (15). A zone whose DS set
 supported algorithm is treated as insecure, as RFC 4035 section 5.2 requires.
 
 Resource limits address KeyTrap (CVE-2023-50387) and NSEC3 hashing (CVE-2023-50868):
-signature checks per RRset and per validation are capped, RSA public exponents are limited to
-64 bits, and NSEC3 with more than 100 iterations is treated as insecure (RFC 9276 section 3.2).
+signatures per RRset and signature checks per RRset and per validation are capped, each key tag
+is computed once, the denial records of a response are verified once, RSA public exponents are
+limited to 64 bits, and NSEC3 with more than 100 iterations is treated as insecure (RFC 9276
+section 3.2).
 
 A verdict covers exactly the records reached from the queried name: every CNAME (or DNAME) on the
 way is validated in its own zone, and so is the answer or denial at the end of it.
@@ -18,6 +20,7 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass
+import functools
 import hashlib
 import hmac
 import struct
@@ -39,6 +42,9 @@ MAX_SIGNATURE_CHECKS_PER_RRSET = 8
 MAX_SIGNATURE_CHECKS = 200
 MAX_NSEC3_ITERATIONS = 100
 MAX_KEYS = 32
+MAX_RRSIGS_PER_RRSET = 32  # one for every key that is read, and several times what an algorithm rollover needs
+MAX_RECORDS = 500  # per section of a response
+MAX_REASON = 500  # characters; reasons quote names and key tags that the other side chooses
 MAX_CHAIN_QUERIES = 40
 MAX_DEPTH = 16
 MAX_ALIASES = 16
@@ -156,10 +162,15 @@ def _canonical_rdata(message: bytes, rtype: int, start: int, size: int) -> bytes
 
 
 def parse_message(message: bytes) -> dict:
-    """Parse header, question, answer and authority sections into RRs with canonical RDATA."""
+    """Parse header, question, answer and authority sections into RRs with canonical RDATA.
+
+    ValidationLimit when a section is too large to be read as a whole; a part of it cannot be judged.
+    """
     if len(message) < 12:
         raise ValueError("Short DNS message")
     identifier, flags, qdcount, ancount, nscount, _ = struct.unpack(">HHHHHH", message[:12])
+    if max(ancount, nscount) > MAX_RECORDS:
+        raise ValidationLimit(f"More than {MAX_RECORDS} records in one section of a response.")
     offset = 12
     question = None
     for _ in range(qdcount):
@@ -170,7 +181,7 @@ def parse_message(message: bytes) -> dict:
     sections = []
     for count in (ancount, nscount):
         records = []
-        for _ in range(min(count, 500)):
+        for _ in range(count):
             owner, offset = _read_name(message, offset)
             if offset + 10 > len(message):
                 raise ValueError("Truncated RR")
@@ -208,8 +219,8 @@ class DNSKEY:
     key: bytes
     rdata: bytes
 
-    @property
-    def tag(self) -> int:
+    @functools.cached_property
+    def tag(self) -> int:  # every RRSIG is compared with it, and a key can have kilobytes
         return key_tag(self.rdata)
 
     @property
@@ -472,11 +483,15 @@ class Budget:
     def __init__(self, signatures: int | None = None, queries: int | None = None, checkpoint=None):
         self.signatures = MAX_SIGNATURE_CHECKS if signatures is None else signatures
         self.queries = MAX_CHAIN_QUERIES if queries is None else queries
-        self.checkpoint = checkpoint  # called before each signature check; raises to cancel
+        self.checkpoint = checkpoint  # called for each RRSIG and before each signature check; raises to cancel
+        self.denials: dict[tuple, tuple] = {}  # the work of _denial_records in this validation
 
-    def signature(self) -> None:
+    def step(self) -> None:
         if self.checkpoint is not None:
             self.checkpoint()
+
+    def signature(self) -> None:
+        self.step()
         self.signatures -= 1
         if self.signatures < 0:
             raise ValidationLimit("Signature verification limit reached (KeyTrap protection).")
@@ -487,16 +502,25 @@ class Budget:
             raise ValidationLimit("DNSSEC query limit reached.")
 
 
+def _brief(text: str) -> str:
+    return text if len(text) <= MAX_REASON else text[:MAX_REASON] + " [truncated]"
+
+
 def verify_rrset(owner: Name, rtype: int, rdatas: list[bytes], rrsigs: list[RRSIG], zone: Name,
                  keys: list[DNSKEY], now: int, budget: Budget) -> tuple[bool, str, RRSIG | None]:
-    """Return (valid, reason, matching signature). Any one valid RRSIG by a zone key suffices."""
+    """Return (valid, reason, matching signature). Any one valid RRSIG by a zone key suffices.
+
+    An RRset with more signatures than any zone needs is not judged at all: ValidationLimit makes it indeterminate.
+    """
     if not rdatas:
         return False, "empty RRset", None
+    rrsigs = [rrsig for rrsig in rrsigs if rrsig.type_covered == rtype]
+    if len(rrsigs) > MAX_RRSIGS_PER_RRSET:
+        raise ValidationLimit(f"More than {MAX_RRSIGS_PER_RRSET} signatures for one RRset (KeyTrap protection).")
     reasons, attempts = [], 0
     now32 = now % 2**32
     for rrsig in rrsigs:
-        if rrsig.type_covered != rtype:
-            continue
+        budget.step()
         if rrsig.signer != zone or not is_subdomain(owner, zone):
             reasons.append(f"signer {name_to_text(rrsig.signer)} is not the zone {name_to_text(zone)}")
             continue
@@ -525,12 +549,12 @@ def verify_rrset(owner: Name, rtype: int, rdatas: list[bytes], rrsigs: list[RRSI
             if VERIFIERS[rrsig.algorithm](key.key, rrsig.signature, data, rrsig.algorithm):
                 return True, "valid signature", rrsig
         reasons.append(f"signature by key {rrsig.key_tag} does not verify")
-    return False, "; ".join(dict.fromkeys(reasons)) or "no RRSIG covers this RRset", None
+    return False, _brief("; ".join(sorted(set(reasons)))) or "no RRSIG covers this RRset", None
 
 
 def _rrsets(records: list[RR]) -> dict[tuple[Name, int], dict]:
     sets: dict[tuple[Name, int], dict] = {}
-    for rr in records:
+    for rr in dict.fromkeys(records):  # a repeated record is one record
         if rr.rtype == T_RRSIG:
             try:
                 rrsig = parse_rrsig(rr.rdata)
@@ -577,6 +601,14 @@ def _nsec_records(authority: dict, zone: Name, keys: list[DNSKEY], now: int, bud
     return nsec, nsec3, problems
 
 
+def _denial_records(records: list[RR], zone: Name, keys: list[DNSKEY], now: int, budget: Budget) -> tuple[list, list, list]:
+    """_nsec_records of an authority section, worked out once: every wildcard alias in a chain needs the same proof."""
+    key = (zone, tuple(records))  # a zone has one set of keys in a validation
+    if key not in budget.denials:
+        budget.denials[key] = _nsec_records(_rrsets(records), zone, keys, now, budget)
+    return budget.denials[key]
+
+
 def _covers(owner_key, next_key, key) -> bool:
     if owner_key < next_key:
         return owner_key < key < next_key
@@ -618,8 +650,7 @@ def denial(qname: Name, qtype: int, zone: Name, authority_records: list[RR], key
 
     Returns {"kind": nodata|delegation_insecure|not_delegation|nxdomain|opt_out|insecure_nsec3|none, ...}.
     """
-    authority = _rrsets(authority_records)
-    nsec, nsec3, problems = _nsec_records(authority, zone, keys, now, budget)
+    nsec, nsec3, problems = _denial_records(authority_records, zone, keys, now, budget)
     nsec = [(owner, next_name, types) for owner, next_name, types in nsec if not _hides_descendants(owner, types, qname)]
     for owner, next_name, types in nsec:
         if not is_subdomain(owner, zone):
@@ -658,9 +689,16 @@ def denial(qname: Name, qtype: int, zone: Name, authority_records: list[RR], key
         if (problem := _nsec3_problem(nsec3)) is not None:
             return {"kind": problem[0], "detail": problem[1], "problems": problems}
         iterations, salt = nsec3[0]["iterations"], nsec3[0]["salt"]
-        matches = lambda name: next((r for r in nsec3 if r["owner_hash"] == nsec3_hash(name, salt, iterations)), None)
-        covers = lambda name: next((r for r in nsec3 if _covers(r["owner_hash"], r["next_hash"],
-                                                                nsec3_hash(name, salt, iterations))), None)
+        hashed = functools.cache(lambda name: nsec3_hash(name, salt, iterations))  # once per name, not once per record
+
+        def matches(name: Name) -> dict | None:
+            value = hashed(name)
+            return next((r for r in nsec3 if r["owner_hash"] == value), None)
+
+        def covers(name: Name) -> dict | None:
+            value = hashed(name)
+            return next((r for r in nsec3 if _covers(r["owner_hash"], r["next_hash"], value)), None)
+
         exact = matches(qname)
         if exact is not None:
             if qtype in exact["types"] or (T_CNAME in exact["types"] and qtype != T_DS):
@@ -718,8 +756,7 @@ def wildcard_proof(qname: Name, rrsig: RRSIG, zone: Name, authority_records: lis
 
     Returns (kind, detail) with kind proven|opt_out|insecure_nsec3|none.
     """
-    authority = _rrsets(authority_records)
-    nsec, nsec3, _ = _nsec_records(authority, zone, keys, now, budget)
+    nsec, nsec3, _ = _denial_records(authority_records, zone, keys, now, budget)
     for owner, next_name, types in nsec:
         # The closest encloser must be the wildcard's own parent; a longer one means that a closer name or wildcard exists.
         if _covers(canonical_key(owner), canonical_key(next_name), canonical_key(qname)) \
@@ -867,6 +904,7 @@ class Validator:
         return self._fail("bogus", candidate, f"missing or invalid proof that no DS exists: {detail}")
 
     def _fail(self, status: str, name: Name, reason: str, **extra) -> dict:
+        reason = _brief(reason)
         self.chain.append({"zone": name_to_text(name), "status": status, "reason": reason, **extra})
         return {"status": status, "zone": name, "reason": reason}
 
@@ -962,10 +1000,12 @@ class Validator:
 
 
 def validate_domain(domain: str, responses: dict[str, bytes], query, type_codes: dict[str, int],
-                    trust_anchors=ROOT_TRUST_ANCHORS, now: int | None = None, checkpoint=None) -> dict:
+                    trust_anchors=ROOT_TRUST_ANCHORS, now: int | None = None, checkpoint=None, incomplete=()) -> dict:
     """Validate the chain to ``domain`` and every collected response; returns a JSON-safe summary.
 
-    ``checkpoint`` is called before each signature check and may raise to cancel.
+    ``checkpoint`` is called for each signature that is examined and may raise to cancel. ``incomplete`` names the
+    responses that the caller did not read completely. None of them is secure, because records can be missing from
+    what the caller shows beside the verdict.
     """
     qname = name_from_text(domain)
     validator = Validator(query, trust_anchors, now, Budget(checkpoint=checkpoint))
@@ -987,6 +1027,9 @@ def validate_domain(domain: str, responses: dict[str, bytes], query, type_codes:
             rrsets[label] = {"status": "indeterminate", "reason": str(exc)}
         except (ValueError, struct.error) as exc:
             rrsets[label] = {"status": "indeterminate", "reason": f"malformed DNSSEC response: {exc}"}
+        if label in incomplete and rrsets[label]["status"] == "secure":
+            rrsets[label] = {"status": "indeterminate", "reason": "the answer was not read completely"}
+        rrsets[label] = {key: _brief(value) for key, value in rrsets[label].items()}
     statuses = {item["status"] for item in rrsets.values()} | {chain["status"]}
     overall = next(status for status in ("bogus", "indeterminate", "insecure", "secure") if status in statuses)
     result = {"status": overall, "zone": name_to_text(chain["zone"]), "chain": validator.chain, "rrsets": rrsets,
