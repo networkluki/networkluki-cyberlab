@@ -4,9 +4,11 @@ Everything runs against loopback servers, in-process HTTP answers and temporary 
 """
 
 from contextlib import closing, contextmanager
+from datetime import datetime, timedelta, timezone
 import errno
 import json
 from pathlib import Path
+import random
 import shutil
 import socket
 import sqlite3
@@ -770,6 +772,138 @@ class BlockedCallTests(unittest.TestCase):
             check()
         release.set()
         self.assertTrue(closed.wait(5))  # a connection that arrives late is closed, not leaked
+
+
+class Clock(datetime):
+    """datetime whose now() the test sets."""
+
+    current = datetime(2026, 1, 5, 0, 37, tzinfo=timezone.utc)
+
+    @classmethod
+    def now(cls, tz=None):
+        return cls.current
+
+
+class ScheduleTests(ReliabilityTestCase):
+    """Findings 23, 43, 52, 53, 54 and 85: which items a headless run collects, and how it reports."""
+
+    def watch(self, *names, project="Case", minutes=60):
+        return [self.store.add_intel_watch(project, name, minutes, ["dns"], "127.0.0.1") for name in names]
+
+    @staticmethod
+    def result(value, observations=(), errors=()):
+        return {"seed": {"kind": "domain", "value": value}, "observations": list(observations), "edges": [], "errors": list(errors)}
+
+    def simulate(self, activations, minutes=60, seconds=40):
+        """Collect at the given times with a simulated clock; returns the start time of every collection."""
+        self.watch("example.com", minutes=minutes)
+        with closing(sqlite3.connect(self.store.path)) as connection, connection:
+            connection.execute("UPDATE intel_watchlist SET next_run_at = ?", (activations[0].isoformat(),))
+        starts = []
+
+        def collect(value, options):
+            starts.append(Clock.current)
+            Clock.current += timedelta(seconds=seconds)
+            return self.result(value)
+
+        with mock.patch.object(intel, "datetime", Clock), mock.patch.object(intel, "collect", side_effect=collect), \
+                mock.patch.object(Clock, "current", Clock.current):
+            for moment in activations:
+                Clock.current = max(moment, Clock.current)
+                self.assertEqual(intel.collect_due(self.store, log=lambda line: None), 0)
+        self.store.update_intel_watch("Case", self.store.list_intel_watches("Case")[0]["id"], remove=True)
+        return starts
+
+    def test_every_hourly_timer_collects_an_hourly_item(self):
+        """OnCalendar=hourly with RandomizedDelaySec=10m, plus systemd's default accuracy of one minute."""
+        first = datetime(2026, 1, 5, 1, tzinfo=timezone.utc)
+        for jitter in (0, 660):
+            for seed in range(2):
+                delay = random.Random(seed)
+                times = [first + timedelta(hours=hour, seconds=delay.uniform(0, jitter)) for hour in range(72)]
+                with self.subTest(jitter=jitter, seed=seed):
+                    self.assertEqual(len(self.simulate(times)), 72)
+        delay = random.Random(3)
+        times = [first + timedelta(hours=hour, seconds=delay.uniform(0, 660)) for hour in range(72)]
+        self.assertEqual(len(self.simulate(times, minutes=360)), 12)
+        self.assertEqual(len(self.simulate(times, minutes=1440)), 3)
+
+    def test_worst_case_delays_still_reach_every_timer(self):
+        first = datetime(2026, 1, 5, 1, tzinfo=timezone.utc)
+        times = [first + timedelta(hours=hour, minutes=11 * (hour % 2 == 0)) for hour in range(48)]
+        self.assertEqual(len(self.simulate(times, seconds=600)), 48)
+
+    def test_frequent_timers_keep_the_interval(self):
+        first = datetime(2026, 1, 5, 1, tzinfo=timezone.utc)
+        starts = self.simulate([first + timedelta(minutes=5 * step) for step in range(24 * 12)])
+        self.assertLessEqual(len(starts), 25)
+        self.assertGreaterEqual(len(starts), 24)
+
+    def test_app_timer_never_collects_early(self):
+        """The app looks every minute without a tolerance, and counts from the end of the collection."""
+        self.watch("example.com")
+        now = Clock.current
+        with closing(sqlite3.connect(self.store.path)) as connection, connection:
+            connection.execute("UPDATE intel_watchlist SET next_run_at = ?", (now.isoformat(),))
+        ends = []
+        for _ in range(12 * 60):
+            for item in self.store.list_intel_watches("Case", due_before=now.isoformat()):
+                now += timedelta(seconds=40)
+                self.store.update_intel_watch("Case", item["id"], ran_at=now)
+                ends.append(now)
+            now += timedelta(minutes=1)
+        self.assertGreaterEqual(min(later - earlier for earlier, later in zip(ends, ends[1:])), timedelta(minutes=60))
+        self.assertGreaterEqual(len(ends), 11)
+
+    def test_every_due_item_is_collected(self):
+        self.watch(*(f"d{index}.example.com" for index in range(35)), project="A")
+        self.watch(*(f"d{index}.example.com" for index in range(35)), project="B")
+        lines = []
+        with mock.patch.object(intel, "collect", side_effect=lambda value, options: self.result(value)) as collect:
+            self.assertEqual(intel.collect_due(self.store, log=lines.append), 0)
+        self.assertEqual((collect.call_count, len(lines)), (70, 70))
+        self.assertTrue(all(item["last_run_at"] for item in self.store.list_intel_watches()))
+
+    def test_item_fails_when_no_source_answered(self):
+        self.watch("example.com", "example.org")
+        failed = {"source": "dns", "subject": "example.com A", "error": "timed out"}
+        seen = {"kind": "domain", "value": "example.org", "provenance": "dns", "payload": {}}
+        lines = []
+        with mock.patch.object(intel, "collect", side_effect=[self.result("example.com", errors=[failed]),
+                                                              self.result("example.org", [seen], [failed])]):
+            self.assertEqual(intel.collect_due(self.store, log=lines.append), 1)
+        self.assertRegex(lines[0], r"^Case: example\.com failed: .*1 source error.*timed out")
+        self.assertRegex(lines[1], r"^Case: example\.org collected; 0 change\(s\), 1 source error\(s\)$")
+        self.assertEqual(len(self.store.list_results("Case")), 2)
+
+    def test_items_removed_or_paused_during_the_run(self):
+        first, second, third, _ = self.watch("a.example", "b.example", "c.example", "d.example")
+        collected, lines = [], []
+
+        def collect(value, options):
+            collected.append(value)
+            if value == "a.example":  # as the GUI does it, on its own connection
+                self.store.update_intel_watch("Case", first, remove=True)
+                self.store.update_intel_watch("Case", second, remove=True)
+                self.store.update_intel_watch("Case", third, enabled=False)
+            return self.result(value)
+        with mock.patch.object(intel, "collect", side_effect=collect):
+            self.assertEqual(intel.collect_due(self.store, log=lines.append), 0, lines)
+        self.assertEqual(collected, ["a.example", "d.example"])
+        self.assertTrue(any("removed from the watchlist" in line for line in lines))
+
+    def test_database_errors_are_reported_and_do_not_stop_the_run(self):
+        self.watch("a.example", "b.example")
+        locked = sqlite3.OperationalError("database is locked")
+        lines = []
+        with mock.patch.object(intel, "collect", side_effect=lambda value, options: self.result(value)), \
+                mock.patch.object(self.store, "update_intel_watch", side_effect=locked):
+            self.assertEqual(intel.collect_due(self.store, log=lines.append), 2)  # and it ends although nothing advanced
+        self.assertEqual(sum("database is locked" in line for line in lines), 2)
+        lines.clear()
+        with mock.patch.object(self.store, "list_intel_watches", side_effect=locked):
+            self.assertEqual(intel.collect_due(self.store, log=lines.append), 1)
+        self.assertEqual(lines, ["Could not read the watchlist: database is locked"])
 
 
 class LoopbackServerTests(unittest.TestCase):

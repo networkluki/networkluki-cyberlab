@@ -850,7 +850,8 @@ class Store:
             connection.close()
 
     def update_intel_watch(self, project: str, watch_id: int, *, enabled: bool | None = None,
-                           ran_at: datetime | None = None, remove: bool = False) -> None:
+                           ran_at: datetime | None = None, next_run_at: datetime | None = None, remove: bool = False) -> None:
+        """Change one entry. After a run, the next one is due an interval after ran_at unless next_run_at is given."""
         project = _task_text(project, "Project", 100)
         watch_id = _positive_id(watch_id, "Watch ID")
         connection = self._connect()
@@ -866,9 +867,9 @@ class Store:
                 if enabled is not None:
                     connection.execute("UPDATE intel_watchlist SET enabled = ? WHERE id = ?", (1 if enabled else 0, watch_id))
                 if ran_at is not None:
+                    due = next_run_at or ran_at + timedelta(minutes=row["interval_minutes"])
                     connection.execute("UPDATE intel_watchlist SET last_run_at = ?, next_run_at = ? WHERE id = ?",
-                                       (ran_at.isoformat(), (ran_at + timedelta(minutes=row["interval_minutes"])).isoformat(),
-                                        watch_id))
+                                       (ran_at.isoformat(), due.isoformat(), watch_id))
         finally:
             connection.close()
 

@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict, deque
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import http.client
 import ipaddress
@@ -72,6 +72,7 @@ HOST_INTERVALS = {CRTSH_HOST: 5.0, RIPESTAT_HOST: 1.0}
 DEFAULT_HOST_INTERVAL = 1.0
 BOOTSTRAP_TTL = 24 * 3600
 MAX_RETRY_AFTER = 60.0
+DUE_TOLERANCE = timedelta(minutes=15)  # headless runs only; must exceed the random delay of the documented timer
 
 TYPE_CODES = {"A": 1, "NS": 2, "CNAME": 5, "SOA": 6, "PTR": 12, "MX": 15, "TXT": 16, "AAAA": 28, "CAA": 257,
               "DS": 43, "DNSKEY": 48}
@@ -1298,23 +1299,50 @@ def run_summary(collection: dict, graph_update: dict) -> dict:
     return summary
 
 
-def collect_due(store, now: datetime | None = None, limit: int = 50, log=print) -> int:
-    """Collect every due, enabled watchlist item across projects; used by --intel-collect-due."""
-    now = now or datetime.now(timezone.utc)
+def collect_due(store, now: datetime | None = None, log=print) -> int:
+    """Collect every due, enabled watchlist item across projects; used by --intel-collect-due. Returns the failures.
+
+    Timers do not fire at exact intervals: the documented one adds up to 10 minutes at random. An item is therefore due
+    DUE_TOLERANCE early here. The next time counts from the start of this run, not from its end, so that the next timer
+    finds the item due again; after an early run it counts from the planned time, so that early runs do not add up.
+    """
+    started = now or datetime.now(timezone.utc)
+    due_before = (started + DUE_TOLERANCE).isoformat()
     failures = 0
-    for watch in store.list_intel_watches(due_before=now.isoformat())[:limit]:
+    attempted: set[int] = set()
+    while True:
+        try:  # read again for every item: the user can remove or pause items while a long run is going on
+            watch = next((item for item in store.list_intel_watches(due_before=due_before) if item["id"] not in attempted), None)
+        except Exception as exc:
+            log(f"Could not read the watchlist: {exc}")
+            return failures + 1
+        if watch is None:
+            return failures
+        attempted.add(watch["id"])
+        name = f"{watch['project']}: {watch['value']}"
         try:
             collection = collect(watch["value"], watch["options"])
             update = store.ingest_intel(watch["project"], collection)
             store.add_result(watch["project"], "intel", {**run_summary(collection, update), "watchlist_item": watch["id"]})
-            log(f"{watch['project']}: {watch['value']} collected; {update['changes']} change(s), "
-                f"{len(collection['errors'])} source error(s)")
+            errors = collection["errors"]
+            if errors and not collection["observations"]:
+                failures += 1
+                log(f"{name} failed: no source answered; {len(errors)} source error(s), first: {errors[0]['error']}")
+            else:
+                skipped = f", {len(update['skipped'])} value(s) not stored" if update["skipped"] else ""
+                log(f"{name} collected; {update['changes']} change(s), {len(errors)} source error(s){skipped}")
         except Exception as exc:  # one failing seed must not stop the others
             failures += 1
-            log(f"{watch['project']}: {watch['value']} failed: {exc}")
-        finally:
-            store.update_intel_watch(watch["project"], watch["id"], ran_at=datetime.now(timezone.utc))
-    return failures
+            log(f"{name} failed: {exc}")
+        try:
+            planned = max(datetime.fromisoformat(watch["next_run_at"]), started)
+            store.update_intel_watch(watch["project"], watch["id"], ran_at=datetime.now(timezone.utc),
+                                     next_run_at=planned + timedelta(minutes=watch["interval_minutes"]))
+        except ValueError:
+            log(f"{name} was removed from the watchlist during the run")
+        except Exception as exc:
+            failures += 1
+            log(f"{name}: could not update the schedule: {exc}")
 
 
 # --------------------------------------------------------------------------- analysis
