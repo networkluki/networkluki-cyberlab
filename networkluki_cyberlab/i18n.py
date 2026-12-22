@@ -35,12 +35,13 @@ def translate(text: str) -> str:
     return text
 
 
-def tr(text: str, **values) -> str:
+def tr(text: str, /, **values) -> str:
     """Translate and, when values are given, fill named fields.
 
     Values are converted with str() at call time, so lazy Text and Number values
     render in the current language. Without values the template is returned as is,
-    which keeps literal braces (for example in JSON examples) intact.
+    which keeps literal braces (for example in JSON examples) intact. The template is
+    positional-only, so a field can have any name, "text" included.
     """
     template = translate(text)
     if not values:
@@ -53,7 +54,7 @@ class Text:
 
     __slots__ = ("source", "values")
 
-    def __init__(self, source: str, **values):
+    def __init__(self, source: str, /, **values):
         self.source = source
         self.values = values
 
@@ -115,6 +116,7 @@ SWEDISH: dict[str, str] = {
     "Forensics lab": "Forensiklabb",
     "Infrastructure intel": "Infrastrukturanalys",
     "Local results\nNo administrator privileges required": "Lokala resultat\nKräver inga administratörsrättigheter",
+    "Pages": "Sidor",
     "PROJECT": "PROJEKT",
     "Project name": "Projektnamn",
     "Interface language": "Gränssnittsspråk",
@@ -128,6 +130,7 @@ SWEDISH: dict[str, str] = {
     "Cancelling…": "Avbryter…",
     "Cancelling before closing…": "Avbryter innan stängning…",
     "Results": "Resultat",
+    "Results: {module}": "Resultat: {module}",
     "Use in AI": "Använd i AI",
     "Copy output": "Kopiera utdata",
     "Copied": "Kopierat",
@@ -314,7 +317,7 @@ SWEDISH: dict[str, str] = {
     "JSON · up to 128 KiB · nesting depth up to 64": "JSON · upp till 128 KiB · nästlingsdjup upp till 64",
     'Paste JSON, for example {"service": "apache"}': 'Klistra in JSON, till exempel {"service": "apache"}',
     "JSON input": "JSON-indata",
-    "Validate & format JSON": "Validera och formatera JSON",
+    "Validate and format JSON": "Validera och formatera JSON",
     "JSON formatter": "JSON-formaterare",
     "Each text: up to 128 KiB and 1,000 lines. Output: up to 256 KiB.":
         "Varje text: upp till 128 KiB och 1 000 rader. Utdata: upp till 256 KiB.",
@@ -338,10 +341,10 @@ SWEDISH: dict[str, str] = {
     "Target / file": "Mål / fil",
     "ID": "ID",
     "Select a saved result above.": "Välj ett sparat resultat ovan.",
+    "Selected result": "Valt resultat",
     "Enter a project name to show its history.": "Ange ett projektnamn för att visa dess historik.",
     "Could not read history: {error}": "Kunde inte läsa historiken: {error}",
-    "{count} results · {project}": "{count} resultat · {project}",
-    "no project": "inget projekt",
+    "Results: {count} · {project}": "Resultat: {count} · {project}",
     "Could not create review task": "Kunde inte skapa granskningsuppgiften",
     "Review task added": "Granskningsuppgift tillagd",
 
@@ -388,7 +391,7 @@ SWEDISH: dict[str, str] = {
     "This task has no linked evidence record.": "Uppgiften har inget kopplat underlag.",
     "Enter a project name to show its tasks.": "Ange ett projektnamn för att visa dess uppgifter.",
     "Choose a project to view its task summary.": "Välj ett projekt för att se dess uppgiftssammanfattning.",
-    "{open} open · {done} done · {overdue} overdue": "{open} öppna · {done} klara · {overdue} försenade",
+    "Open: {open} · Done: {done} · Overdue: {overdue}": "Öppna: {open} · Klara: {done} · Försenade: {overdue}",
     "Project tasks · {summary}": "Projektuppgifter · {summary}",
     "Could not read tasks: {error}": "Kunde inte läsa uppgifter: {error}",
     "Tasks could not be loaded.": "Uppgifterna kunde inte läsas in.",
@@ -476,8 +479,8 @@ SWEDISH: dict[str, str] = {
     "Endpoint changed. Load its models explicitly before generating an explanation.":
         "Slutpunkten har ändrats. Läs in dess modeller uttryckligen innan du genererar en förklaring.",
     "Loading the selected Ollama service's models…": "Läser in modellerna från den valda Ollama-tjänsten…",
-    "{count} model(s) available. Select a downloaded local model; no evidence was sent.":
-        "{count} modell(er) tillgängliga. Välj en nedladdad lokal modell; inget underlag skickades.",
+    "Models available: {count}. Select a downloaded local model; no evidence was sent.":
+        "Tillgängliga modeller: {count}. Välj en nedladdad lokal modell; inget underlag skickades.",
     "Model lookup cancelled.": "Modellsökningen avbröts.",
     "Could not load models: {error}": "Kunde inte läsa in modeller: {error}",
     "Review the evidence and confirm that Ollama cloud features are disabled before sending.":
@@ -571,15 +574,15 @@ SWEDISH: dict[str, str] = {
     "transferred": "överlämnad",
     "note": "anteckning",
     "No custody entries yet.": "Inga poster i beviskedjan ännu.",
-    "{count} custody entries · run Verify chain to check integrity.":
-        "{count} poster i beviskedjan · kör Verifiera kedjan för att kontrollera integriteten.",
+    "Custody entries: {count} · run Verify chain to check integrity.":
+        "Poster i beviskedjan: {count} · kör Verifiera kedjan för att kontrollera integriteten.",
     "Enter a project name to show its custody log.": "Ange ett projektnamn för att visa dess beviskedjelogg.",
     "Could not read custody log: {error}": "Kunde inte läsa beviskedjeloggen: {error}",
     "Custody entry added": "Post tillagd i beviskedjan",
     "Could not add custody entry": "Kunde inte lägga till post i beviskedjan",
     "Could not verify custody chain": "Kunde inte verifiera beviskedjan",
-    "Chain VALID · {count} entries · head hash {head}. Record the head hash outside this computer.":
-        "Kedjan GILTIG · {count} poster · topphash {head}. Anteckna topphashen utanför den här datorn.",
+    "Chain VALID · entries: {count} · head hash {head}. Record the head hash outside this computer.":
+        "Kedjan GILTIG · poster: {count} · topphash {head}. Anteckna topphashen utanför den här datorn.",
     "Chain INVALID · {problems}": "Kedjan OGILTIG · {problems}",
     "Custody chain invalid": "Beviskedjan är ogiltig",
     "VALID": "GILTIG",
@@ -667,6 +670,7 @@ SWEDISH: dict[str, str] = {
         "·  streckad = relationen observeras inte längre  ·  dubbelklicka på en nod för att fokusera",
     "Select a node to view its sources, history and relations.":
         "Välj en nod för att se dess källor, historik och relationer.",
+    "Entity details": "Entitetsdetaljer",
     "Shared infrastructure": "Delad infrastruktur",
     "Infrastructure shared by two or more domains in the current view appears here.":
         "Infrastruktur som delas av två eller fler domäner i den aktuella vyn visas här.",
@@ -690,6 +694,11 @@ SWEDISH: dict[str, str] = {
         "För insamling medan appen är stängd, schemalägg `networkluki-cyberlab --intel-collect-due` med en "
         "systemd-användartimer eller Schemaläggaren i Windows. Ett objekt samlas in åt gången; misslyckade "
         "körningar väntar till nästa intervall.",
+    "Automatic collection: {problem}": "Automatisk insamling: {problem}",
+    "Latest automatic collection problem · {time} UTC · {seed} · {problem}":
+        "Senaste problem vid automatisk insamling · {time} UTC · {seed} · {problem}",
+    "{problem}: {error}": "{problem}: {error}",
+    " {problem}": " {problem}",
     "Seed": "Startpunkt",
     "Interval": "Intervall",
     "Sources": "Källor",
@@ -711,6 +720,24 @@ SWEDISH: dict[str, str] = {
     "Could not build graph: {error}": "Kunde inte bygga grafen: {error}",
     "[{strength}] {relation}: {pivot} — {count} domains ({domains})":
         "[{strength}] {relation}: {pivot} — {count} domäner ({domains})",
+    "strong": "stark",
+    "medium": "medel",
+    "weak": "svag",
+    "shared certificate": "delat certifikat",
+    "shared registrant": "delad registrerad innehavare",
+    "shared SPF include": "delad SPF-include",
+    "shared IP address": "delad IP-adress",
+    "shared name server": "delad namnserver",
+    "shared mail exchanger": "delad e-postserver (MX)",
+    "shared allocation": "delad adresstilldelning",
+    "shared routed prefix": "delat routat prefix",
+    "shared origin AS": "delat ursprungs-AS",
+    "shared network holder": "delad nätinnehavare",
+    "shared registrar": "delad registrar",
+    "relation added": "relation tillkom",
+    "relation ended": "relation upphörde",
+    "relation restored": "relation återkom",
+    "observation changed": "observation ändrades",
     "No infrastructure shared by two or more domains in this view.":
         "Ingen infrastruktur delas av två eller fler domäner i den här vyn.",
     "View truncated at 200 entities; focus on an entity to explore further.":
@@ -720,8 +747,8 @@ SWEDISH: dict[str, str] = {
     "No matching entity": "Ingen matchande entitet",
     "Could not load entity: {error}": "Kunde inte läsa in entiteten: {error}",
     "first seen {first}  ·  last seen {last}": "först sedd {first}  ·  senast sedd {last}",
-    "[{provenance}] collected {collected}, unchanged until {confirmed}, {versions} version(s)":
-        "[{provenance}] insamlad {collected}, oförändrad till {confirmed}, {versions} version(er)",
+    "[{provenance}] collected {collected}, unchanged until {confirmed}, versions: {versions}":
+        "[{provenance}] insamlad {collected}, oförändrad till {confirmed}, versioner: {versions}",
     "RELATIONS": "RELATIONER",
     "CHANGES": "ÄNDRINGAR",
     "ENDED {time}": "UPPHÖRDE {time}",
@@ -731,7 +758,7 @@ SWEDISH: dict[str, str] = {
     "Could not read the graph": "Kunde inte läsa grafen",
     "Nothing to export": "Inget att exportera",
     "Collect a seed or show a graph before exporting.": "Samla in en startpunkt eller visa en graf innan du exporterar.",
-    "Exported {entities} entities and {relations} relations": "Exporterade {entities} entiteter och {relations} relationer",
+    "Exported {entities} entities and {relations} relations": "Exporterat · entiteter: {entities} · relationer: {relations}",
     "No graph": "Ingen graf",
     "Collect a seed or focus on an entity before asking for an analysis.":
         "Samla in en startpunkt eller fokusera på en entitet innan du ber om en analys.",

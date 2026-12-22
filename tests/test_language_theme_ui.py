@@ -150,8 +150,9 @@ class LanguageThemeGuiTests(unittest.TestCase):
         self.app.processEvents()
         self.window.navigation.setCurrentRow(ui.LAB_PAGE)
         self.window.set_language("sv")
-        self.assertEqual(self.window.task_summary.text(), "1 öppna · 0 klara · 1 försenade")
-        self.assertEqual(self.window.workspace_task_summary.text(), "Projektuppgifter · 1 öppna · 0 klara · 1 försenade")
+        self.assertEqual(self.window.task_summary.text(), "Öppna: 1 · Klara: 0 · Försenade: 1")
+        self.assertEqual(self.window.workspace_task_summary.text(),
+                         "Projektuppgifter · Öppna: 1 · Klara: 0 · Försenade: 1")
         self.assertEqual(self.window.tasks.item(0, 1).text(), "Serverdrift")
         self.assertEqual(self.window.tasks.item(0, 3).text(), "Öppen")
         self.assertEqual(self.window.tasks.item(0, 0).text(), "Check backups")  # user data is untouched

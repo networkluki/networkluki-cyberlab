@@ -52,7 +52,7 @@ class TranslationTests(unittest.TestCase):
         self.assertEqual(i18n.tr("Not in the catalog"), "Not in the catalog")
         self.assertEqual(i18n.tr('Paste JSON, for example {"service": "apache"}'),
                          'Klistra in JSON, till exempel {"service": "apache"}')
-        self.assertEqual(i18n.tr("{count} results · {project}", count=3, project="Lab"), "3 resultat · Lab")
+        self.assertEqual(i18n.tr("Results: {count} · {project}", count=3, project="Lab"), "Resultat: 3 · Lab")
 
     def test_unsupported_language_is_rejected_and_state_is_kept(self):
         i18n.set_language("sv")
@@ -62,11 +62,11 @@ class TranslationTests(unittest.TestCase):
         self.assertEqual(i18n.language(), "sv")
 
     def test_lazy_text_and_numbers_follow_the_current_language(self):
-        message = i18n.Text("{open} open · {done} done · {overdue} overdue",
+        message = i18n.Text("Open: {open} · Done: {done} · Overdue: {overdue}",
                             open=i18n.Number(1234), done=i18n.Number(0), overdue=i18n.Text("none"))
-        self.assertEqual(str(message), "1,234 open · 0 done · none overdue")
+        self.assertEqual(str(message), "Open: 1,234 · Done: 0 · Overdue: none")
         i18n.set_language("sv")
-        self.assertEqual(str(message), "1 234 öppna · 0 klara · ingen försenade")
+        self.assertEqual(str(message), "Öppna: 1 234 · Klara: 0 · Försenade: ingen")
         self.assertEqual(str(i18n.Lazy(lambda: i18n.tr("Ready"))), "Redo")
 
     def test_catalog_entries_keep_fields_and_edge_whitespace(self):

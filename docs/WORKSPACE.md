@@ -4,6 +4,16 @@ The workspace brings daily work, server observations, and development review int
 
 This guide describes CyberLab 0.3.0. Releases up to 0.1.2 do not contain these workspace features, and 0.2.0 does not have the language and theme selectors. Check [VERIFICATION.md](VERIFICATION.md) and the verification reports attached to each release for actual validation status. The Forensics lab and Infrastructure intel pages have their own guides: [FORENSICS_LAB.md](FORENSICS_LAB.md) and [INFRASTRUCTURE_INTEL.md](INFRASTRUCTURE_INTEL.md).
 
+## Overview, tables and status
+
+The Overview counts the results it shows for the project. **Network and web results** counts network and web checks only; **File, forensic and binary results** counts file, binary and Forensics lab results. All other results, including Infrastructure intel, snapshots, log reviews, source reviews, utilities and AI answers, are part of the total only.
+
+Changing the language, finishing a job or an automatic watchlist run updates the tables without losing the selected row, the open result or its scroll position. While a job runs, the inputs are locked; afterwards the keyboard focus returns to the field you were in, unless you have moved it. Text typed while the inputs are locked is not entered. The verdict of **Verify chain** stays visible until the custody log or the project changes; it describes the log as it was when you chose the button.
+
+When the window is too narrow for a status message in the header, the message ends in an ellipsis, and its tooltip shows all of it. A failure in a watchlist run that the app started by itself opens no dialog: it is shown in the status, with the Infrastructure intel result, and as the latest problem in the **Watchlist** tab. Failures in runs you start yourself open a dialog.
+
+The Tab key moves between controls, also out of tables and text fields, and the arrow keys move inside a table. Graph entities are not in the tab order: enter a name in the graph's search field and press Enter to select that entity and show its details.
+
 ## Daily tasks
 
 Choose a project label, enter a title, select Daily work, Server operations, or Development, and optionally enter a due date as `YYYY-MM-DD`. Add the task explicitly, then mark it done or reopen it as work progresses. Due dates are calendar dates; overdue counts use the computer's local date.
