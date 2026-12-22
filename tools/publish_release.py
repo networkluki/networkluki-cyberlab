@@ -8,14 +8,15 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import time
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW_AUTHOR = "github-actions[bot]"
 
 
-def leftover_drafts(repository: str, tag: str) -> list[int]:
-    """Return drafts an interrupted run left for the tag; refuse any other release."""
+def workflow_drafts(repository: str, tag: str) -> list[dict]:
+    """Return the drafts this workflow created for the tag; refuse any other release."""
     pages = json.loads(subprocess.check_output(
         ["gh", "api", f"repos/{repository}/releases?per_page=100", "--paginate", "--slurp"],
         timeout=60, encoding="utf-8"))
@@ -25,7 +26,7 @@ def leftover_drafts(repository: str, tag: str) -> list[int]:
             raise RuntimeError(f"{tag} has already been published; refusing to replace it")
         if release["author"]["login"] != WORKFLOW_AUTHOR:
             raise RuntimeError(f"The existing draft for {tag} was not created by this workflow; review it by hand")
-    return [release["id"] for release in releases]
+    return releases
 
 
 def tag_exists(repository: str, tag: str) -> bool:
@@ -82,7 +83,7 @@ def main() -> None:
     notes = ROOT / "packaging" / "release-notes.md"
     repository = os.environ["GITHUB_REPOSITORY"]
     # Refuse a published version before changing anything on GitHub.
-    drafts = leftover_drafts(repository, tag)
+    drafts = workflow_drafts(repository, tag)
     # A rerun after a failed upload finds the tag that the first attempt created.
     # The check below continues only if that tag is exactly this commit.
     if not tag_exists(repository, tag):
@@ -101,8 +102,8 @@ def main() -> None:
     # A leftover draft can hold a partial upload or another build's files, so
     # never publish it: delete it and upload this run's verified files again.
     for draft in drafts:
-        print(f"Deleting unpublished draft {draft} of an interrupted run", flush=True)
-        subprocess.run(["gh", "api", f"repos/{repository}/releases/{draft}", "--method", "DELETE"],
+        print(f"Deleting unpublished draft {draft['id']} of an interrupted run", flush=True)
+        subprocess.run(["gh", "api", f"repos/{repository}/releases/{draft['id']}", "--method", "DELETE"],
                        check=True, timeout=60, stdout=subprocess.DEVNULL)
     command = ["gh", "release", "create", tag, *map(str, assets), "--verify-tag",
                "--title", f"NetworkLuki CyberLab {version}", "--notes-file", str(notes), "--draft"]
@@ -110,6 +111,15 @@ def main() -> None:
     tag_state = json.loads(subprocess.check_output(tag_query, timeout=60, text=True))
     if tag_state.get("object", {}).get("sha") != commit:
         raise RuntimeError("Release tag changed while uploading; draft retained")
+    # The last command publishes the draft it finds for the tag, so there must be one, and it must be complete.
+    for delay in (5, 15, 0):  # in case the listing lags behind the upload
+        uploaded = [sorted(asset["name"] for asset in draft["assets"] if asset["state"] == "uploaded")
+                    for draft in workflow_drafts(repository, tag)]
+        if uploaded == [sorted(path.name for path in assets)]:
+            break
+        time.sleep(delay)
+    else:
+        raise RuntimeError(f"Expected one draft for {tag} with every verified file, found {uploaded}; not published")
     subprocess.run(["gh", "release", "edit", tag, "--draft=false", "--latest"], check=True, timeout=60)
     print(f"Published {tag} from {commit}", flush=True)
 

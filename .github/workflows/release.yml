@@ -120,6 +120,10 @@ jobs:
   publish:
     needs: [sources, windows, debian]
     if: github.ref == 'refs/heads/codex/release-0.1.2' || github.ref == 'refs/heads/main'
+    # One publish job at a time, whichever branch it runs for: a second one would replace the first one's draft.
+    concurrency:
+      group: cyberlab-publish
+      cancel-in-progress: false
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     permissions:
