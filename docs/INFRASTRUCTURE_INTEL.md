@@ -109,17 +109,17 @@ A CA is never treated as a shared organization, and a PTR name is not treated as
 - **GraphML** (`.graphml`): standard GraphML 1.0, directed, readable by Gephi, yEd, Cytoscape and NetworkX (`networkx.read_graphml`). Node attributes are `kind`, `value`, `label`, `first_seen`, `last_seen` and, for view exports, `x`/`y` (double). Edge attributes are `relation`, `provenance`, `first_seen`, `last_seen`, `ended_at` (present only for ended relations) and `active` (boolean). Graph attributes are `project`, `scope`, `exported_at` and `application`. Node IDs are `n<entity id>` and edge IDs are `e<relation id>`.
 - **JSON** (`.json`): schema `networkluki-cyberlab.intel-graph`, version 1, with `directed: true` and `multigraph: true`, because the same pair can be related by several sources. It also contains `nodes` and `edges` with the same fields (edges use numeric `source`/`target` entity IDs), the ranked `shared_infrastructure` of the exported graph, and the export's limitations. NetworkX can load it with `json_graph.node_link_graph(..., edges="edges")`.
 
-Exports are written atomically, at most 64 MiB, and are refused inside the application data directory or through a symbolic link. A whole-project export is refused above 1,000,000 relations; export a focused view instead. Exports contain the same unencrypted intelligence data as the database.
+Exports are written atomically, at most 64 MiB, and are refused inside the application data directory or through a symbolic link, and they cannot replace a file that the project's saved results name as analyzed. A whole-project export is refused above 1,000,000 relations; export a focused view instead. Exports contain the same unencrypted intelligence data as the database.
 
 ## AI analysis
 
-**Analyze relations with AI** prepares a brief of the current view (entity counts, ranked shared infrastructure, relations with provenance and dates, recent changes) and a question that asks for clusters, strong versus weak links, notable changes and verification steps, labeled as fact or hypothesis. The existing AI controls apply: you review and edit the text, confirm that Ollama cloud features are disabled, and the answer is stored as unverified.
+**Analyze relations with AI**, beside *Shared infrastructure* on the Knowledge graph tab, prepares a brief of the current view (entity counts, ranked shared infrastructure, relations with provenance and dates, recent changes) and a question that asks for clusters, strong versus weak links, notable changes and verification steps, labeled as fact or hypothesis. The existing AI controls apply: you review and edit the text, confirm that Ollama cloud features are disabled, and the answer is stored as unverified.
 
 ## Continuous collection
 
 Add a seed to the **Watchlist** with an interval (hourly, every 6 hours, daily or weekly), and with the sources and resolver selected when it was added. There are two ways to run it:
 
-- **While CyberLab is open:** enable *Collect due watchlist items automatically*. The app checks every minute and collects one due item of the current project at a time.
+- **While CyberLab is open:** enable *Collect due watchlist items automatically*. The app checks every minute and collects one due item of the current project at a time. A failure is shown in the header and on the Watchlist tab, without a dialog.
 - **Headless:** `networkluki-cyberlab --intel-collect-due` collects every due, enabled item in all projects and exits. The exit status is 1 if any item failed. An item has failed when no source answered at all, or when its result could not be stored; single source errors are counted in the output and do not change the exit status. An item that is removed or paused while the run is going on is not a failure. It never starts the GUI or imports Qt.
 
 A run advances the item's schedule even when it fails, so a broken source is not retried every minute.

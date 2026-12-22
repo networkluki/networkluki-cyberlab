@@ -318,8 +318,7 @@ class CollectDueCommandTests(StoreTestCase):
 
     def test_failure_while_reading_the_watchlist_is_reported(self):
         with patch.object(Store, "list_intel_watches", side_effect=sqlite3.OperationalError("database is locked")):
-            status, _, errors = self.run_command()
-        self.assertEqual((status, errors), (1, "Infrastructure-intel collection stopped: database is locked\n"))
+            self.assertEqual(self.run_command(), (1, "Could not read the watchlist: database is locked\n", ""))
 
 
 class TestFileNameTests(StoreTestCase):

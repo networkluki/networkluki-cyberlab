@@ -149,7 +149,7 @@ class IntelUiTests(unittest.TestCase):
         text = (Path(str(target) + ".graphml")).read_text(encoding="utf-8")
         self.assertIn('edgedefault="directed"', text)
         self.assertIn("shared.example", text)
-        self.assertIn("Exported 3 entities", self.window.status.text())
+        self.assertIn("Exported · entities: 3", self.window.status.text())
 
     def test_export_requires_a_graph_and_confirms_appended_suffix_overwrite(self):
         with patch.object(ui, "show_message") as message, patch.object(ui.QFileDialog, "getSaveFileName") as dialog:

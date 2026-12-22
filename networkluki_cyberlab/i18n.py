@@ -758,7 +758,9 @@ SWEDISH: dict[str, str] = {
     "Could not read the graph": "Kunde inte läsa grafen",
     "Nothing to export": "Inget att exportera",
     "Collect a seed or show a graph before exporting.": "Samla in en startpunkt eller visa en graf innan du exporterar.",
-    "Exported {entities} entities and {relations} relations": "Exporterat · entiteter: {entities} · relationer: {relations}",
+    "Exported · entities: {entities} · relations: {relations}": "Exporterat · entiteter: {entities} · relationer: {relations}",
+    " Values not stored: {count} · listed under graph_update.skipped.":
+        " Värden som inte sparades: {count} · finns under graph_update.skipped.",
     "No graph": "Ingen graf",
     "Collect a seed or focus on an entity before asking for an analysis.":
         "Samla in en startpunkt eller fokusera på en entitet innan du ber om en analys.",

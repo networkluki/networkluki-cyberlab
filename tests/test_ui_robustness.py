@@ -173,8 +173,50 @@ class StoredDataTests(WindowTests):
                           self.window.stat_files.text()), ("14", "2", "4"))
 
 
+    def test_pasted_project_name_opens_the_stored_project(self):
+        self.window.project.setText("Case\u00a01")
+        self.assertEqual(self.window.project.text(), "Case 1")
+        self.run_job("evidence", {"operation": "acquisition", "source_path": "disk.raw", "sha256": "a" * 64})
+        self.assertEqual(len(self.store.list_custody_events("Case 1")), 1)
+        self.window.history.selectRow(0)
+        self.app.processEvents()
+        self.window.create_review_task()
+        self.assertEqual([task["source_record_id"] for task in self.store.list_tasks("Case 1")],
+                         [self.store.list_results("Case 1")[0]["id"]])
+
+    def test_project_saved_under_a_pasted_name_stays_open_under_it(self):
+        self.execute("INSERT INTO results(project, module, created_at, payload) VALUES ('Case\u00a01', 'web', '', '{}')")
+        self.window.project.setText("Case\u00a01")
+        self.assertEqual(self.window.project.text(), "Case\u00a01")
+        self.assertEqual(self.window.history.rowCount(), 1)
+
+    def test_undecodable_file_names_are_shown_as_they_are_saved(self):
+        self.run_job("project", {"root": "r\udce4kning"})
+        shown = json.loads(self.window.result_views["project"].toPlainText())
+        self.assertEqual(shown, self.store.list_results(PROJECT)[0]["result"])
+        self.assertIn("kning", shown["root"])
+        self.assertNotIn("\udce4", shown["root"])
+
+
 @unittest.skipUnless(QT_AVAILABLE, "Install project dependencies for GUI tests")
 class UntrustedTextTests(WindowTests):
+    def test_replace_question_shows_the_file_name_literally(self):
+        self.store.ingest_intel(PROJECT, collection("example.com"))
+        self.window.refresh_intel()
+        questions = []
+
+        def question(_parent, _title, text):
+            questions.append(text)
+            return ui.QMessageBox.StandardButton.No
+
+        name = "a&lt;b&gt;c"  # Windows does not allow < and > in a file name
+        (self.root / f"{name}.graphml").write_text("keep", encoding="utf-8")
+        with patch.object(ui.QFileDialog, "getSaveFileName", return_value=(str(self.root / name), "")), \
+                patch.object(ui.QMessageBox, "question", side_effect=question):
+            self.window.export_intel_graph()
+        self.assertEqual([QTextDocumentFragment.fromHtml(text).toPlainText() for text in questions],
+                         [f"{name}.graphml already exists. Replace it?"])
+
     def test_graph_tooltip_shows_markup_literally_and_opens_no_image(self):
         image = QImage(40, 40, QImage.Format.Format_RGB32)
         image.fill(QColor("#ff00ff"))
@@ -488,6 +530,18 @@ class JobTests(WindowTests):
                 self.assertTrue(window.result_summaries["intel"].text().endswith(f" {title}: disk full"))
         window.project.setText("Another case")  # the note names a seed of the previous project
         self.assertTrue(window.intel_auto_problem.isHidden())
+
+    def test_values_that_were_not_stored_are_named_in_the_summary(self):
+        found = collection("example.com")
+        found["observations"].append({"kind": "domain", "value": "shared.example", "provenance": "dns",
+                                      "payload": {"records": "x" * 300_000}})
+        self.run_job("intel", found)
+        self.assertIn(" Values not stored: 1 · listed under graph_update.skipped.",
+                      self.window.result_summaries["intel"].text())
+        skipped = self.window.last_records["intel"]["result"]["graph_update"]["skipped"]
+        self.assertEqual([item["subject"] for item in skipped], ["shared.example"])
+        self.window.set_language("sv")
+        self.assertIn("Värden som inte sparades: 1", self.window.result_summaries["intel"].text())
 
     def test_a_run_started_with_the_button_still_shows_its_failure(self):
         self.watch("example.com")

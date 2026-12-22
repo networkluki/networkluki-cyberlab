@@ -104,7 +104,7 @@ class DiskLayoutTests(TemporaryImage):
         self.assertIn("leftover", result["filesystems"][-1]["note"])
         report = self.report(result)
         self.assertIn("scheme: MBR; partitions: 2", report)
-        self.assertIn("whole image (leftover or hybrid): ext4 (label OLDFS)", report)
+        self.assertIn("whole image (leftover or hybrid): ext4 (label `OLDFS`)", report)
 
     def test_hybrid_iso_keeps_its_mbr_partitions(self):
         image = blank()
@@ -128,6 +128,7 @@ class DiskLayoutTests(TemporaryImage):
         self.assertEqual(self.found(unconfirmed), {"whole image": "FAT32", "unconfirmed MBR partition 1": "not recognized"})
         self.assertFalse(unconfirmed["mbr"]["active"])
         self.assertIn("Not confirmed", unconfirmed["mbr"]["problems"][0])
+        self.assertIn("- MBR problem: Not confirmed", self.report(unconfirmed))
         ntfs(image, 2048 * SECTOR)
         confirmed = self.analyze(image)
         self.assertEqual(confirmed["partition_scheme"], "MBR")
@@ -329,6 +330,12 @@ class DiskLayoutTests(TemporaryImage):
 class MemoryScanTests(TemporaryImage):
     def scan(self, data: bytes) -> dict:
         return lab.analyze_memory_image(self.write(data))
+
+    def test_report_states_how_many_key_markers_were_found(self):
+        result = self.scan(b"-----BEGIN RSA PRIVATE KEY-----\n" * 60)
+        self.assertEqual((result["private_key_markers"]["count"], len(result["private_key_markers"]["offsets"])), (60, 50))
+        report = lab.case_report("Case", "Examiner", [{"id": 1, "module": "memory", "result": result}], [], {"valid": True})
+        self.assertIn("Private key markers: 60 found, the first 50 offsets recorded", report)
 
     def values(self, result: dict, name: str) -> list[str]:
         return [item["value"] for item in result["indicators"][name]["items"]]

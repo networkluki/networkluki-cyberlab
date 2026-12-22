@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import json
 import logging
+import sqlite3
 import sys
 import threading
 from pathlib import Path
@@ -56,10 +57,10 @@ _TEXT_SETTERS = {"text": "setText", "placeholder": "setPlaceholderText", "toolti
                  "accessible": "setAccessibleName", "prefix": "setPrefix", "plain": "setPlainText"}
 
 
-def literal_tooltip(text: str) -> str:
-    """Return tooltip text that shows collected data literally.
+def literal_text(text: str) -> str:
+    """Return text that tooltips and static message boxes show literally.
 
-    Qt guesses the format of a tooltip and has no plain-text switch for it. Markup in a registrant or
+    Qt guesses the format there and has no plain-text switch for it. Markup in a registrant or
     certificate name would be rendered, and an image path in it opened, when the pointer rests on the node.
     """
     return "<qt>" + html.escape(text).replace("\n", "<br>") + "</qt>"
@@ -89,7 +90,7 @@ class _GraphEdge(QGraphicsLineItem):
                   provenance=edge["provenance"], first=edge["first_seen"][:19], last=edge["last_seen"][:19])
         if edge.get("ended_at"):
             text += "\n" + tr("ENDED {time}", time=edge["ended_at"][:19])
-        self.setToolTip(literal_tooltip(text))
+        self.setToolTip(literal_text(text))
 
     def refresh(self) -> None:
         self.setLine(QLineF(self.source.pos(), self.target.pos()))
@@ -118,7 +119,7 @@ class _GraphNode(QGraphicsEllipseItem):
 
     def retranslate(self) -> None:
         node = self.node
-        self.setToolTip(literal_tooltip(tr("{kind}: {value}\nfirst seen {first}\nlast seen {last}", kind=node["kind"],
+        self.setToolTip(literal_text(tr("{kind}: {value}\nfirst seen {first}\nlast seen {last}", kind=node["kind"],
                                            value=node["value"], first=node["first_seen"][:19],
                                            last=node["last_seen"][:19])))
 
@@ -248,7 +249,7 @@ class StatusLabel(QLabel):
 
     def event(self, event) -> bool:
         if event.type() == QEvent.Type.ToolTip and self.shown_text() != self.text():
-            QToolTip.showText(event.globalPos(), literal_tooltip(self.text()), self)
+            QToolTip.showText(event.globalPos(), literal_text(self.text()), self)
             return True
         return super().event(event)
 
@@ -1899,7 +1900,8 @@ class MainWindow(QMainWindow):
             path += suffix
             # The dialog confirmed overwriting the name it returned, not the name with the added suffix.
             if Path(path).exists() and QMessageBox.question(
-                    self, tr("Replace file?"), tr("{name} already exists. Replace it?", name=Path(path).name)) \
+                    self, tr("Replace file?"),
+                    literal_text(tr("{name} already exists. Replace it?", name=Path(path).name))) \
                     != QMessageBox.StandardButton.Yes:
                 return
         try:
@@ -1911,7 +1913,7 @@ class MainWindow(QMainWindow):
             LOGGER.exception("Could not export graph")
             show_message(self, "Export failed", str(exc))
             return
-        self._set_status("Exported {entities} entities and {relations} relations",
+        self._set_status("Exported · entities: {entities} · relations: {relations}",
                          entities=Number(len(graph["nodes"])), relations=Number(len(graph["edges"])))
 
     def prepare_intel_ai(self) -> None:
@@ -1939,6 +1941,15 @@ class MainWindow(QMainWindow):
 
     def _project_changed(self, text: str) -> None:
         project = text.strip()
+        if project and not project.isprintable():
+            # Show the name a pasted label is stored under, so that saved records match the open project.
+            try:
+                stored = self.store.project_name(project)
+            except (OSError, ValueError, sqlite3.Error):
+                stored = project
+            if stored != project:
+                self.project.setText(stored)  # calls this method again with the stored name
+                return
         if project == self.visible_project:
             return
         self.visible_project = project
@@ -2333,13 +2344,16 @@ class MainWindow(QMainWindow):
                 self._set_text(self.result_summaries[module],
                                "Complete · this result is only available in this window. Export it to keep a copy.")
         else:
-            self._show_output(self.result_views[module], json.dumps(result, ensure_ascii=False, indent=2))
+            # The saved copy shows undecodable file names escaped, as History and exports do.
+            self._show_output(self.result_views[module], json.dumps(record["result"], ensure_ascii=False, indent=2))
             qualifier = Text("Review required" if module == "code_review" and result.get("findings") else "Complete")
             if module == "evidence" and result.get("outcome") == "mismatch":
                 qualifier = Text("HASH MISMATCH")
             if module == "intel" and (result.get("dnssec") or {}).get("status") in ("bogus", "indeterminate"):
                 qualifier = Text("DNSSEC {status} for {domain}", status=result["dnssec"]["status"].upper(),
                                  domain=result["dnssec"]["domain"])
+            if module == "intel" and not note and (skipped := result["graph_update"].get("skipped_total")):
+                note = Text(" Values not stored: {count} · listed under graph_update.skipped.", count=Number(skipped))
             if saved:
                 self._set_text(self.result_summaries[module], "{qualifier} · saved to project {project}.{custody}",
                                qualifier=qualifier, project=self.active_project, custody=note)

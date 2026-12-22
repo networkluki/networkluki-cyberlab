@@ -466,6 +466,10 @@ class CaseRecordsTests(TemporaryCase):
     def test_modules_match_the_report(self):
         self.assertEqual(storage.CASE_MODULES, (*lab.LAB_MODULES, "assistant"))
 
+    def test_pasted_project_name_finds_the_evidence_of_the_case(self):
+        records, omitted = self.store.case_records("Case\u200b")
+        self.assertEqual(([record["id"] for record in records], omitted), ([2, 1], {}))
+
     def test_results_of_other_modules_do_not_use_up_the_limit(self):
         self.fill("intel", 1000)
         self.fill("metadata", 3, project="Other")
@@ -770,12 +774,13 @@ class FilesystemTimeTests(TemporaryCase):
         os.utime(path, ns=(OLD_NS, OLD_NS))
         os.utime(folder, ns=(OLD_NS, OLD_NS))
         result = lab.acquire_evidence(str(path))
-        lab.extract_metadata(str(path))
+        others = [analyze(str(path)) for analyze in (lab.analyze_disk_image, lab.analyze_memory_image, lab.extract_metadata)]
         lab.build_timeline(str(folder))
         self.assertEqual(path.stat().st_atime_ns, OLD_NS)
         self.assertEqual(folder.stat().st_atime_ns, OLD_NS)
-        self.assertTrue(result["access_time_preserved"])
-        self.assertNotIn("last-access time", " ".join(result["limitations"]))
+        for item in (result, *others):
+            self.assertTrue(item["access_time_preserved"], item["operation"])
+            self.assertNotIn("last-access time", " ".join(item["limitations"]))
 
     def test_without_a_quiet_open_the_result_and_the_report_say_so(self):
         path = self.write("evidence.bin", b"evidence")
@@ -789,6 +794,12 @@ class FilesystemTimeTests(TemporaryCase):
             return original(name, flags, *arguments, **options)
 
         with mock.patch.object(forensics.os, "open", refuse):
+            for analyze in (lab.analyze_disk_image, lab.analyze_memory_image, lab.extract_metadata):
+                with self.subTest(analyze=analyze.__name__):
+                    other = analyze(path)
+                    self.assertIs(other["access_time_preserved"], False)
+                    self.assertIn("last-access time", " ".join(other["limitations"]))
+                    os.utime(path, ns=(OLD_NS, OLD_NS))
             result = lab.acquire_evidence(path)
         self.assertEqual(result["sha256"], hashlib.sha256(b"evidence").hexdigest())
         self.assertIs(result["access_time_preserved"], False)

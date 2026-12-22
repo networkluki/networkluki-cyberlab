@@ -257,7 +257,7 @@ def normalize_sha256(value: str) -> str:
 # --------------------------------------------------------------------------- evidence
 
 _ACCESS_TIME_LIMITATION = (
-    "Hashing may have updated the file's last-access time, because this system or the file's owner does not allow "
+    "Reading may have updated the file's last-access time, because this system or the file's owner does not allow "
     "reading without that. accessed_utc is the value from before this run.")
 
 
@@ -614,6 +614,7 @@ def analyze_disk_image(path: str, cancel: threading.Event | None = None) -> dict
             result.update(_disk_layout(stream, head, total, cancel))
         _check_cancel(cancel)
         _verify_unchanged(source, stream, before)
+        result["access_time_preserved"] = _access_time_kept(stream, before)
     result["limitations"] = [
         "Only partition tables and filesystem headers were read; files inside filesystems are not enumerated.",
         "To review file-level activity, mount a verified copy read-only (ro,noexec,nodev,nosuid) and run Timeline.",
@@ -621,6 +622,8 @@ def analyze_disk_image(path: str, cancel: threading.Event | None = None) -> dict
     ]
     if result["partition_scheme"] == "MBR":
         result["limitations"].append(f"An MBR does not record its sector size; offsets and sizes assume {result['sector_bytes']}-byte sectors.")
+    if not result["access_time_preserved"]:
+        result["limitations"].append(_ACCESS_TIME_LIMITATION)
     return result
 
 
@@ -898,6 +901,7 @@ def analyze_memory_image(path: str, cancel: threading.Event | None = None) -> di
         sets = {name: _IndicatorSet() for name in ("urls", "ipv4", "emails")}
         keywords: dict[str, dict] = {}
         key_markers: list[int] = []
+        key_marker_count = 0
         scan_limit = min(total, MAX_MEMORY_SCAN_BYTES)
         stream.seek(0)
         position, carry, owned_from = 0, b"", 0
@@ -965,18 +969,20 @@ def analyze_memory_image(path: str, cancel: threading.Event | None = None) -> di
                         if encoding not in signal["encodings"]:
                             signal["encodings"].append(encoding)
                 for match in anchors(_PRIVATE_KEY):
-                    if len(key_markers) < 50:
+                    key_marker_count += 1
+                    if len(key_markers) < MAX_KEY_OFFSETS:
                         key_markers.append(text.offset(match.start()))
             owned_from = owned_to
             carry = buffer[max(0, owned_to - base - SCAN_CONTEXT):]
         _check_cancel(cancel)
         _verify_unchanged(source, stream, before)
+        access_time_kept = _access_time_kept(stream, before)
     result = _identity(source, before)
     result.update({
-        "operation": "memory_image", "image": image, "bytes_scanned": scan_limit,
+        "operation": "memory_image", "access_time_preserved": access_time_kept, "image": image, "bytes_scanned": scan_limit,
         "scan_truncated": total > scan_limit, "indicators": {name: item.export() for name, item in sets.items()},
         "review_signals": [keywords[name] for name in sorted(keywords)],
-        "private_key_markers": {"offsets": sorted(key_markers),
+        "private_key_markers": {"count": key_marker_count, "offsets": sorted(key_markers),
                                 "note": "Only offsets are recorded; key material is never copied into results."},
         "limitations": [
             "This is a byte-level indicator scan, not structure-aware memory analysis: no processes, "
@@ -990,6 +996,8 @@ def analyze_memory_image(path: str, cancel: threading.Event | None = None) -> di
             f"Only the first {MAX_MEMORY_SCAN_BYTES:,} bytes are scanned.",
         ],
     })
+    if not access_time_kept:
+        result["limitations"].append(_ACCESS_TIME_LIMITATION)
     return result
 
 
@@ -1444,6 +1452,7 @@ def extract_metadata(path: str, cancel: threading.Event | None = None) -> dict:
             embedded = {"parser_error": _clean(f"{type(exc).__name__}: {exc}")}
         _check_cancel(cancel)
         _verify_unchanged(source, stream, before)
+        access_time_kept = _access_time_kept(stream, before)
     filesystem = {"mode": stat.filemode(before.st_mode), "inode": before.st_ino, "links": before.st_nlink,
                   "modified_utc": _iso_ns(before.st_mtime_ns), "accessed_utc": _iso_ns(before.st_atime_ns)}
     if os.name == "posix":
@@ -1452,12 +1461,14 @@ def extract_metadata(path: str, cancel: threading.Event | None = None) -> dict:
     if birth is not None:
         filesystem["created_utc"] = _iso_ns(birth)
     result = _identity(source, before)
-    result.update({"operation": "metadata", "sha256": sha256, "detected_type": kind,
+    result.update({"operation": "metadata", "sha256": sha256, "access_time_preserved": access_time_kept, "detected_type": kind,
                    "filesystem_metadata": filesystem, "embedded_metadata": embedded,
                    "limitations": ["Embedded metadata is author-controlled and trivially edited; corroborate it with "
                                    "independent sources.",
                                    "EXIF/PDF times often lack a timezone; they are reported as recorded.",
                                    "Filesystem times describe this copy, which may differ from the original medium."]})
+    if not access_time_kept:
+        result["limitations"].append(_ACCESS_TIME_LIMITATION)
     return result
 
 
@@ -1808,6 +1819,7 @@ def _finding_lines(record: dict) -> list[str]:
         if gpt.get("entries_truncated"):
             lines.append(f"The GPT declares {_cell(gpt.get('entries_declared'))} entries; not all of them were read.")
         lines += [f"GPT problem: {_cell(problem)}" for problem in gpt.get("problems") or []]
+        lines += [f"MBR problem: {_cell(problem)}" for problem in (result.get("mbr") or {}).get("problems") or []]
         return lines
     if module == "memory":
         indicators = result.get("indicators", {})

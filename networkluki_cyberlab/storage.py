@@ -611,10 +611,11 @@ class Store:
             raise ValueError("Collection structure is invalid or exceeds limits")
         now = datetime.now(timezone.utc).isoformat()
         summary = {"run_at": now, "snapshots_new": 0, "snapshots_unchanged": 0, "edges_new": 0,
-                   "edges_restored": 0, "edges_ended": 0, "changes": 0, "skipped": []}
+                   "edges_restored": 0, "edges_ended": 0, "changes": 0, "skipped": [], "skipped_total": 0}
         unsure: set[tuple] = set()  # (kind, value, source) of entities with a relation that was skipped
 
         def skip(source: str, subject: object, error: Exception) -> None:
+            summary["skipped_total"] += 1
             if len(summary["skipped"]) < 100:
                 summary["skipped"].append({"source": source, "subject": _intel._clean(subject, 120),
                                            "error": _intel._clean(error)})

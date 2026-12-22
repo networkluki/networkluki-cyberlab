@@ -1329,7 +1329,7 @@ def collect_due(store, now: datetime | None = None, log=print) -> int:
                 failures += 1
                 log(f"{name} failed: no source answered; {len(errors)} source error(s), first: {errors[0]['error']}")
             else:
-                skipped = f", {len(update['skipped'])} value(s) not stored" if update["skipped"] else ""
+                skipped = f", {update['skipped_total']} value(s) not stored" if update["skipped"] else ""
                 log(f"{name} collected; {update['changes']} change(s), {len(errors)} source error(s){skipped}")
         except Exception as exc:  # one failing seed must not stop the others
             failures += 1
