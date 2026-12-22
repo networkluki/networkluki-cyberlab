@@ -14,6 +14,8 @@ import threading
 import time
 from urllib.parse import quote, urlsplit, urlunsplit
 
+from . import __version__
+
 
 MAX_PORTS = 128
 CONNECT_TIMEOUT = 0.6
@@ -61,6 +63,11 @@ def _validated_ip(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
     return address
 
 
+def _is_own_endpoint(local: tuple, address: ipaddress.IPv4Address | ipaddress.IPv6Address, port: int) -> bool:
+    """Compare the local end only: the peer name is gone if a real service has already closed the connection."""
+    return local[1] == port and ipaddress.ip_address(local[0]) == address
+
+
 def tcp_scan(target: str, ports: str, cancel: threading.Event | None = None) -> dict:
     """Perform ordinary TCP connections against one IP, without privilege escalation."""
     _check_cancel(cancel)
@@ -80,6 +87,11 @@ def tcp_scan(target: str, ports: str, cancel: threading.Event | None = None) -> 
                 is_open = code == 0
                 if code:
                     error = f"Connection not established (OS error {code})."
+                elif _is_own_endpoint(connection.getsockname(), address, port):
+                    # The system picked the target port as the source port, so TCP connected the
+                    # socket to itself. That can only happen when no service listens there.
+                    is_open = False
+                    error = "The connection reached the scan's own socket; no service is listening."
         except OSError as exc:
             is_open = False
             error = str(exc)
@@ -201,7 +213,47 @@ def _parse_url(url: str) -> tuple[str, str, int, str, str, str]:
     return parsed.scheme, host, port, host_header, request_target, normalized_url
 
 
-def _read_headers(connection: socket.socket, deadline: float, cancel: threading.Event | None) -> tuple[int, str, http.client.HTTPMessage]:
+def _parse_headers(block: bytes) -> tuple[http.client.HTTPMessage, list[str]]:
+    """Parse a header block and return notes about malformed lines.
+
+    http.client stops at the first malformed line, which would report every later header as missing.
+    Skip only that line instead, as browsers do.
+    """
+    headers = http.client.parse_headers(io.BytesIO(block))
+    if not headers.defects and not headers.get_payload():
+        return headers, []
+    lines: list[bytes] = []
+    skipped = repaired = 0
+    previous_kept = False
+    for raw_line in block.split(b"\n"):
+        if raw_line in (b"", b"\r"):
+            break
+        # A bare CR also ends a line in http.client's parser; keep that, so redaction sees the same names.
+        for line in filter(None, raw_line.split(b"\r")):
+            if line[:1] in (b" ", b"\t"):
+                if previous_kept:
+                    lines.append(line)
+                else:
+                    skipped += 1
+                continue
+            match = re.match(rb"([!-9;-~]+)([ \t]*):", line)
+            previous_kept = match is not None
+            if match is None:
+                skipped += 1
+                continue
+            repaired += bool(match.group(2))
+            lines.append(match.group(1) + line[match.end() - 1:])
+    notes = []
+    if skipped:
+        notes.append(f"{skipped} malformed response header line(s) were skipped; a header sent on such a line is not reported.")
+    if repaired:
+        notes.append(f"{repaired} response header name(s) had whitespace before the colon, which was removed; "
+                     "some clients may ignore these headers.")
+    return http.client.parse_headers(io.BytesIO(b"\r\n".join([*lines, b"", b""]))), notes
+
+
+def _read_headers(connection: socket.socket, deadline: float,
+                  cancel: threading.Event | None) -> tuple[int, str, http.client.HTTPMessage, list[str]]:
     received = bytearray()
     total = 0
     interim_responses = 0
@@ -217,13 +269,13 @@ def _read_headers(connection: socket.socket, deadline: float, cancel: threading.
                 raise OSError("The peer did not return a supported HTTP/1.x status line.")
             status = int(match.group(1))
             reason = (match.group(2) or b"").decode("iso-8859-1")
-            headers = http.client.parse_headers(io.BytesIO(rest))
+            headers, header_notes = _parse_headers(rest)
             if 100 <= status < 200 and status != 101:
                 interim_responses += 1
                 if interim_responses > 4:
                     raise OSError("Too many interim HTTP responses.")
                 continue
-            return status, reason, headers
+            return status, reason, headers, header_notes
         connection.settimeout(min(0.25, _remaining(deadline)))
         try:
             part = connection.recv(min(4096, MAX_HEADER_BYTES - total + 1))
@@ -287,11 +339,11 @@ def web_probe(url: str, cancel: threading.Event | None = None) -> dict:
         _check_cancel(cancel)
         request = (
             f"HEAD {request_target} HTTP/1.1\r\nHost: {host_header}\r\n"
-            "User-Agent: NetworkLuki-CyberLab/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+            f"User-Agent: NetworkLuki-CyberLab/{__version__}\r\nAccept: */*\r\nConnection: close\r\n\r\n"
         ).encode("ascii")
         connection.settimeout(_remaining(deadline))
         connection.sendall(request)
-        status, reason, raw_headers = _read_headers(connection, deadline, cancel)
+        status, reason, raw_headers, header_notes = _read_headers(connection, deadline, cancel)
     finally:
         connection.close()
     _check_cancel(cancel)
@@ -328,6 +380,7 @@ def web_probe(url: str, cancel: threading.Event | None = None) -> dict:
         "The first validated DNS address was pinned for this connection; other addresses were not tested.",
         "Stored URL queries and fragments are redacted; Location and Content-Location also omit embedded credentials.",
         "This is partial redaction: URL paths, custom headers and other response text may still contain sensitive data.",
+        *header_notes,
     ]
     if 300 <= status < 400:
         notes.append("A redirect was returned and was not followed.")
