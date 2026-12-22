@@ -199,6 +199,16 @@ def _read_name(message: bytes, offset: int) -> tuple[str, int]:
     return ".".join(labels), (end if end is not None else offset)
 
 
+def _read_exact_name(message: bytes, offset: int) -> tuple[str, int]:
+    """Like _read_name, with dots and unprintable bytes inside a label escaped. Answers are matched to the queried name
+    by this text, so the single label "www.example" must not read as the two labels "www" and "example"."""
+    try:
+        labels, end = _dnssec._read_name(message, offset)
+    except ValueError as exc:
+        raise SourceError(f"{exc}.") from exc
+    return _dnssec.name_to_text(labels), end
+
+
 def _rdata(message: bytes, rtype: int, start: int, size: int):
     data = message[start:start + size]
     if len(data) != size:
@@ -207,7 +217,9 @@ def _rdata(message: bytes, rtype: int, start: int, size: int):
         return str(ipaddress.IPv4Address(data))
     if rtype == 28 and size == 16:
         return str(ipaddress.IPv6Address(data))
-    if rtype in (2, 5, 12):
+    if rtype == 5:
+        return _read_exact_name(message, start)[0]
+    if rtype in (2, 12):
         return _read_name(message, start)[0]
     if rtype == 15 and size >= 3:
         return {"preference": struct.unpack(">H", data[:2])[0], "exchange": _read_name(message, start + 2)[0]}
@@ -246,7 +258,7 @@ def _parse_response(message: bytes, query_id: int, name: str, rtype: int) -> dic
         raise SourceError("DNS response question does not match the query.")
     answers = []
     for _ in range(min(ancount, 100)):
-        owner, offset = _read_name(message, offset)
+        owner, offset = _read_exact_name(message, offset)
         if offset + 10 > len(message):
             raise SourceError("Truncated DNS record.")
         answer_type, answer_class, ttl, size = struct.unpack(">HHIH", message[offset:offset + 10])
@@ -657,21 +669,43 @@ def _host(value: str) -> str | None:
         return None
 
 
+def _follow_answers(answers: list[dict], name: str, rtype: str) -> tuple[list[dict], list]:
+    """Return the CNAMEs that lead from name to rtype data, and that data without repeated records.
+
+    Records with any other owner name were not asked for and are ignored: a resolver can add them to a signed answer
+    without breaking it. The DNSSEC validator walks the same way, so its verdict covers exactly what is returned here.
+    """
+    aliases, data, seen, pending = [], [], {name}, [name]
+    while pending:
+        owner = pending.pop()
+        direct = [answer["data"] for answer in answers if answer["type"] == rtype and answer["name"] == owner]
+        data += [value for index, value in enumerate(direct) if value not in direct[:index]]
+        if direct:
+            continue  # a name with data of its own is not an alias
+        found = [answer["data"] for answer in answers if answer["type"] == "CNAME" and answer["name"] == owner]
+        for target in dict.fromkeys(found):
+            aliases.append({"owner": owner, "target": target})
+            if target not in seen:
+                seen.add(target)
+                pending.append(target)
+    return aliases, data
+
+
 def _validate_dnssec(domain: str, raw: dict[str, bytes], options: dict, budget: Budget, cancel) -> dict:
     """Validate the chain of trust and the collected responses; never raises for DNS failures."""
     def query(name: tuple, code: int) -> bytes:
         _check_cancel(cancel)
-        budget.take("dns")
         rtype = TYPE_NAMES[code]
         try:
+            budget.take("dns")
             return dns_query(options["resolver"], _dnssec.name_to_text(name).rstrip("."), rtype, cancel, dnssec=True)["raw"]
+        except SourceError as exc:
+            raise _dnssec.LookupFailed(_clean(str(exc))) from exc
         except OSError as exc:
-            raise SourceError(f"DNSSEC {rtype} query failed: {exc}") from exc
+            raise _dnssec.LookupFailed(_clean(f"DNSSEC {rtype} query failed: {exc}")) from exc
 
-    try:
-        return _dnssec.validate_domain(domain, raw, query, TYPE_CODES, options.get("trust_anchors", _dnssec.ROOT_TRUST_ANCHORS))
-    except SourceError as exc:
-        return {"status": "indeterminate", "reason": _clean(str(exc)), "chain": [], "rrsets": {}}
+    return _dnssec.validate_domain(domain, raw, query, TYPE_CODES, options.get("trust_anchors", _dnssec.ROOT_TRUST_ANCHORS),
+                                   checkpoint=lambda: _check_cancel(cancel))
 
 
 def _collect_dns_domain(state: _Collection, domain: str, options: dict, budget: Budget, cancel) -> list[str]:
@@ -690,17 +724,15 @@ def _collect_dns_domain(state: _Collection, domain: str, options: dict, budget: 
         if validate:
             raw[rtype] = response["raw"]
         rcodes[rtype] = response["rcode"]
-        records[rtype] = sorted((a["data"] for a in response["answers"] if a["type"] == rtype),
-                                key=lambda item: json.dumps(item, sort_keys=True))
-        for answer in response["answers"]:
-            if answer["type"] == "CNAME":
-                records.setdefault("CNAME", [])
-                if {"owner": answer["name"], "target": answer["data"]} not in records["CNAME"]:
-                    records["CNAME"].append({"owner": answer["name"], "target": answer["data"]})
+        aliases, data = _follow_answers(response["answers"], domain, rtype)
+        records[rtype] = sorted(data, key=lambda item: json.dumps(item, sort_keys=True))
+        for alias in aliases:
+            if alias not in records.setdefault("CNAME", []):
+                records["CNAME"].append(alias)
     try:
         budget.take("dns")
         dmarc = dns_query(resolver, f"_dmarc.{domain}", "TXT", cancel, dnssec=validate)
-        records["DMARC"] = sorted(a["data"] for a in dmarc["answers"] if a["type"] == "TXT")
+        records["DMARC"] = sorted(_follow_answers(dmarc["answers"], f"_dmarc.{domain}", "TXT")[1])
         if validate:
             raw["DMARC"] = dmarc["raw"]
     except (SourceError, OSError) as exc:
@@ -709,9 +741,9 @@ def _collect_dns_domain(state: _Collection, domain: str, options: dict, budget: 
         return []
     payload = {"resolver": resolver, "records": records, "rcodes": rcodes}
     if validate:
-        payload["dnssec"] = _validate_dnssec(domain, raw, options, budget, cancel)
-        if payload["dnssec"]["status"] == "bogus":
-            state.fail("dnssec", domain, SourceError(f"DNSSEC validation failed: {payload['dnssec'].get('reason') or 'bogus RRset'}"))
+        validation = payload["dnssec"] = _validate_dnssec(domain, raw, options, budget, cancel)
+        if validation["status"] == "bogus":
+            state.fail("dnssec", domain, SourceError(f"DNSSEC validation failed: {validation['reason']}"))
     state.observe("domain", domain, "dns", payload)
     me = ("domain", domain)
     for item in records.get("CNAME", []):
@@ -1031,8 +1063,9 @@ def collect(seed: str, options: dict | None = None, cancel: threading.Event | No
             "limitations": ["Observations are claims by DNS, RDAP, CT and routing sources; they do not prove ownership "
                             "or control.",
                             "Related names from certificates and DNS are recorded but not collected recursively.",
-                            "With DNSSEC validation selected, the seed domain's own records are validated from the "
-                            "root trust anchor; CNAME targets in other zones, PTR names and related names are not.",
+                            "With DNSSEC validation selected, the seed domain's records are validated from the root "
+                            "trust anchor, including the CNAME targets they are reached through; PTR names and "
+                            "related names are not.",
                             "Organizations are matched by name; different organizations can share a name."]}
 
 

@@ -62,7 +62,7 @@ def without_records(raw: bytes) -> bytes:
 
 class ChainReplayTests(unittest.TestCase):
     def test_verdicts_match_bind_except_documented_policy(self):
-        self.assertEqual(len(FIXTURE["bind_verdicts"]), 18)
+        self.assertEqual(len(FIXTURE["bind_verdicts"]), 49)
         for domain, bind in FIXTURE["bind_verdicts"].items():
             with self.subTest(domain=domain):
                 result = validate(domain)
@@ -260,12 +260,20 @@ class ReplayResolver:
     """UDP/TCP resolver on loopback answering from the recorded responses, with the query's ID."""
 
     def __init__(self):
-        self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.udp.bind(("127.0.0.1", 0))
-        self.port = self.udp.getsockname()[1]
-        self.tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.tcp.bind(("127.0.0.1", self.port))
+        for attempt in range(20):  # the TCP side of a free UDP port can be taken
+            self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self.udp.bind(("127.0.0.1", 0))
+            self.port = self.udp.getsockname()[1]
+            self.tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                self.tcp.bind(("127.0.0.1", self.port))
+                break
+            except OSError:
+                self.udp.close()
+                self.tcp.close()
+                if attempt == 19:
+                    raise
         self.tcp.listen()
         self.flags, self.stop, self.udp_limit, self.tcp_queries = [], threading.Event(), 1232, 0
         threading.Thread(target=self.serve_udp, daemon=True).start()
