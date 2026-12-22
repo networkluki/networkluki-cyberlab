@@ -190,6 +190,42 @@ class StoredDataTests(WindowTests):
         self.assertEqual(self.window.project.text(), "Case\u00a01")
         self.assertEqual(self.window.history.rowCount(), 1)
 
+    def test_damaged_custody_values_stop_neither_the_start_nor_the_verdict(self):
+        """Open the window on a log with one event for every custody column and every type of value in it."""
+        self.store.add_result(PROJECT, "web", {"status": 200})
+        self.store.add_task(PROJECT, "Check backups")
+        self.store.add_custody_event(PROJECT, "note", "Analyst", "Laptop", "a" * 64, record_id=1)
+        with contextlib.closing(sqlite3.connect(self.store.path)) as connection, connection:
+            # Damage does not respect the constraints of the table, so the copy has none.
+            connection.execute("CREATE TABLE damaged AS SELECT * FROM custody_events")
+            connection.execute("DROP TABLE custody_events")
+            connection.execute("ALTER TABLE damaged RENAME TO custody_events")
+            columns = [row[1] for row in connection.execute("PRAGMA table_info(custody_events)")]
+        columns.remove("id")
+        columns.remove("project")  # an event with another project is missing here; see test_storage_protection.py
+        expected = 1
+        for values, digests in ((("NULL", "7", "1.5", "''", "'text'", "x''", "x'00ff'"),
+                                 {"a" * 16 + "…", "—", "7…", "1.5…", "…", "text…", "b''…", "b'\\x00\\xff'…"}),
+                                (("CAST(x'ff' AS TEXT)",), {"b'\\xff'…"})):
+            with self.subTest(values=values):
+                for column in columns:
+                    for value in values:
+                        self.execute("INSERT INTO custody_events SELECT * FROM custody_events WHERE id = 1")
+                        self.execute(f"UPDATE custody_events SET id = NULL, {column} = {value} "
+                                     "WHERE rowid = (SELECT MAX(rowid) FROM custody_events)")
+                        expected += 1
+                window = self.open_window()
+                self.assertEqual((window.history.rowCount(), window.tasks.rowCount()), (1, 1))
+                self.assertEqual(window.custody_table.rowCount(), expected)
+                self.assertLessEqual(digests, {window.custody_table.item(row, 5).text() for row in range(expected)})
+                window.navigation.setCurrentRow(ui.LAB_PAGE)
+                window.lab_tabs.setCurrentIndex(window.lab_tabs.count() - 1)
+                with patch.object(ui, "show_message") as message:
+                    window.verify_custody()
+                self.assertEqual(message.call_args.args[1], "Custody chain invalid")
+                self.assertTrue(window.custody_status.isVisible())
+                self.assertTrue(window.custody_status.text().startswith("Chain INVALID · "), window.custody_status.text())
+
     def test_undecodable_file_names_are_shown_as_they_are_saved(self):
         self.run_job("project", {"root": "r\udce4kning"})
         shown = json.loads(self.window.result_views["project"].toPlainText())

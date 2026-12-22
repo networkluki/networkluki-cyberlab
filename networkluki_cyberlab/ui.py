@@ -1379,9 +1379,9 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _custody_cells(event: dict) -> tuple:
-        digest = event["evidence_sha256"]
+        digest = event["evidence_sha256"]  # as stored; in a damaged log any value can have another type
         return (event["sequence"], event["created_at"], tr(event["action"]), event["examiner"], event["evidence"],
-                digest[:16] + "…" if digest else "—", event["note"])
+                "—" if digest is None else str(digest)[:16] + "…", event["note"])
 
     def add_custody_entry(self) -> None:
         if self.worker is not None:

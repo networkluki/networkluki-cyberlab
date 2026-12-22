@@ -22,7 +22,7 @@ Saved results are never rewritten, so review these after upgrading:
 - **Memory images:** UTF-16LE text is searched for signals, IPv4 and e-mail addresses. Passwords in URLs are redacted much more completely, but not in every case; see known limitations.
 - **Metadata:** damaged EXIF, Office and PDF files give a note instead of a failed job. Metadata late in large TIFF and PNG files is found, macOS dates and birth times are read, and unset camera dates no longer appear as events.
 - **Access times:** on Linux, evidence is read without changing its last-access time where the system allows it. Otherwise the original time is recorded and the result says so.
-- **Custody:** the chain check reports an entry whose hash was removed. Logs from earlier versions verify as before. Evidence with a very long path gets its automatic entry.
+- **Custody:** the chain check reports an entry whose hash was removed. An entry with damaged content is shown and makes the chain invalid; before, it could stop the application from starting. Logs from earlier versions verify as before. Evidence with a very long path gets its automatic entry.
 
 ### Corrected: Infrastructure intel
 
