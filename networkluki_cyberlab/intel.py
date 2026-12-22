@@ -24,6 +24,7 @@ import math
 import random
 import re
 import secrets
+import selectors
 import socket
 import ssl
 import struct
@@ -416,47 +417,54 @@ def _interruptible(call, cancel: threading.Event | None, deadline: float, discar
     return outcome["value"]
 
 
-@contextmanager
-def _watchdog(cancel: threading.Event | None, deadline: float):
-    """Yield a function that registers a socket; the socket is shut down on cancel or at the deadline.
+class _DeadlineTLSSocket(ssl.SSLSocket):
+    """A TLS socket whose handshake, reads and writes end on cancel or at a deadline.
 
-    That ends whatever read or handshake is blocked on it. http.client drops its own reference to the socket as soon as
-    a response says "Connection: close", so the caller registers the socket itself. The reader sees the shutdown as an
-    ordinary end of data and must check cancel and the deadline afterwards.
+    The socket does not block; every operation waits in short steps and checks both in between. Shutting a blocked socket
+    down from another thread is not enough: Windows does not wake the waiting thread for that.
     """
-    sockets: list[socket.socket] = []
-    done = threading.Event()
 
-    def watch() -> None:
-        while not done.wait(0.05):
-            if (cancel is not None and cancel.is_set()) or time.monotonic() > deadline:
-                for sock in list(sockets):
-                    try:
-                        socket.socket.shutdown(sock, socket.SHUT_RDWR)  # leaves the TLS state to the reading thread
-                    except OSError:
-                        pass
+    cancel: threading.Event | None = None
+    deadline = math.inf
 
-    watcher = threading.Thread(target=watch, name="cyberlab-intel-watchdog", daemon=True)
-    watcher.start()
-    try:
-        yield sockets.append
-    finally:
-        done.set()
-        watcher.join(0.2)
+    def _in_steps(self, operation, *arguments):
+        while True:
+            _check_cancel(self.cancel)
+            if time.monotonic() > self.deadline:
+                raise TimeoutError("timed out")
+            try:
+                return operation(*arguments)
+            except ssl.SSLWantReadError:
+                event = selectors.EVENT_READ
+            except ssl.SSLWantWriteError:
+                event = selectors.EVENT_WRITE
+            with selectors.DefaultSelector() as selector:
+                selector.register(self, event)
+                selector.select(0.05)
+
+    def do_handshake(self, block: bool = False) -> None:
+        self._in_steps(super().do_handshake)
+
+    def recv_into(self, buffer, nbytes=None, flags=0) -> int:  # what http.client reads through
+        return self._in_steps(super().recv_into, buffer, nbytes, flags)
+
+    def send(self, data, flags=0) -> int:  # what sendall writes through
+        return self._in_steps(super().send, data, flags)
 
 
-def _connect_tls(address: str, server_name: str | None, context: ssl.SSLContext, cancel, deadline: float,
-                 register) -> ssl.SSLSocket:
+def _connect_tls(address: str, server_name: str | None, context: ssl.SSLContext, cancel, deadline: float) -> ssl.SSLSocket:
     """Connect to a validated, pinned address and finish the TLS handshake for server_name."""
     raw = _interruptible(lambda: socket.create_connection((address, 443), max(0.1, deadline - time.monotonic())),
                          cancel, deadline, lambda late: late.close())
-    try:  # wrap_socket detaches raw, so the handshake waits until the TLS socket is registered
+    context.sslsocket_class = _DeadlineTLSSocket
+    try:
         tls = context.wrap_socket(raw, server_hostname=server_name, do_handshake_on_connect=False)
     except BaseException:
         raw.close()
         raise
-    register(tls)
     try:
+        tls.cancel, tls.deadline = cancel, deadline
+        tls.setblocking(False)
         tls.do_handshake()
     except BaseException:
         tls.close()
@@ -571,31 +579,30 @@ def _fetch(host: str, target: str, cancel, max_bytes: int, timeout: float) -> tu
 
     address = _resolve_public(host, cancel, deadline)
     context = ssl.create_default_context()
-    with _watchdog(cancel, deadline) as register:
-        connection = _PinnedHTTPSConnection(host, timeout, context, lambda: _connect_tls(
-            address, host, context, cancel, deadline, register))
-        try:
-            connection.request("GET", target, headers={"User-Agent": USER_AGENT, "Accept-Encoding": "identity",
-                                                       "Accept": "application/rdap+json, application/json"})
-            with connection.getresponse() as response:
-                headers = {name.lower(): value for name, value in response.getheaders()}
-                if headers.get("content-encoding", "identity").lower() != "identity":
-                    raise SourceError(f"{host} returned compressed content.")
-                body = bytearray()
-                while True:
-                    part = response.read(65536)
-                    check_time()  # a socket that the watchdog shut down reads like the end of the body
-                    if not part:
-                        break
-                    body += part
-                    if len(body) > max_bytes:
-                        raise SourceError(f"{host} response exceeds {max_bytes:,} bytes.")
-                return response.status, headers, bytes(body)
-        except (OSError, http.client.HTTPException, ValueError) as exc:
-            check_time()
-            raise SourceError(f"{host} request failed: {exc}") from exc
-        finally:
-            connection.close()
+    connection = _PinnedHTTPSConnection(host, timeout, context, lambda: _connect_tls(
+        address, host, context, cancel, deadline))
+    try:
+        connection.request("GET", target, headers={"User-Agent": USER_AGENT, "Accept-Encoding": "identity",
+                                                   "Accept": "application/rdap+json, application/json"})
+        with connection.getresponse() as response:
+            headers = {name.lower(): value for name, value in response.getheaders()}
+            if headers.get("content-encoding", "identity").lower() != "identity":
+                raise SourceError(f"{host} returned compressed content.")
+            body = bytearray()
+            while True:
+                part = response.read(65536)
+                check_time()
+                if not part:
+                    break
+                body += part
+                if len(body) > max_bytes:
+                    raise SourceError(f"{host} response exceeds {max_bytes:,} bytes.")
+            return response.status, headers, bytes(body)
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        check_time()
+        raise SourceError(f"{host} request failed: {exc}") from exc
+    finally:
+        connection.close()
 
 
 # --------------------------------------------------------------------------- RDAP bootstrap
@@ -1192,8 +1199,7 @@ def _collect_tls(state: _Collection, address: str, server_name: str | None, canc
     deadline = time.monotonic() + TLS_TIMEOUT
     with state.source("tls", f"{server_name or address}:443"):
         try:
-            with _watchdog(cancel, deadline) as register, \
-                    _connect_tls(address, server_name, context, cancel, deadline, register) as tls:
+            with _connect_tls(address, server_name, context, cancel, deadline) as tls:
                 certificate, der = tls.getpeercert(), tls.getpeercert(binary_form=True)
                 version = tls.version()
         except (OSError, ValueError) as exc:

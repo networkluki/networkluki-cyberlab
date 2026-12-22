@@ -694,6 +694,25 @@ class TlsServerTests(ReliabilityTestCase):
                     self.assertIn(message, str(result))
                     self.assertLess(elapsed, 4)
 
+    def test_silent_server_does_not_hold_up_cancel_or_the_deadline(self):
+        def silent(start):
+            def handle(connection, stop):
+                connection.recv(4096)
+                connection.sendall(start)
+                stop.wait(8)
+            return handle
+        head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100000\r\n"
+        # On Windows, a shutdown from another thread does not wake a waiting read; the code must not rely on it.
+        with mock.patch.object(socket.socket, "shutdown", lambda *_arguments: None):
+            for title, start in (("no answer", b""), ("part of the headers", head), ("part of the body", head + b"\r\n{")):
+                port = self.serve(silent(start))
+                for limit, cancel_after, message in ((0.5, None, "timed out"), (7.0, 0.5, "Operation cancelled")):
+                    with self.subTest(title, message=message), self.connected_to(port):
+                        result, elapsed = self.timed(
+                            lambda cancel: intel._fetch("example.com", "/x", cancel, 10 ** 6, limit), cancel_after)
+                        self.assertIn(message, str(result))
+                        self.assertLess(elapsed, 4)
+
     def test_stalled_handshake_can_be_cancelled(self):
         def silent(connection, stop):
             stop.wait(8)

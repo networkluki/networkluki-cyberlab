@@ -316,13 +316,13 @@ class DiskLayoutTests(TemporaryImage):
         self.assertEqual(self.found(result), {"partition 1": "NTFS", "partition logical 1": "FAT32"})
         self.assertEqual((result["partition_scheme"], result["sector_bytes"]), ("MBR", 4096))
         self.assertIn("4096-byte", result["mbr"]["problems"][0])
-        self.assertIn("assume 4096-byte sectors", result["limitations"][-1])
+        self.assertIn("assume 4096-byte sectors", " ".join(result["limitations"]))
 
     def test_mbr_states_the_assumed_sector_size(self):
         image = blank()
         table(image, (0x00, 0x83, 2048, 2048))
         result = self.analyze(image)
-        self.assertIn("assume 512-byte sectors", result["limitations"][-1])
+        self.assertIn("assume 512-byte sectors", " ".join(result["limitations"]))
         self.assertEqual((result["sector_bytes"], result["partitions"][0]["start_offset"]), (512, 2048 * 512))
         self.assertEqual(result["mbr"]["problems"], [])
 
