@@ -49,7 +49,7 @@ Saved results are never rewritten, so review these after upgrading:
 - **One last change entry:** the first collection after the upgrade can record one change for certificates, RDAP objects, addresses with several routed prefixes and DNSSEC verdicts, because they are now stored in a fixed form.
 - **Overview:** the counters for network and file results count only what their captions name, so they can be lower than before.
 - **Colors:** placeholder text and graph lines have a higher contrast in both themes. All other colors are unchanged.
-- **Project names:** a name pasted with no-break spaces or invisible characters means the project with ordinary spaces. A project that already exists under exactly the pasted name keeps it.
+- **Project names:** a name entered with no-break spaces or invisible characters means the project with ordinary spaces, which the header shows when you leave the field. A project that an earlier version saved under exactly the entered name keeps it.
 
 ### Known limitations
 

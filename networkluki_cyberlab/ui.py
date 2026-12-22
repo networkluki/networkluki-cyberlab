@@ -5,7 +5,6 @@ from __future__ import annotations
 import html
 import json
 import logging
-import sqlite3
 import sys
 import threading
 from pathlib import Path
@@ -27,7 +26,7 @@ from PySide6.QtWidgets import (
 from .forensics import analyze_file, inspect_binary
 from .code_review import review_python
 from .network import tcp_scan, web_probe
-from .storage import MAX_GRAPH_EXPORT_BYTES, Store
+from .storage import MAX_GRAPH_EXPORT_BYTES, Store, _plain_name, _text
 from .utilities import compare_text, format_json
 from . import ai, development, forensic_lab, i18n, intel, operations, themes
 from . import __version__
@@ -335,7 +334,8 @@ class MainWindow(QMainWindow):
         self.input_widgets: list[QWidget] = []
         self.history_record: dict | None = None
         self.task_record: dict | None = None
-        self.visible_project = "Local lab"
+        self.visible_project = "Local lab"  # the name the open project is stored under; see _project_name
+        self.project_known = True  # false while the database could not tell that name
         self.active_examiner = ""
         self.active_watch: dict | None = None
         self.unattended = False  # the current job was started by the watchlist timer
@@ -594,7 +594,7 @@ class MainWindow(QMainWindow):
         self.project.setMinimumWidth(150)
         self.project.setMaximumWidth(240)
         self.project.setAccessibleName("Project name")
-        self.project.editingFinished.connect(self.refresh_history)
+        self.project.editingFinished.connect(self._project_edited)
         header_layout.addWidget(self.project, 1)
         header_layout.addStretch()
         self.status = StatusLabel("Ready")
@@ -1353,16 +1353,16 @@ class MainWindow(QMainWindow):
     def refresh_custody(self) -> None:
         if not hasattr(self, "custody_table"):
             return
-        project = self.project.text().strip()
         events, problem = [], None
-        if not project:
-            problem = Text("Enter a project name to show its custody log.")
-        else:
-            try:
+        try:
+            project = self._project_name()
+            if project:
                 events = self.store.list_custody_events(project)
-            except Exception as exc:
-                LOGGER.exception("Could not read custody log")
-                problem = Text("Could not read custody log: {error}", error=str(exc))
+            else:
+                problem = Text("Enter a project name to show its custody log.")
+        except Exception as exc:
+            LOGGER.exception("Could not read custody log")
+            problem = Text("Could not read custody log: {error}", error=str(exc))
         self._show_records(self.custody_table, events, self._custody_cells)
         if problem is not None:
             self.custody_view = None
@@ -1387,7 +1387,7 @@ class MainWindow(QMainWindow):
         if self.worker is not None:
             return
         try:
-            self.store.add_custody_event(self.project.text().strip(), self.custody_action.currentData(),
+            self.store.add_custody_event(self._project_name(), self.custody_action.currentData(),
                                          self.lab_examiner.text(), self.custody_evidence.text(),
                                          note=self.custody_note.text())
         except Exception as exc:
@@ -1402,7 +1402,7 @@ class MainWindow(QMainWindow):
         if self.worker is not None:
             return
         try:
-            chain = self.store.verify_custody_chain(self.project.text().strip())
+            chain = self.store.verify_custody_chain(self._project_name())
         except Exception as exc:
             show_message(self, "Could not verify custody chain", str(exc))
             return
@@ -1416,7 +1416,7 @@ class MainWindow(QMainWindow):
             show_message(self, "Custody chain invalid", "\n".join(chain["problems"]))
 
     def _case_material(self) -> tuple[str, list[dict], list[dict], dict, dict[str, int]]:
-        project = self.project.text().strip()
+        project = self._project_name()
         records, omitted = self.store.case_records(project)
         custody = self.store.list_custody_events(project)
         return project, records, custody, self.store.verify_custody_chain(project), omitted
@@ -1699,7 +1699,7 @@ class MainWindow(QMainWindow):
             return
         options = self._intel_options()
         try:
-            self.store.add_intel_watch(self.project.text().strip(), self.intel_seed.text(),
+            self.store.add_intel_watch(self._project_name(), self.intel_seed.text(),
                                        self.intel_interval.currentData(), options["sources"], options["resolver"])
         except Exception as exc:
             show_message(self, "Could not add watch", str(exc))
@@ -1725,41 +1725,45 @@ class MainWindow(QMainWindow):
     def _intel_tick(self, force: bool = False) -> None:
         if self.worker is not None or (not force and not self.intel_auto.isChecked()):
             return
-        project = self.project.text().strip()
-        if not project:
-            return
         try:
+            project = self._project_name()
+            if not project and not force:
+                return
             due = self.store.list_intel_watches(project, due_before=datetime.now(timezone.utc).isoformat())
-        except Exception:
+        except Exception as exc:
             LOGGER.exception("Could not read watchlist")
+            if force:
+                show_message(self, "Could not read the watchlist", str(exc))
             return
         if not due:
             if force:
                 self._set_status("No watchlist item is due")
             return
         watch = due[0]
-        self._start("intel", intel.collect, (watch["value"], watch["options"]))
+        self._start("intel", intel.collect, (watch["value"], watch["options"]), project)
         if self.worker is not None:
             self.active_watch, self.unattended = watch, not force
 
     def refresh_intel(self, graph: bool = True) -> None:
         if not hasattr(self, "intel_view"):
             return
-        project = self.project.text().strip()
+        changes, watches, problem = [], [], None
+        try:
+            if project := self._project_name():
+                changes = self.store.intel_changes(project, limit=200)
+                watches = self.store.list_intel_watches(project)
+        except Exception as exc:
+            LOGGER.exception("Could not read intelligence data")
+            problem = Text("Could not read intelligence data: {error}", error=str(exc))
+            changes, graph = [], False
+        project = self.visible_project
         if not project or self.intel_graph_data.get("project") not in (None, project):
             self.intel_view.clear_graph()
             self.intel_graph_data = {"nodes": [], "edges": []}
             self._set_plain(self.intel_details, "")
             self._set_plain(self.intel_pivots, "")
-        changes, watches = [], []
-        if project:
-            try:
-                changes = self.store.intel_changes(project, limit=200)
-                watches = self.store.list_intel_watches(project)
-            except Exception as exc:
-                LOGGER.exception("Could not read intelligence data")
-                self._set_plain(self.intel_pivots, Text("Could not read intelligence data: {error}", error=str(exc)))
-                changes, graph = [], False
+        if problem is not None:
+            self._set_plain(self.intel_pivots, problem)
         self._show_records(self.intel_changes_table, changes, self._change_cells)
         self._show_records(self.intel_watch_table, watches, self._watch_cells)
         if project and graph:
@@ -1785,10 +1789,8 @@ class MainWindow(QMainWindow):
                 (watch["last_run_at"] or "—")[:19], watch["next_run_at"][:19])
 
     def show_intel_graph(self, focus: int | None) -> None:
-        project = self.project.text().strip()
-        if not project:
-            return
         try:
+            project = self._project_name()
             graph = self.store.intel_graph(project, focus, depth=self.intel_depth.value(), limit=200)
         except Exception as exc:
             LOGGER.exception("Could not build graph")
@@ -1815,7 +1817,7 @@ class MainWindow(QMainWindow):
 
     def focus_intel_search(self) -> None:
         try:
-            found = self.store.intel_find(self.project.text().strip(), self.intel_search.text())
+            found = self.store.intel_find(self._project_name(), self.intel_search.text())
         except Exception as exc:
             show_message(self, "Search failed", str(exc))
             return
@@ -1835,7 +1837,7 @@ class MainWindow(QMainWindow):
         if entity_id is None:
             return
         try:
-            detail = self.store.intel_entity(self.project.text().strip(), entity_id)
+            detail = self.store.intel_entity(self._project_name(), entity_id)
         except Exception as exc:
             self._set_plain(self.intel_details, Text("Could not load entity: {error}", error=str(exc)))
             return
@@ -1874,9 +1876,9 @@ class MainWindow(QMainWindow):
     def export_intel_graph(self) -> None:
         if self.worker is not None:
             return
-        project = self.project.text().strip()
         scope = self.intel_export_scope.currentData()
         try:
+            project = self._project_name()
             if scope == "view":
                 graph, positions = self.intel_graph_data, {
                     node_id: (item.pos().x(), item.pos().y()) for node_id, item in self.intel_view.nodes.items()}
@@ -1919,13 +1921,13 @@ class MainWindow(QMainWindow):
     def prepare_intel_ai(self) -> None:
         if self.worker is not None:
             return
-        project = self.project.text().strip()
         graph = self.intel_graph_data
         if not graph.get("nodes"):
             show_message(self, "No graph", "Collect a seed or focus on an entity before asking for an analysis.",
                          QMessageBox.Icon.Information)
             return
         try:
+            project = self._project_name()
             changes = self.store.intel_changes(project, limit=100)
         except Exception as exc:
             show_message(self, "Could not prepare AI input", str(exc))
@@ -1939,17 +1941,42 @@ class MainWindow(QMainWindow):
         self.navigation.setCurrentRow(9)
         self._set_status("Review AI input")
 
+    def _project_name(self) -> str:
+        """Return the name the open project is stored under; every lookup, comparison and saved record uses it.
+
+        The header can differ from it: it keeps what is typed or pasted, such as a no-break space, until the editing
+        ends. Rewriting it earlier would make a name that 0.3.0 stored with such characters impossible to type.
+        """
+        if not self.project_known:  # the lookup failed when the header changed; raises if it fails again
+            self.visible_project = self.store.project_name(self.visible_project, check=_text)
+            self.project_known = True
+        return self.visible_project
+
+    def _show_project_name(self) -> None:
+        """Replace the typed name in the header with the stored one, keeping the cursor where it was."""
+        field, stored = self.project, self.visible_project
+        if field.text() == stored:
+            return
+        typed = field.text().strip()
+        field.setSelection(0, field.cursorPosition())
+        before = field.selectedText().lstrip()
+        if stored != typed:
+            before = _plain_name(before).lstrip()
+        field.setText(stored)
+        field.setCursorPosition(len(before.encode("utf-16-le", "surrogatepass")) // 2)  # Qt counts UTF-16 units
+
+    def _project_edited(self) -> None:
+        self.refresh_history()
+        if self.project.isEnabled():  # a job that locks the field does not end the editing
+            self._show_project_name()
+
     def _project_changed(self, text: str) -> None:
-        project = text.strip()
-        if project and not project.isprintable():
-            # Show the name a pasted label is stored under, so that saved records match the open project.
+        project, self.project_known = text.strip(), True
+        if project:
             try:
-                stored = self.store.project_name(project)
-            except (OSError, ValueError, sqlite3.Error):
-                stored = project
-            if stored != project:
-                self.project.setText(stored)  # calls this method again with the stored name
-                return
+                project = self.store.project_name(project, check=_text)
+            except Exception:  # each page looks the name up again and shows why it cannot be read
+                self.project_known = False
         if project == self.visible_project:
             return
         self.visible_project = project
@@ -1985,7 +2012,7 @@ class MainWindow(QMainWindow):
         if self.worker is not None:
             return
         try:
-            self.store.add_task(self.project.text().strip(), self.task_title.text(),
+            self.store.add_task(self._project_name(), self.task_title.text(),
                                 self.task_category.currentData(), self.task_due.text().strip() or None)
         except Exception as exc:
             show_message(self, "Could not add task", str(exc))
@@ -1998,19 +2025,19 @@ class MainWindow(QMainWindow):
     def refresh_tasks(self) -> None:
         if not hasattr(self, "tasks"):
             return
-        project = self.project.text().strip()
         records: list[dict] = []
-        if not project:
-            self._set_text(self.task_summary, "Enter a project name to show its tasks.")
-            self._set_text(self.workspace_task_summary, "Choose a project to view its task summary.")
-        else:
-            try:
+        try:
+            if project := self._project_name():
                 counts = self.store.task_counts(project)
                 records = self.store.list_tasks(project)
-            except Exception as exc:
-                LOGGER.exception("Could not read tasks")
-                self._set_text(self.task_summary, "Could not read tasks: {error}", error=str(exc))
-                self._set_text(self.workspace_task_summary, "Tasks could not be loaded.")
+        except Exception as exc:
+            LOGGER.exception("Could not read tasks")
+            self._set_text(self.task_summary, "Could not read tasks: {error}", error=str(exc))
+            self._set_text(self.workspace_task_summary, "Tasks could not be loaded.")
+        else:
+            if not project:
+                self._set_text(self.task_summary, "Enter a project name to show its tasks.")
+                self._set_text(self.workspace_task_summary, "Choose a project to view its task summary.")
             else:
                 summary = Text("Open: {open} · Done: {done} · Overdue: {overdue}", open=Number(counts["open"]),
                                done=Number(counts["done"]), overdue=Number(counts["overdue"]))
@@ -2043,15 +2070,25 @@ class MainWindow(QMainWindow):
             return
         try:
             state = "open" if self.task_record["status"] == "done" else "done"
-            self.store.set_task_status(self.project.text().strip(), self.task_record["id"], state)
+            self.store.set_task_status(self._project_name(), self.task_record["id"], state)
         except Exception as exc:
             show_message(self, "Could not update task", str(exc))
             return
         self.refresh_tasks()
 
-    def create_review_task(self) -> None:
+    def _history_selection(self, problem: str) -> dict | None:
+        """Return the selected History record for an action on the open project, or None while there is none."""
         record = self.history_record
-        if self.worker is not None or record is None or record.get("project") != self.project.text().strip():
+        if self.worker is not None or record is None:
+            return None
+        if record.get("project") != self.visible_project:
+            show_message(self, problem, "The selected result belongs to another project. Select it again in History.")
+            return None
+        return record
+
+    def create_review_task(self) -> None:
+        record = self._history_selection("Could not create review task")
+        if record is None:
             return
         module = record.get("module", "")
         category = "server" if module in ("network", "web", "system", "logs") else "development" if module in ("project", "source", "binary", "code_review") else "daily"
@@ -2112,8 +2149,8 @@ class MainWindow(QMainWindow):
                        evidence=Number(evidence_size), evidence_limit=Number(ai.MAX_EVIDENCE_BYTES))
 
     def use_history_in_ai(self) -> None:
-        record = self.history_record
-        if self.worker is not None or record is None or record.get("project") != self.project.text().strip():
+        record = self._history_selection("Could not prepare AI input")
+        if record is None:
             return
         self.ai_consent.setChecked(False)
         evidence = json.dumps(record, ensure_ascii=False, indent=2)
@@ -2216,19 +2253,30 @@ class MainWindow(QMainWindow):
             QApplication.clipboard().setText(output)
             self._set_status("Copied")
 
-    def _start(self, module: str, function: Callable, arguments: tuple) -> None:
+    def _start(self, module: str, function: Callable, arguments: tuple, project: str | None = None) -> None:
+        """Start a job in the open project; a watchlist run passes the project its item was read from.
+
+        The timer can start such a run while a name is being typed, so it leaves the header as it is.
+        """
         if self.worker is not None:
             return
-        project = self.project.text().strip()
-        if not project:
-            show_message(self, "Project name required", "Enter a project name before starting the analysis.")
-            self.project.setFocus()
-            return
+        if project is None:
+            try:
+                project = self._project_name()
+            except Exception as exc:
+                LOGGER.exception("Could not look up the project")
+                show_message(self, "Could not open the project", str(exc))
+                self.project.setFocus()
+                return
+            if not project:
+                show_message(self, "Project name required", "Enter a project name before starting the analysis.")
+                self.project.setFocus()
+                return
+            self._show_project_name()
         self.active_module = module
         self.active_project = project
         self.unattended, self.unattended_problem = False, None
         self.active_examiner = self.lab_examiner.text().strip()
-        self.project.setText(project)
         if module == "models":
             self._set_text(self.ai_model_status, "Loading the selected Ollama service's models…")
         else:
@@ -2320,7 +2368,7 @@ class MainWindow(QMainWindow):
             note = Text(" {problem}", problem=self.unattended_problem)
         # The UI normally locks the project field during a job. Still guard
         # programmatic changes so a completed result cannot cross project views.
-        if self.project.text().strip() != self.active_project:
+        if self.visible_project != self.active_project:
             self.refresh_history()
             return
         self.last_records[module] = record
@@ -2379,7 +2427,7 @@ class MainWindow(QMainWindow):
                 self._set_text(self.ai_model_status, "Model lookup cancelled.")
             else:
                 self._set_text(self.ai_model_status, "Could not load models: {error}", error=message)
-        elif self.project.text().strip() == self.active_project:
+        elif self.visible_project == self.active_project:
             self._set_text(self.result_summaries[self.active_module],
                            "Cancelled · no result was saved." if cancelled else "The analysis could not be completed.")
             view = self.result_views[self.active_module]
@@ -2418,16 +2466,9 @@ class MainWindow(QMainWindow):
         self.refresh_tasks()
         self.refresh_custody()
         self.refresh_intel(graph=graph)
-        project = self.project.text().strip()
-        if not project:
-            self._show_history([])
-            self._set_text(self.history_count, "Enter a project name to show its history.")
-            self.stat_results.setText("0")
-            self.stat_network.setText("0")
-            self.stat_files.setText("0")
-            return
         try:
-            records = self.store.list_results(project, limit=200)
+            project = self._project_name()
+            records = self.store.list_results(project, limit=200) if project else []
         except Exception as exc:
             LOGGER.exception("Could not read history")
             self._show_history([])
@@ -2435,7 +2476,10 @@ class MainWindow(QMainWindow):
             self._set_text(self.history_count, "Could not read history: {error}", error=str(exc))
             return
         self._show_history(records)
-        self._set_text(self.history_count, "Results: {count} · {project}", count=Number(len(records)), project=project)
+        if project:
+            self._set_text(self.history_count, "Results: {count} · {project}", count=Number(len(records)), project=project)
+        else:
+            self._set_text(self.history_count, "Enter a project name to show its history.")
         # Each group counts only what its caption names; every other result is part of the total alone.
         self.stat_results.setText(str(len(records)))
         self.stat_network.setText(str(sum(item.get("module") in ("network", "web") for item in records)))

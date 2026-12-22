@@ -18,7 +18,7 @@ The Tab key moves between controls, also out of tables and text fields, and the 
 
 Choose a project label, enter a title, select Daily work, Server operations, or Development, and optionally enter a due date as `YYYY-MM-DD`. Add the task explicitly, then mark it done or reopen it as work progresses. Due dates are calendar dates; overdue counts use the computer's local date.
 
-A project label pasted with no-break spaces or invisible characters means the project with ordinary spaces, on every page. A project that 0.3.0 or earlier already saved under exactly such a label keeps it, and its results stay available under that label.
+A project label typed or pasted with no-break spaces or invisible characters means the project with ordinary spaces, on every page. The header keeps the label as you enter it and shows the stored label when you leave the field, press Enter or start a job; an automatic watchlist run does not change it. A project that 0.3.0 or earlier already saved under exactly such a label keeps it, and its results stay available when you type or paste that label.
 
 A project can contain at most **1,000 tasks**, including completed tasks. The table displays the latest 200. Tasks are local checklist records, without reminders, scheduled execution, or automatic system changes.
 
