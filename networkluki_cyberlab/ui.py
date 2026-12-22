@@ -1283,11 +1283,11 @@ class MainWindow(QMainWindow):
             self._set_text(self.custody_status, "Chain INVALID · {problems}", problems=" ".join(chain["problems"]))
             show_message(self, "Custody chain invalid", "\n".join(chain["problems"]))
 
-    def _case_material(self) -> tuple[str, list[dict], list[dict], dict]:
+    def _case_material(self) -> tuple[str, list[dict], list[dict], dict, dict[str, int]]:
         project = self.project.text().strip()
-        records = self.store.list_results(project, limit=1000)
+        records, omitted = self.store.case_records(project)
         custody = self.store.list_custody_events(project)
-        return project, records, custody, self.store.verify_custody_chain(project)
+        return project, records, custody, self.store.verify_custody_chain(project), omitted
 
     def generate_case_report(self) -> None:
         if self.worker is not None:
@@ -1297,8 +1297,8 @@ class MainWindow(QMainWindow):
             show_message(self, "Examiner required", "Enter the examiner name before generating a report.")
             return
         try:
-            project, records, custody, chain = self._case_material()
-            report = forensic_lab.case_report(project, examiner, records, custody, chain)
+            project, records, custody, chain, omitted = self._case_material()
+            report = forensic_lab.case_report(project, examiner, records, custody, chain, omitted)
         except Exception as exc:
             LOGGER.exception("Could not build case report")
             show_message(self, "Could not build case report", str(exc))

@@ -40,6 +40,7 @@ MAX_LOGICAL_PARTITIONS = 64
 MAX_FILESYSTEM_PROBES = 64
 MAX_LIME_RANGES = 4096
 MAX_INDICATORS_PER_TYPE = 200
+MAX_KEY_OFFSETS = 50
 MAX_TIMELINE_ENTRIES = 1000
 MAX_TIMELINE_DEPTH = 32
 MAX_TEXT_CHARS = 240
@@ -51,6 +52,11 @@ MAX_PNG_READ_BYTES = 8 * 1024 * 1024
 MAX_PDF_INFO_BYTES = 64 * 1024
 MAX_TIMELINE_ROW_BYTES = 1_900_000      # Leaves room for the rest of a result within the 2 MiB storage limit
 MAX_REPORT_TIMELINE_ROWS = 500
+MAX_REPORT_UNREADABLE_TIMES = 50
+MAX_REPORT_FILESYSTEMS = 16
+MAX_REPORT_DRAFTS = 5
+MAX_REPORT_DRAFT_LINES = 80
+MAX_BRIEF_TIMELINE_ROWS = 60
 MAX_BRIEF_BYTES = 24_000
 SCAN_OVERLAP = 1024
 FS_PROBE_BYTES = 0x10000 + 0x1000
@@ -1224,59 +1230,91 @@ def build_timeline(path: str, cancel: threading.Event | None = None) -> dict:
 
 # --------------------------------------------------------------------------- reporting
 
+_MARKDOWN_ESCAPES = str.maketrans({"&": "&amp;", "<": "&lt;", ">": "&gt;",
+                                    **{char: "\\" + char for char in "\\`*_[]!#~^|$"}})
+_BARE_LINK = re.compile(r"(?<=www)\.|:(?=//)", re.IGNORECASE)
+
+
 def _cell(value: object, limit: int = 120) -> str:
+    """Escape short text for running Markdown text or a table cell, so that it cannot add markup or HTML."""
     text = "—" if value is None or value == "" else _clean(value, limit)
-    return text.replace("\\", "\\\\").replace("|", "\\|").replace("`", "\\`")
+    # A bare link would swallow the escapes that follow it, so it must not start as one.
+    return _BARE_LINK.sub(lambda match: f"&#{ord(match.group())};", text.translate(_MARKDOWN_ESCAPES))
+
+
+def _code(value: object, limit: int = 120, table: bool = False) -> str:
+    """Show text from evidence verbatim in a code span, where markup, HTML, entities and bare links stay inert."""
+    if value is None or value == "":
+        return "—"
+    text = _clean(value, limit)
+    if table and "|" in text:
+        if "\\|" in text:
+            return _cell(text, limit)  # A table cannot express this pair inside a code span.
+        text = text.replace("|", "\\|")
+    fence = "`" * (max(map(len, re.findall("`+", text)), default=0) + 1)
+    padding = " " if text[0] in "` " or text[-1] in "` " else ""
+    return f"{fence}{padding}{text}{padding}{fence}"
 
 
 _EXIF_TIME = re.compile(r"(\d{4}):(\d{2}):(\d{2}) (\d{2}):(\d{2}):(\d{2})\Z")
-_PDF_TIME = re.compile(r"D:(\d{4})(\d{2})?(\d{2})?(\d{2})?(\d{2})?(\d{2})?(?:(Z)|([+-])(\d{2})'?(\d{2})?'?)?\Z")
+_EXIF_UNSET = re.compile(r"[0 ]*:[0: ]*\Z")  # Zeros or blanks mean that the clock was not set.
+_EXIF_OFFSET = re.compile(r"[+-]\d{2}:\d{2}\Z")
+# macOS writes both Z and an offset: D:20240102030405Z00'00'
+_PDF_TIME = re.compile(r"D:(\d{4})(\d{2})?(\d{2})?(\d{2})?(\d{2})?(\d{2})?"
+                       r"(?:(Z)(?:00'?(?:00'?)?)?|([+-])(\d{2})'?(\d{2})?'?)?\Z")
 
 
-def _normalize_time(value: object) -> tuple[str, bool] | None:
-    """Return a sortable ISO time and whether its zone is known (UTC if so)."""
-    if not isinstance(value, str) or not value.strip():
-        return None
-    text = value.strip()
+def _parse_time(text: str) -> datetime | None:
+    """Return a naive time, or a UTC time if the text names its zone; None if it is no valid, convertible time."""
     exif = _EXIF_TIME.match(text)
     if exif:
-        year, month, day, hour, minute, second = exif.groups()
-        return f"{year}-{month}-{day}T{hour}:{minute}:{second}", False
+        text = "{}-{}-{}T{}:{}:{}".format(*exif.groups())
     pdf = _PDF_TIME.match(text)
-    if pdf:
-        year, month, day, hour, minute, second, zulu, sign, off_h, off_m = pdf.groups()
-        try:
-            moment = datetime(int(year), int(month or 1), int(day or 1), int(hour or 0), int(minute or 0), int(second or 0))
-        except ValueError:
-            return text, False
-        if zulu or sign:
-            offset = timedelta(hours=int(off_h or 0), minutes=int(off_m or 0)) * (-1 if sign == "-" else 1)
-            return (moment.replace(tzinfo=timezone(offset))).astimezone(timezone.utc).isoformat(), True
-        return moment.isoformat(), False
     try:
-        moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except ValueError:
-        return text, False
-    if moment.tzinfo is None:
-        return moment.isoformat(), False
-    return moment.astimezone(timezone.utc).isoformat(), True
+        if pdf:
+            year, month, day, hour, minute, second, zulu, sign, off_h, off_m = pdf.groups()
+            moment = datetime(int(year), int(month or 1), int(day or 1), int(hour or 0), int(minute or 0), int(second or 0))
+            if zulu or sign:
+                offset = timedelta(hours=int(off_h or 0), minutes=int(off_m or 0)) * (-1 if sign == "-" else 1)
+                moment = moment.replace(tzinfo=timezone(offset))
+        else:
+            moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return moment if moment.tzinfo is None else moment.astimezone(timezone.utc)
+    except (OverflowError, ValueError):
+        return None
+
+
+def _normalize_time(value: object, exif_offset: object = None) -> tuple[str, bool] | None:
+    """Return a sortable ISO time and whether its zone is known (UTC if so); an invalid time is returned as found."""
+    if not isinstance(value, str) or not value.strip() or _EXIF_UNSET.match(value.strip()):
+        return None
+    text = value.strip()
+    moment = None
+    if isinstance(exif_offset, str) and _EXIF_OFFSET.match(exif_offset) and _EXIF_TIME.match(text):
+        moment = _parse_time(text.replace(":", "-", 2).replace(" ", "T") + exif_offset)
+    moment = moment or _parse_time(text)
+    return (text, False) if moment is None else (moment.isoformat(), moment.tzinfo is not None)
 
 
 def consolidated_timeline(records: list[dict], custody: list[dict]) -> list[dict]:
-    """Merge times recorded by lab results and custody events into one ordered list."""
+    """Merge times recorded by lab results and custody events into one ordered list.
+
+    Values that are no valid time cannot be ordered; they follow last, with ``interpreted`` set to False.
+    """
     events: list[dict] = []
 
-    def add(time: object, source: str, description: str, reference: str) -> None:
-        normalized = _normalize_time(time)
+    def add(time: object, source: str, description: str, reference: str, exif_offset: object = None) -> None:
+        normalized = _normalize_time(time, exif_offset)
         if normalized:
-            events.append({"time": normalized[0], "source": source, "description": _clean(description, 300),
-                           "reference": reference, "timezone_known": normalized[1]})
+            events.append({"time": _clean(normalized[0], 60), "source": source, "description": _clean(description, 300),
+                           "reference": reference, "timezone_known": normalized[1],
+                           "interpreted": _parse_time(normalized[0]) is not None})
 
     for record in records:
         result, ref = record.get("result", {}), f"result #{record.get('id', '?')}"
         module = record.get("module")
         if module == "timeline":
-            for row in result.get("timeline", [])[:MAX_REPORT_TIMELINE_ROWS]:
+            for row in result.get("timeline", []):
                 add(row.get("time"), "filesystem", f"{row.get('macb')} {row.get('path')}", ref)
         elif module == "disk_image":
             for fs in result.get("filesystems", []):
@@ -1286,12 +1324,8 @@ def consolidated_timeline(records: list[dict], custody: list[dict]) -> list[dict
         elif module == "metadata":
             embedded = result.get("embedded_metadata", {})
             for field, offset_field in (("date_time_original", "offset_time_original"),
-                                        ("date_time_digitized", None), ("modified", "offset_time")):
-                value, offset = embedded.get(field), embedded.get(offset_field) if offset_field else None
-                if isinstance(value, str) and isinstance(offset, str) and _EXIF_TIME.match(value.strip()) \
-                        and re.fullmatch(r"[+-]\d{2}:\d{2}", offset):
-                    value = value.strip().replace(":", "-", 2).replace(" ", "T") + offset
-                add(value, "embedded EXIF", f"{result.get('name')} {field}", ref)
+                                        ("date_time_digitized", "offset_time_digitized"), ("modified", "offset_time")):
+                add(embedded.get(field), "embedded EXIF", f"{result.get('name')} {field}", ref, embedded.get(offset_field))
             for field in ("creationdate", "moddate"):
                 add(embedded.get("pdf_info", {}).get(field), "embedded PDF", f"{result.get('name')} {field}", ref)
             for field in ("created", "modified", "lastPrinted", "creation-date", "date"):
@@ -1304,26 +1338,97 @@ def consolidated_timeline(records: list[dict], custody: list[dict]) -> list[dict
     for event in custody:
         add(event.get("created_at"), "custody", f"{event.get('action')} by {event.get('examiner')}: {event.get('evidence')}",
             f"custody #{event.get('sequence')}")
-    events.sort(key=lambda item: item["time"])
+    events.sort(key=lambda item: (not item["interpreted"], item["time"]))
     return events
 
 
-def _evidence_register(records: list[dict]) -> list[dict]:
-    register: dict[str, dict] = {}
-    for record in sorted(records, key=lambda item: item.get("id", 0)):
-        result = record.get("result", {})
-        if record.get("module") != "evidence" or not isinstance(result.get("sha256"), str):
+def _limit_events(events: list[dict], limit: int) -> list[dict | int]:
+    """Keep both ends of an ordered list; a number in the result is the count of rows left out at that place.
+
+    Examination and custody rows are always the newest and have their own sections. They get at
+    most a quarter of a full list, so they cannot push out the newest times from the evidence.
+    """
+    if len(events) <= limit:
+        return list(events)
+    own = [index for index, event in enumerate(events) if event["source"] in ("examination", "custody")]
+    evidence = [index for index, event in enumerate(events) if event["source"] not in ("examination", "custody")]
+    own_share = max(limit - len(evidence), min(len(own), limit // 4))
+    keep: list[int] = []
+    for indexes, share in ((evidence, limit - own_share), (own, own_share)):
+        keep += indexes if len(indexes) <= share else indexes[:share - share // 2] + indexes[len(indexes) - share // 2:]
+    selected: list[dict | int] = []
+    previous = -1
+    for index in [*sorted(keep), len(events)]:
+        if index - previous > 1:
+            selected.append(index - previous - 1)
+        if index < len(events):
+            selected.append(events[index])
+        previous = index
+    return selected
+
+
+def _event_table(events: list[dict], limit: int) -> list[str]:
+    lines = ["| Time | Source | Event | Reference |", "| --- | --- | --- | --- |"]
+    selected = _limit_events(events, limit)
+    for event in selected:
+        if isinstance(event, int):
+            lines.append(f"| … | | {event} rows omitted here | |")
             continue
-        key = result.get("expected_sha256") if result.get("operation") == "verification" else result["sha256"]
-        entry = register.setdefault(key, {"sha256": key, "name": result.get("name"), "size_bytes": result.get("size_bytes"),
-                                          "baseline_record": None, "verifications": []})
+        time = event["time"] if event["interpreted"] else _code(event["time"], 60, table=True)
+        reference = _cell(event["reference"]).replace("\\#", "#")  # "#" only needs escaping at the ends of a line.
+        lines.append(f"| {time}{'' if event['timezone_known'] else ' *'} | {_cell(event['source'])} | "
+                     f"{_code(event['description'], 200, table=True)} | {reference} |")
+    omitted = sum(event for event in selected if isinstance(event, int))
+    if omitted:
+        lines += ["", f"**{omitted} of {len(events)} rows omitted; the first and last rows are shown. "
+                      "See the saved results for the rest.**"]
+    return lines
+
+
+def _evidence_register(records: list[dict]) -> list[dict]:
+    """List every baselined file once; files with the same content stay separate entries."""
+    evidence = [record for record in sorted(records, key=lambda item: item.get("id", 0))
+                if record.get("module") == "evidence" and isinstance(record.get("result", {}).get("sha256"), str)]
+    register: dict[tuple, dict] = {}
+
+    def entry(digest: object, result: dict) -> dict:
+        return register.setdefault((digest, result.get("source_path")), {
+            "sha256": digest, "name": result.get("name"), "size_bytes": result.get("size_bytes"),
+            "source_path": result.get("source_path"), "baselines": [], "verifications": []})
+
+    for record in evidence:
+        result = record["result"]
         if result.get("operation") == "acquisition":
-            entry.update(name=result.get("name"), size_bytes=result.get("size_bytes"), baseline_record=record.get("id"),
-                         acquired_at=result.get("acquired_at"), source_path=result.get("source_path"))
-        else:
-            entry["verifications"].append({"record": record.get("id"), "outcome": result.get("outcome"),
-                                           "at": result.get("verified_at"), "actual_sha256": result.get("sha256")})
+            entry(result["sha256"], result)["baselines"].append({
+                "record": record.get("id"), "accessed_utc": result.get("accessed_utc"),
+                "access_time_preserved": result.get("access_time_preserved")})
+    baselined: dict[object, list[dict]] = {}
+    for item in register.values():
+        baselined.setdefault(item["sha256"], []).append(item)
+    for record in evidence:
+        result = record["result"]
+        if result.get("operation") == "acquisition":
+            continue
+        digest = result.get("expected_sha256") if result.get("operation") == "verification" else result["sha256"]
+        # The recorded hash is all that ties a verification to a baseline. The same path decides
+        # between equal files; a file from elsewhere is a check of every baseline with that hash.
+        own = register.get((digest, result.get("source_path")))
+        for item in [own] if own else baselined.get(digest) or [entry(digest, result)]:
+            item["verifications"].append({
+                "record": record.get("id"), "outcome": result.get("outcome"), "at": result.get("verified_at"),
+                "actual_sha256": result.get("sha256"),
+                "other_file": result.get("source_path") if item["source_path"] != result.get("source_path") else None})
     return list(register.values())
+
+
+def _digest(value: object) -> str:
+    text = _clean(value, 64)
+    return f"`{text}`" if text.isalnum() and text.isascii() else _cell(text, 64)
+
+
+_REPORTED_METADATA = ("camera_make", "camera_model", "software", "artist", "date_time_original", "gps", "pdf_info",
+                      "pdf_unattributed_values", "pdf_signals", "core_properties", "app_properties", "document_signals",
+                      "odf_meta")
 
 
 def _finding_lines(record: dict) -> list[str]:
@@ -1331,11 +1436,20 @@ def _finding_lines(record: dict) -> list[str]:
     if module == "disk_image":
         lines = [f"Format: {_cell(result.get('image_format'))}; scheme: {_cell(result.get('partition_scheme'))}; "
                  f"partitions: {len(result.get('partitions', []))}"]
+        filesystems = result.get("filesystems", [])
         lines += [f"{_cell(fs.get('location'))}: {_cell(fs.get('filesystem'))}"
-                  + (f" (label {_cell(fs.get('volume_label'))})" if fs.get("volume_label") else "")
-                  for fs in result.get("filesystems", [])[:16]]
-        if result.get("gpt") and result["gpt"].get("problems"):
-            lines += [f"GPT problem: {_cell(problem)}" for problem in result["gpt"]["problems"]]
+                  + (f" (label {_code(fs.get('volume_label'))})" if fs.get("volume_label") else "")
+                  for fs in filesystems[:MAX_REPORT_FILESYSTEMS]]
+        rest = Counter(str(fs.get("filesystem")) for fs in filesystems[MAX_REPORT_FILESYSTEMS:])
+        if rest:
+            lines.append(f"{sum(rest.values())} more locations not shown: "
+                         + ", ".join(f"{_cell(name)} ({count})" for name, count in rest.most_common()))
+        if result.get("filesystem_probes_truncated"):
+            lines.append(f"Only the first {len(filesystems)} locations were examined for filesystems; the image has more.")
+        gpt = result.get("gpt") or {}
+        if gpt.get("entries_truncated"):
+            lines.append(f"The GPT declares {_cell(gpt.get('entries_declared'))} entries; not all of them were read.")
+        lines += [f"GPT problem: {_cell(problem)}" for problem in gpt.get("problems") or []]
         return lines
     if module == "memory":
         indicators = result.get("indicators", {})
@@ -1343,97 +1457,157 @@ def _finding_lines(record: dict) -> list[str]:
                  + (" (truncated)" if result.get("scan_truncated") else "")]
         for name in ("urls", "ipv4", "emails"):
             group = indicators.get(name, {})
-            top = ", ".join(_cell(item.get("value"), 80) for item in group.get("items", [])[:5])
-            lines.append(f"{name}: {group.get('unique', 0)} unique" + (f" — top: {top}" if top else ""))
+            unique, omitted = group.get("unique", 0), group.get("omitted_occurrences", 0)
+            line = f"{name}: {unique} unique"
+            if omitted:
+                line = f"{name}: {unique}+ unique (limit reached; {omitted} occurrences omitted)"
+            top = ", ".join(_code(item.get("value"), 80) for item in group.get("items", [])[:5])
+            if top:
+                line += f" — top of the first {unique} values only: {top}" if omitted else f" — top: {top}"
+            lines.append(line)
         lines += [f"Review signal {_cell(item['signal'])}: {item['count']} (first offset {item['first_offset']})"
                   for item in result.get("review_signals", [])]
-        markers = result.get("private_key_markers", {}).get("offsets", [])
-        if markers:
-            lines.append(f"Private key markers at {len(markers)} offset(s); key material not copied.")
+        markers = result.get("private_key_markers", {})
+        offsets = markers.get("offsets", [])
+        total = markers.get("count", len(offsets))
+        if total > len(offsets):
+            lines.append(f"Private key markers: {total} found, the first {len(offsets)} offsets recorded; key material not copied.")
+        elif offsets:
+            # Without a total, a full list means that there may be more.
+            more = "at least " if "count" not in markers and len(offsets) >= MAX_KEY_OFFSETS else ""
+            lines.append(f"Private key markers at {more}{len(offsets)} offset(s); key material not copied.")
         return lines
     if module == "metadata":
         embedded = result.get("embedded_metadata", {})
-        interesting = {key: value for key, value in embedded.items()
-                       if key in ("camera_make", "camera_model", "software", "artist", "date_time_original", "gps",
-                                  "pdf_info", "pdf_signals", "core_properties", "app_properties", "document_signals", "odf_meta")}
-        return [f"{_cell(result.get('name'))} ({_cell(result.get('detected_type'))}), SHA-256 `{result.get('sha256')}`"] + [
-            f"{key}: {_cell(json.dumps(value, ensure_ascii=False, sort_keys=True), 300)}" for key, value in interesting.items()]
+        lines = [f"{_code(result.get('name'))} ({_cell(result.get('detected_type'))}), SHA-256 {_digest(result.get('sha256'))}"]
+        lines += [f"{key}: {_code(json.dumps(embedded[key], ensure_ascii=False, sort_keys=True), 300)}"
+                  for key in embedded if key in _REPORTED_METADATA and embedded[key] not in ({}, None)]
+        remarks = [key for key in embedded if key.endswith(("_note", "_error"))]
+        lines += [f"{key}: {(_cell if key.endswith('_note') else _code)(embedded[key], 600)}" for key in remarks]
+        if embedded.get("pdf_info") and "pdf_info_object" not in embedded:
+            lines.append("The pdf_info values were recorded by version 0.3.0 or earlier, which could take them from a bookmark "
+                         "or an attachment. Extract the metadata again to confirm them.")
+        others = sorted(key for key in embedded if key not in _REPORTED_METADATA and key not in remarks
+                        and key != "pdf_info_object")
+        if others:
+            lines.append("Also recorded in the saved result: " + ", ".join(_cell(key) for key in others))
+        return lines
     if module == "timeline":
-        return [f"{result.get('entries_examined', 0)} entries, {result.get('event_rows', 0)} MACB rows, "
-                f"{_cell(result.get('earliest_utc'))} → {_cell(result.get('latest_utc'))}"
-                + (" (truncated)" if result.get("truncated") else ""),
-                "Busiest days: " + ", ".join(f"{_cell(day['date'])} ({day['rows']})" for day in result.get("busiest_days", [])[:5])]
+        reasons = ", ".join(_cell(reason) for reason in result.get("truncation_reasons") or [])
+        lines = [f"{result.get('entries_examined', 0)} entries, {result.get('event_rows', 0)} MACB rows, "
+                 f"{_cell(result.get('earliest_utc'))} → {_cell(result.get('latest_utc'))}"
+                 + (f" (truncated{': ' + reasons if reasons else ''})" if result.get("truncated") else ""),
+                 "Busiest days: " + ", ".join(f"{_cell(day['date'])} ({day['rows']})" for day in result.get("busiest_days", [])[:5])]
+        if result.get("skipped"):
+            lines.append("Not examined: " + ", ".join(f"{_cell(why)} ({count})" for why, count in result["skipped"].items()))
+        return lines
     return []
 
 
-def case_report(project: str, examiner: str, records: list[dict], custody: list[dict], chain: dict) -> str:
-    """Render a Markdown case report from saved results and the custody log."""
+def _omission_notice(omitted: dict[str, int] | None) -> str:
+    """Say how many saved results a report does not cover; empty when it covers all."""
+    omitted = {module: count for module, count in (omitted or {}).items() if count}
+    if not omitted:
+        return ""
+    return (f"INCOMPLETE: {sum(omitted.values())} older saved results of this case were not loaded, because they exceed the "
+            f"report's limits ({', '.join(f'{module}: {count}' for module, count in omitted.items())}).")
+
+
+def case_report(project: str, examiner: str, records: list[dict], custody: list[dict], chain: dict,
+                omitted: dict[str, int] | None = None) -> str:
+    """Render a Markdown case report from saved results and the custody log.
+
+    ``omitted`` counts, per module, the saved results the caller had to leave out of ``records``.
+    """
     generated = datetime.now(timezone.utc).isoformat()
     lab = [record for record in records if record.get("module") in LAB_MODULES[1:]]
-    drafts = [record for record in records if record.get("module") == "assistant"]
+    drafts = sorted((record for record in records if record.get("module") == "assistant"), key=lambda item: item.get("id", 0))
+    omitted = omitted or {}
+    notice = _omission_notice(omitted)
     lines = [f"# Case report — {_cell(project, 100)}", "",
              f"- Generated (UTC): {generated}",
              f"- Examiner: {_cell(examiner, 100)}",
              f"- Tool: NetworkLuki CyberLab {__version__} — Digital Forensics Intelligence Lab",
              f"- Custody chain: {'VALID' if chain.get('valid') else 'INVALID — see problems below'} "
              f"({chain.get('events', 0)} events)",
-             f"- Custody head hash: `{chain.get('head_hash') or 'none'}`", "",
-             "> Record the custody head hash outside this computer (for example in a signed case note). "
-             "Anyone with write access to the local database can rebuild the chain; the external copy is what makes "
-             "later tampering detectable.", "",
-             "## 1. Evidence register", ""]
+             f"- Custody head hash: {_digest(chain.get('head_hash') or 'none')}", ""]
+    if notice:
+        lines += [f"**{_cell(notice, 600)}**", ""]
+    lines += ["> Record the custody head hash outside this computer (for example in a signed case note). "
+              "Anyone with write access to the local database can rebuild the chain; the external copy is what makes "
+              "later tampering detectable.", "",
+              "Text in `code formatting` is copied from evidence, custody entries or AI drafts. It is not a statement by this tool.", "",
+              "## 1. Evidence register", ""]
     register = _evidence_register(records)
+    if omitted.get("evidence"):
+        lines += [f"**WARNING: this register is incomplete. {omitted['evidence']} older baseline or verification records "
+                  "were not loaded, and a mismatch among them is not shown here.**", ""]
     if register:
-        lines += ["| Evidence | Size (bytes) | SHA-256 baseline | Baseline record | Verifications |",
-                  "| --- | ---: | --- | --- | --- |"]
+        lines += ["| Evidence | Source | Size (bytes) | SHA-256 baseline | Baseline record | Verifications |",
+                  "| --- | --- | ---: | --- | --- | --- |"]
         for item in register:
-            checks = "; ".join(f"#{check['record']} {check['outcome']}" for check in item["verifications"]) or "none"
-            lines.append(f"| {_cell(item.get('name'))} | {item.get('size_bytes') if item.get('size_bytes') is not None else '—'} | "
-                         f"`{item['sha256']}` | {('#' + str(item['baseline_record'])) if item['baseline_record'] else 'not recorded'} | {_cell(checks)} |")
+            checks = "; ".join(f"#{check['record']} {_cell(check['outcome'])}"
+                               + (f" ({_code(check['other_file'], 300, table=True)})" if check["other_file"] else "")
+                               for check in item["verifications"]) or "none"
+            baselines = ", ".join(f"#{baseline['record']}" for baseline in item["baselines"]) or "not recorded"
+            lines.append(f"| {_code(item['name'], table=True)} | {_code(item['source_path'], 300, table=True)} | "
+                         f"{_cell(item['size_bytes'])} | {_digest(item['sha256'])} | {baselines} | {checks} |")
         if any(check["outcome"] == "mismatch" for item in register for check in item["verifications"]):
             lines += ["", "**WARNING: at least one verification did not match its baseline.**"]
-    else:
+        changed = [baseline for item in register for baseline in item["baselines"] if baseline["access_time_preserved"] is False]
+        if changed:
+            lines += ["", "Hashing may have updated the last-access time of these files. The time from before the baseline was:", ""]
+            lines += [f"- Baseline #{baseline['record']}: {_cell(baseline['accessed_utc'])}" for baseline in changed]
+    elif not omitted.get("evidence"):
         lines.append("No evidence baseline has been recorded for this case.")
     lines += ["", "## 2. Analyses", ""]
     if not lab:
-        lines += ["No disk, memory, metadata or timeline analysis has been saved.", ""]
+        lines += ["No disk, memory, metadata or timeline analysis has been saved." if not any(map(omitted.get, LAB_MODULES[1:]))
+                  else "No disk, memory, metadata or timeline analysis could be loaded within the limits.", ""]
     for record in sorted(lab, key=lambda item: item.get("id", 0)):
         lines += [f"### Result #{record.get('id')} — {_cell(record.get('module'))} — {_cell(record.get('created_at'))}",
-                  f"Source: `{_cell(record.get('result', {}).get('source_path'), 300)}`", ""]
+                  f"Source: {_code(record.get('result', {}).get('source_path'), 300)}", ""]
         lines += [f"- {line}" for line in _finding_lines(record)] + [""]
     lines += ["## 3. Reconstructed timeline", "",
               "Times marked * were recorded without a timezone and are shown as found.", ""]
     events = consolidated_timeline(records, custody)
-    if events:
-        lines += ["| Time | Source | Event | Reference |", "| --- | --- | --- | --- |"]
-        for event in events[:MAX_REPORT_TIMELINE_ROWS]:
-            lines.append(f"| {_cell(event['time'], 40)}{'' if event['timezone_known'] else ' *'} | {_cell(event['source'])} | "
-                         f"{_cell(event['description'], 200)} | {_cell(event['reference'])} |")
-        if len(events) > MAX_REPORT_TIMELINE_ROWS:
-            lines.append(f"\n{len(events) - MAX_REPORT_TIMELINE_ROWS} later rows omitted; see the saved results.")
+    ordered = [event for event in events if event["interpreted"]]
+    if ordered:
+        lines += _event_table(ordered, MAX_REPORT_TIMELINE_ROWS)
     else:
         lines.append("No timestamped events are available.")
+    if len(ordered) < len(events):
+        lines += ["", "### Times that could not be interpreted", "",
+                  "These values are not valid times or cannot be converted to UTC. They are shown as recorded and have no "
+                  "place in the order above.", "", *_event_table(events[len(ordered):], MAX_REPORT_UNREADABLE_TIMES)]
     lines += ["", "## 4. Chain of custody", ""]
     if custody:
         lines += ["| # | Time (UTC) | Action | Examiner | Evidence | SHA-256 | Note | Entry hash |",
                   "| ---: | --- | --- | --- | --- | --- | --- | --- |"]
         for event in custody:
-            lines.append(f"| {event['sequence']} | {_cell(event['created_at'], 40)} | {_cell(event['action'])} | "
-                         f"{_cell(event['examiner'])} | {_cell(event['evidence'], 160)} | "
-                         f"{('`' + event['evidence_sha256'] + '`') if event.get('evidence_sha256') else '—'} | "
-                         f"{_cell(event.get('note'), 200)} | `{event['entry_hash'][:16]}…` |")
+            lines.append(f"| {_cell(event['sequence'])} | {_cell(event['created_at'], 40)} | {_cell(event['action'])} | "
+                         f"{_cell(event['examiner'])} | {_code(event['evidence'], 160, table=True)} | "
+                         f"{_digest(event['evidence_sha256']) if event.get('evidence_sha256') else '—'} | "
+                         f"{_code(event.get('note'), 200, table=True)} | {_digest(event['entry_hash'][:16])}… |")
     else:
         lines.append("No custody events recorded.")
-    for problem in chain.get("problems", []):
-        lines.append(f"- Chain problem: {_cell(problem, 200)}")
+    problems = chain.get("problems", [])
+    if problems:
+        lines += ["", *(f"- Chain problem: {_cell(problem, 200)}" for problem in problems)]
     lines += ["", "## 5. AI-assisted hypotheses (unverified)", ""]
-    if drafts:
-        for record in sorted(drafts, key=lambda item: item.get("id", 0))[-5:]:
-            result = record.get("result", {})
-            lines += [f"### Draft #{record.get('id')} — model {_cell(result.get('model'))}, input SHA-256 "
-                      f"`{_cell(result.get('input_sha256'), 64)}`", ""]
-            lines += ["> " + _cell(line, 400) for line in str(result.get("response", "")).splitlines()[:80]] + [""]
-    else:
+    earlier = max(0, len(drafts) - MAX_REPORT_DRAFTS) + omitted.get("assistant", 0)
+    if earlier:
+        lines += [f"{earlier} earlier drafts are not shown.", ""]
+    for record in drafts[-MAX_REPORT_DRAFTS:]:
+        result = record.get("result", {})
+        lines += [f"### Draft #{record.get('id')} — model {_code(result.get('model'))}, input SHA-256 "
+                  f"{_digest(result.get('input_sha256'))}", ""]
+        response = str(result.get("response", "")).splitlines()
+        # Two trailing spaces keep the draft's own line breaks.
+        lines += [f"> {_code(line, 400)}  " if line.strip() else ">" for line in response[:MAX_REPORT_DRAFT_LINES]] + [""]
+        if len(response) > MAX_REPORT_DRAFT_LINES:
+            lines += [f"{len(response) - MAX_REPORT_DRAFT_LINES} more lines of this draft are not shown; see the saved result.", ""]
+    if not drafts and not earlier:
         lines.append("No AI drafts are stored for this case.")
     lines += ["", "## 6. Limitations", "",
               "- Results are observations produced by bounded, read-only parsers; they are not a validated forensic suite.",
@@ -1443,32 +1617,50 @@ def case_report(project: str, examiner: str, records: list[dict], custody: list[
     return "\n".join(lines)
 
 
-def hypothesis_brief(project: str, records: list[dict], custody: list[dict], chain: dict) -> str:
+def _brief_timeline(events: list[dict], limit: int) -> list[str]:
+    ordered = [event for event in events if event["interpreted"]]
+    lines = []
+    for heading, group, size in (("TIMELINE (first and last events, * = timezone unknown):", ordered, limit),
+                                 ("TIMES THAT COULD NOT BE INTERPRETED (not ordered):", events[len(ordered):], limit // 6)):
+        if group:
+            lines.append(heading)
+        for event in _limit_events(group, size):
+            lines.append(f"  … {event} events omitted" if isinstance(event, int) else
+                         f"  {event['time']}{'' if event['timezone_known'] else '*'} [{event['source']}] "
+                         f"{_clean(event['description'], 160)} ({event['reference']})")
+    return lines
+
+
+def hypothesis_brief(project: str, records: list[dict], custody: list[dict], chain: dict,
+                     omitted: dict[str, int] | None = None) -> str:
     """Compact, reviewable case summary for the AI assistant's evidence field."""
     sections = [f"CASE: {_clean(project, 100)}",
                 f"CUSTODY CHAIN: {'valid' if chain.get('valid') else 'INVALID'}; {chain.get('events', 0)} events"]
+    notice = _omission_notice(omitted)
+    if notice:
+        sections.append(notice)
     register = _evidence_register(records)
     if register:
         sections.append("EVIDENCE:")
-        sections += [f"- {_clean(item.get('name'))} sha256={item['sha256']} baseline=#{item['baseline_record']} "
+        sections += [f"- {_clean(item['name'])} sha256={item['sha256']} "
+                     f"baseline={','.join('#' + str(baseline['record']) for baseline in item['baselines']) or 'not recorded'} "
                      f"verifications={[check['outcome'] for check in item['verifications']]}" for item in register]
     for record in sorted((r for r in records if r.get("module") in LAB_MODULES[1:]), key=lambda r: r.get("id", 0)):
         sections.append(f"RESULT #{record.get('id')} ({record.get('module')}):")
         sections += [f"  {line}" for line in _finding_lines(record)]
+    # The timeline is fitted first, so a long list of findings cannot cut off the newest events.
     events = consolidated_timeline(records, custody)
-    if events:
-        sections.append("TIMELINE (first and last events, * = timezone unknown):")
-        selected = events if len(events) <= 60 else events[:30] + [{"time": "…", "source": "", "description":
-                                                                     f"{len(events) - 60} events omitted", "reference": "",
-                                                                     "timezone_known": True}] + events[-30:]
-        sections += [f"  {event['time']}{'' if event['timezone_known'] else '*'} [{event['source']}] "
-                     f"{_clean(event['description'], 160)} ({event['reference']})" for event in selected]
-    text = "\n".join(sections)
-    encoded = text.encode("utf-8")
-    if len(encoded) > MAX_BRIEF_BYTES:
-        marker = "\n[brief truncated to the AI evidence limit; review saved results for the rest]"
-        text = encoded[:MAX_BRIEF_BYTES - len(marker.encode("utf-8"))].decode("utf-8", "ignore") + marker
-    return text
+    limit = MAX_BRIEF_TIMELINE_ROWS
+    timeline = "\n".join(["", *_brief_timeline(events, limit)]) if events else ""
+    while len(timeline.encode("utf-8")) > MAX_BRIEF_BYTES // 2 and limit > 6:
+        limit //= 2
+        timeline = "\n".join(["", *_brief_timeline(events, limit)])
+    encoded = "\n".join(sections).encode("utf-8")
+    room = MAX_BRIEF_BYTES - len(timeline.encode("utf-8"))
+    if len(encoded) > room:
+        marker = "\n[brief truncated here to the AI evidence limit; review saved results for the rest]"
+        encoded = encoded[:room - len(marker.encode("utf-8"))].decode("utf-8", "ignore").encode("utf-8") + marker.encode("utf-8")
+    return encoded.decode("utf-8") + timeline
 
 
 HYPOTHESIS_QUESTION = (
