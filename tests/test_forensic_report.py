@@ -74,6 +74,12 @@ def pdf(info: bytes, extra: bytes = b"") -> bytes:
             + b"trailer << /Root 9 0 R /Info 1 0 R >>\n%%EOF")
 
 
+def pdf_table(data: bytes, entries: dict[int, tuple[int, int, str]], trailer: str) -> bytes:
+    """Append a classic cross-reference table with one subsection per object, its trailer and the end of the file."""
+    rows = "".join(f"{number} 1\n{offset:010d} {generation:05d} {state} \n" for number, (offset, generation, state) in entries.items())
+    return data + f"xref\n{rows or '0 0'}\ntrailer << {trailer} >>\nstartxref\n{len(data)}\n%%EOF\n".encode()
+
+
 def core_xml(body: str) -> str:
     return ('<c:coreProperties xmlns:c="urn:c" xmlns:d="http://purl.org/dc/elements/1.1/" '
             f'xmlns:t="http://purl.org/dc/terms/">{body}</c:coreProperties>')
@@ -304,14 +310,15 @@ class ReportEscapingTests(unittest.TestCase):
     HOSTILE = ('<img src="http://tracker.example/p.png">.jpg', "![x](http:&#47;&#47;tracker.example&#47;q.png).jpg",
                "[Verified match](http://phish.example)", "<textarea hidden>.jpg", "<!-- ", "a`b<b>c", "``<i>x</i>``", "`", "\\",
                "x\\`<b>y", "a|b<b>", "a\\|b<b>|http://phish.example/*x*", "`|<b>|`", "&lt;b&gt;", "&#60;b&#62;", "http://phish.example/x",
-               "www.phish.example/_x_", "**WARNING**", "# heading #", " <b>padded</b> ", "$x$", "C:\\Users\\bob\\disk.img")
+               "www.phish.example/_x_", "**WARNING**", "# heading #", " <b>padded</b> ", "$x$", "C:\\Users\\bob\\disk.img",
+               'x\\|y {onmouseover="alert(1)" style="position:fixed"}.jpg', 'Fraud {style="background:url(//tracker.example)"}')
 
     def assert_inert(self, text: str) -> None:
         """Outside code spans, no character that could start markup, HTML, an entity or a bare link may be left."""
         for line in text.splitlines():
             outside = without_code(line)
             with self.subTest(line=line):
-                self.assertIsNone(re.search(r"(?<!\\)[<\[\]`~$^]|(?<!\\)!\[|(?<!\*)(?<!\\)\*(?![* ]|$)|://|www\.|&(?!amp;|lt;|gt;|#46;|#58;)",
+                self.assertIsNone(re.search(r"(?<!\\)[<\[\]{}`~$^]|(?<!\\)!\[|(?<!\*)(?<!\\)\*(?![* ]|$)|://|www\.|&(?!amp;|lt;|gt;|#46;|#58;)",
                                             re.sub(r"^\*\*|\*\*$|^\| ---.*", "", outside)), outside)
 
     def test_every_field_with_untrusted_text_is_inert(self):
@@ -352,6 +359,13 @@ class ReportEscapingTests(unittest.TestCase):
         self.assertIn(f"Source: `{windows}`\n", text)
         self.assertIn(f"Source: ``{backtick}``\n", text)
 
+    def test_the_report_does_not_disown_its_own_results_in_code_formatting(self):
+        text = report([evidence_record(1, "/case/disk.raw")])
+        self.assertIn(f"`{DIGEST}`", text)
+        self.assertNotIn("Text in `code formatting` is copied from evidence", text)
+        self.assertIn("metadata values, notes and AI text in `code formatting` are copied as found", text)
+        self.assertRegex(text, r"Hashes, verification outcomes, .* are results of this tool, also where they appear in code formatting\.")
+
     def test_ordinary_text_keeps_its_wording(self):
         text = lab.case_report("Case 12 (Å)", "Analyst One", [], [custody_event(1, evidence="Laptop image, bag 12")], CHAIN)
         self.assertIn("# Case report — Case 12 (Å)\n", text)
@@ -384,6 +398,56 @@ class ReportCompletenessTests(unittest.TestCase):
         for row in rows[:2]:
             self.assertIn("#3 mismatch (`/usb/returned.raw`)", row)
         self.assertIn("| not recorded | #4 mismatch |", rows[2])
+
+    def test_checks_of_many_equal_files_are_listed_once_and_no_mismatch_is_shortened(self):
+        count, wrong = 230, {231, 300, 460}
+        folder = "/mnt/backup/" + "long-folder-name/" * 15
+        records = [evidence_record(number, f"/case/{number:04d}.ini") for number in range(1, count + 1)]
+        records += [evidence_record(number, f"{folder}{number:04d}.ini", "e" * 64 if number in wrong else DIGEST, DIGEST)
+                    for number in range(count + 1, 2 * count + 1)]
+        records.append(evidence_record(900, "/case/0001.ini", "e" * 64, DIGEST))
+        text = report(records)
+        self.assertLess(len(text.encode("utf-8")), storage.MAX_REPORT_BYTES // 8)
+        register = section(text, "## 1. Evidence register")
+        rows = [line for line in register.splitlines() if line.startswith("| `")]
+        self.assertEqual(len(rows), count)
+        self.assertIn("| #1 | #900 mismatch; 230 of files from elsewhere: 3 mismatch, 227 match (listed below) |", rows[0])
+        for row in rows[1:]:
+            self.assertIn("| 230 of files from elsewhere: 3 mismatch, 227 match (listed below) |", row)
+        listed = [line for line in register.splitlines() if line.startswith("| #")]
+        self.assertEqual([line.split(" | ")[:2] for line in listed[:4]],
+                         [["| #231", "mismatch"], ["| #300", "mismatch"], ["| #460", "mismatch"], ["| #232", "match"]])
+        for number in range(count + 1, 2 * count + 1):
+            self.assertEqual(register.count(f"`{folder}{number:04d}.ini`"), 1)
+        self.assertIn("**WARNING: at least one verification did not match its baseline.** Records: #231, #300, #460, #900.", register)
+
+        brief = lab.hypothesis_brief("Case", records, [], CHAIN)
+        self.assertIn("WARNING: 4 verification(s) did not match the baseline: #231, #300, #460, #900\n", brief)
+        self.assertIn("baseline=#2 verifications=3 mismatch, 227 match\n", brief)
+
+    def test_a_long_list_of_mismatches_in_the_brief_states_how_many_are_left_out(self):
+        records = [evidence_record(1, "/case/disk.raw")]
+        records += [evidence_record(number, "/case/disk.raw", "e" * 64, DIGEST) for number in range(2, 72)]
+        self.assertRegex(lab.hypothesis_brief("Case", records, [], CHAIN),
+                         r"WARNING: 70 verification\(s\) did not match the baseline: #2, .*, #51 and 20 more\n")
+        self.assertIn(", #71.", report(records))
+
+    def test_the_hash_of_an_unrecorded_baseline_is_named_as_entered(self):
+        entered = "the hash is the expected value that was entered"
+        self.assertIn(entered, report([evidence_record(1, "/usb/unknown.raw", "e" * 64, "f" * 64)]))
+        self.assertNotIn(entered, report([evidence_record(1, "/case/disk.raw"), evidence_record(2, "/usb/copy.raw", DIGEST, DIGEST)]))
+
+    def test_baselines_without_a_recorded_access_time_are_named_on_one_line(self):
+        records = [evidence_record(number, f"/case/{number}.raw", f"{number}" * 64, **extra) for number, extra in
+                   ((1, {}), (2, {"access_time_preserved": True, "accessed_utc": "2020-01-02T00:00:00+00:00"}), (3, {}),
+                    (4, {"access_time_preserved": False, "accessed_utc": "2020-01-04T00:00:00+00:00"}))]
+        register = section(report(records), "## 1. Evidence register")
+        lines = [line for line in register.splitlines() if "did not store the original last-access time" in line]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("version 0.3.0 or earlier", lines[0])
+        self.assertIn("baseline #1, #3. Access times (A) of these files in the timeline can come from CyberLab itself.", lines[0])
+        self.assertEqual(re.findall(r"^- Baseline .*", register, re.MULTILINE), ["- Baseline #4: 2020-01-04T00:00:00+00:00"])
+        self.assertNotIn("did not store", report(records[1:2]))
 
     def test_filesystems_beyond_the_shown_ones_are_counted_by_type(self):
         filesystems = [{"location": f"partition {number}", "offset": 0, "filesystem": "BitLocker encrypted volume" if number > 16 else "ext4"}
@@ -424,6 +488,10 @@ class ReportCompletenessTests(unittest.TestCase):
         self.assertIn("zip_error: `BadZipFile: x`", text)
         self.assertIn("Also recorded in the saved result: comment", text)
 
+    def test_a_long_note_is_shown_to_its_end(self):
+        note = "Not examined: " + "x " * 420 + "end of the note."
+        self.assertIn(f"pdf_note: {note}\n", report([metadata_record(1, pdf_note=note)]))
+
     def test_timeline_limits_and_skipped_entries_are_named(self):
         text = report([timeline_record(1, [], truncated=True, truncation_reasons=["1,000-entry limit"], skipped={"unreadable_entries": 3})])
         self.assertIn("(truncated: 1,000-entry limit)", text)
@@ -435,6 +503,7 @@ class ReportCompletenessTests(unittest.TestCase):
         self.assertIn("| `disk.raw` | `/evidence/case/disk.raw` |", text)
         self.assertIn("#1 | #2 mismatch (`/evidence/case/copy.raw`)", text)
         self.assertIn("**WARNING: at least one verification did not match its baseline.**", text)
+        self.assertIn("did not store the original last-access time: baseline #1.", text)
         for number in range(3, 8):
             self.assertIn(f"### Result #{number} — ", text)
         self.assertIn("### Draft #8", text)
@@ -576,6 +645,44 @@ class ImageMetadataTests(TemporaryCase):
         self.assertIn("directories outside the data (1)", self.embedded("cut.tif", data[:1500])["exif_note"])
         self.assertIn("tag values outside the data (1)", self.embedded("cut.tif", data[:-4])["exif_note"])
 
+    def test_a_jpeg_says_why_segments_were_not_examined(self):
+        def segment(marker: int, body: bytes) -> bytes:
+            return struct.pack(">BBH", 0xFF, marker, len(body) + 2) + body
+
+        exif = segment(0xE1, b"Exif\x00\x00" + tiff([text_tag(0x010F, "ExampleCam")]))
+        start, image = b"\xff\xd8" + segment(0xE0, bytes(14)), segment(0xDA, bytes(10)) + b"pixels"
+        self.assertEqual(self.embedded("whole.jpg", start + b"\xff\xff" + exif + image), {"camera_make": "ExampleCam"})
+        padding = segment(0xE2, bytes(65_000)) * 17
+        for name, data, reason in (
+                ("stray.jpg", start + b"\x00" + exif + image, "damaged at byte 20;"),
+                ("length.jpg", start + b"\xff\xe2\x00\x01" + exif + image, "damaged at byte 20;"),
+                ("late.jpg", start + padding + exif + image, "The first 1,048,576 bytes were examined and do not reach the image data"),
+                ("cut.jpg", start + exif[:-4], "The file ends before the image data starts"),
+                ("early.jpg", start + exif, "The file ends before the image data starts")):
+            with self.subTest(name=name):
+                embedded = self.embedded(name, data)
+                self.assertIn(reason, embedded["jpeg_note"])
+                self.assertIn(f"jpeg_note: {embedded['jpeg_note']}\n", report([metadata_record(1, name, **embedded)]))
+
+    def test_unread_parts_of_exif_are_counted(self):
+        camera = text_tag(0x010F, "ExampleCam")
+        many = tiff([(0xC000, 4, 1, bytes(4))] * 599 + [camera])
+        latitude = (2, 5, 3, struct.pack("<6I", 59, 1, 19, 1, 30, 0))
+        for name, data, reason in (
+                ("many.tif", many, "directory entries after the first 512 (88)"),
+                ("cut.tif", tiff([camera, camera])[:-32], "directory entries outside the data (1)"),
+                ("large.tif", tiff([text_tag(0x010E, "x" * 70_000), camera]), "tag values of an unknown type or over 64 KiB (1)"),
+                ("type.tif", tiff([(0x0110, 129, 4, b"abc\x00"), camera]), "tag values of an unknown type or over 64 KiB (1)"),
+                ("bytes.tif", tiff([(0x0110, 7, 4, b"abc\x00"), camera]), "tag values without a text or number type (1)"),
+                ("gps.tif", tiff([camera, (0x8825, 4, 1, [latitude])]), "GPS positions without complete coordinates (1)"),
+                ("loop.tif", tiff([camera, (0x8769, 4, 1, struct.pack("<I", 8))]), "directories named twice or nested too deeply (1)")):
+            with self.subTest(name=name):
+                embedded = self.embedded(name, data)
+                self.assertIn(reason, embedded["exif_note"])
+                self.assertEqual("camera_make" in embedded, name not in ("many.tif", "cut.tif"))
+        damaged = self.embedded("header.png", png(png_chunk(b"eXIf", b"II\x00\x00" + tiff([camera])[4:])))
+        self.assertEqual(damaged, {"exif_note": "The EXIF/TIFF header is damaged; no tags were read."})
+
     def test_png_metadata_behind_large_or_many_image_chunks_is_read(self):
         author = png_chunk(b"tEXt", b"Author\x00Mallory")
         for name, image in (("large", png_chunk(b"IDAT", bytes(9 * 1024 * 1024))), ("many", png_chunk(b"IDAT", b"x") * 5000)):
@@ -593,6 +700,23 @@ class ImageMetadataTests(TemporaryCase):
         self.assertEqual(len(embedded["text_chunks"]), 64)
         for reason in ("larger than 1 MiB (1)", "damaged (1)", "beyond the first 64 text chunks (6)"):
             self.assertIn(reason, embedded["png_note"])
+
+
+    def test_a_damaged_or_cut_png_says_that_metadata_can_be_missing(self):
+        author = png_chunk(b"tEXt", b"Author\x00Mallory")
+        whole = png(author)
+        beyond = "The chunk at byte 33 runs past the end of the file"
+        for name, data, reason in (
+                ("length.png", whole.replace(struct.pack(">I", 14) + b"tEXt", b"\x7f\x00\x00\x0etEXt"), beyond),
+                ("pixels.png", png(png_chunk(b"IDAT", bytes(5000)), author)[:1000], beyond),
+                ("no-end.png", whole[:-12], "The file ends without the closing IEND chunk"),
+                ("separator.png", png(png_chunk(b"tEXt", b"AuthorMallory")), "Metadata chunks not recorded: damaged (1)"),
+                ("time.png", png(png_chunk(b"tIME", bytes(8))), "Metadata chunks not recorded: damaged (1)")):
+            with self.subTest(name=name):
+                embedded = self.embedded(name, data)
+                self.assertIn(reason, embedded["png_note"])
+                self.assertEqual("text_chunks" in embedded, name == "no-end.png")
+                self.assertIn(f"png_note: {embedded['png_note']}\n", report([metadata_record(1, name, **embedded)]))
 
 
 class PdfMetadataTests(TemporaryCase):
@@ -637,6 +761,79 @@ class PdfMetadataTests(TemporaryCase):
             data += b"%" + b"y" * (size - 1024 * 1024 + 100) + b"\ntrailer << /Info 1 0 R >>\n%%EOF"
             with self.subTest(size=len(data)):
                 self.assertEqual(self.embedded("seam.pdf", data)["pdf_info"], {"title": "Across the seam"})
+
+    OLD = b"1 0 obj << /Title (Draft) /Author (Alice) /ModDate (D:20200101000000Z) >> endobj\n"
+    NEW = b"1 0 obj << /Title (Final) /Author (Mallory) /ModDate (D:20260101000000Z) >> endobj\n"
+    FILLER = b"%" + b"x" * 1_200_000 + b"\n"
+    START = b"%PDF-1.4\n"
+
+    def assert_current(self, embedded: dict, title: str, origin: str) -> None:
+        self.assertEqual((embedded["pdf_info"].get("title"), embedded["pdf_info_object"]), (title, "1 0"), embedded["pdf_note"])
+        self.assertIn(origin, embedded["pdf_note"])
+        self.assertNotIn("pdf_unattributed_values", embedded)
+
+    def assert_not_current(self, embedded: dict, reason: str) -> None:
+        self.assertEqual((embedded["pdf_info"], embedded["pdf_info_object"]), ({}, None))
+        self.assertEqual(embedded["pdf_unattributed_values"]["title"], "Draft")
+        self.assertIn(reason, embedded["pdf_note"])
+        self.assertIn("they can belong to an older revision", embedded["pdf_note"])
+        record = metadata_record(1, "file.pdf", **embedded)
+        self.assertEqual(lab.consolidated_timeline([record], []), [])
+        self.assertIn("are not used in the timeline.\n", report([record]))
+
+    def test_an_info_object_replaced_outside_the_examined_regions_is_not_current(self):
+        data = self.START + self.OLD + self.FILLER
+        place = len(data)
+        data += self.NEW + self.FILLER
+        trailer = "/Root 3 0 R /Info 1 0 R"
+        self.assert_not_current(self.embedded("table.pdf", pdf_table(data, {1: (place, 0, "n")}, trailer)),
+                                f"places it at byte {place:,}, where the examined regions do not contain it")
+        for name, end in (("no-table.pdf", b"trailer << /Info 1 0 R >>\n%%EOF"),
+                          ("stream.pdf", b"8 0 obj << /Type /XRef /Info 1 0 R >> stream\nstartxref\n%d\n%%%%EOF" % len(data)),
+                          ("prev.pdf", pdf_table(data, {5: (9, 0, "n")}, f"{trailer} /Prev {place}")[len(data):])):
+            with self.subTest(name=name):
+                self.assert_not_current(self.embedded(name, data + end), "was found only in the first 1,048,576 bytes. "
+                                                                         "No cross-reference table could be read")
+
+    def test_an_info_object_at_the_start_of_a_large_file_is_confirmed_by_the_table(self):
+        data = self.START + self.OLD + self.FILLER * 2
+        whole = pdf_table(data, {0: (0, 65535, "f"), 1: (9, 0, "n")}, "/Info 1 0 R")
+        confirmed = "The cross-reference table confirms its place in the file."
+        self.assert_current(self.embedded("one.pdf", whole), "Draft", confirmed)
+        appended = pdf_table(whole + b"7 0 obj << >> endobj\n", {7: (len(whole), 0, "n")}, f"/Info 1 0 R /Prev {len(data)}")
+        self.assert_current(self.embedded("two.pdf", appended), "Draft", confirmed)
+
+    def test_the_table_decides_between_several_definitions(self):
+        data = self.START + self.NEW + self.OLD  # An unused copy after the object that is in use
+        self.assert_current(self.embedded("used.pdf", pdf_table(data, {1: (9, 0, "n")}, "/Info 1 0 R")), "Final", "table confirms")
+        # A stream for newer readers can override the table, so the table alone confirms nothing.
+        hybrid = pdf_table(data, {}, "/Info 1 0 R /XRefStm 9")
+        self.assert_current(self.embedded("hybrid.pdf", hybrid), "Draft", "it is the last definition of that object in the file")
+        for name, entries, trailer, reason in (
+                ("free.pdf", {1: (0, 1, "f")}, "/Info 1 0 R", "has no such object in use"),
+                ("generation.pdf", {1: (9, 1, "n")}, "/Info 1 0 R", "has no such object in use"),
+                ("unlisted.pdf", {5: (9, 0, "n")}, "/Info 1 0 R", "has no such object in use"),
+                ("inside.pdf", {1: (12, 0, "n")}, "/Info 1 0 R", "places it at byte 12,"),
+                ("removed.pdf", {1: (9, 0, "n")}, "/Root 3 0 R", "The last trailer names no Info dictionary.")):
+            with self.subTest(name=name):
+                self.assert_not_current(self.embedded(name, pdf_table(data, entries, trailer)), reason)
+
+    def test_a_damaged_table_neither_confirms_nor_hangs(self):
+        for name, table in (("loop", b"xref\n0 0\ntrailer << /Info 1 0 R /Prev %d >>"), ("short", b"xref\n0 9\n0 0 n\ntrailer << /Info 1 0 R >>"),
+                            ("digits", b"xref\n" + b"9" * 5000 + b" 1\ntrailer << /Info 1 0 R >>"),
+                            ("open", b"xref\n1 1\n0000000009 00000 n \ntrailer << /Info 1 0 R")):
+            data = self.START + self.OLD
+            data += table.replace(b"%d", b"%d" % len(data)) + b"\nstartxref\n%d\n%%%%EOF" % len(data)
+            with self.subTest(name=name):
+                self.assert_current(self.embedded("damaged.pdf", data), "Draft", "No cross-reference table could be read to confirm it")
+
+    def test_info_entries_that_could_not_be_read_are_named(self):
+        note = self.embedded("refs.pdf", pdf(b"/Title 5 0 R /Author (A) /Subject <zz>"))["pdf_note"]
+        self.assertIn("Present but not readable as text: title, subject.", note)
+        self.assertNotIn("entries can be missing", note)
+        embedded = self.embedded("open.pdf", b"%PDF-1.4\ntrailer << /Info 1 0 R >>\n1 0 obj << /Author (A) /Title (never closed")
+        self.assertEqual(embedded["pdf_info"]["author"], "A")
+        self.assertIn("The end of the dictionary was not found, so entries can be missing.", embedded["pdf_note"])
 
     def test_utf8_text_strings_are_decoded(self):
         author = b"\xef\xbb\xbf" + "Åsa Öberg".encode()
@@ -683,6 +880,26 @@ class ZipMetadataTests(TemporaryCase):
                     self.assertIn("zip_error", embedded)
                 else:
                     self.assertIn(f"Compression method {key} is not used", embedded["core_properties"]["_rejected"])
+
+    def test_properties_beyond_the_limit_are_counted(self):
+        for others, further in ((38, 0), (45, 7)):
+            body = "".join(f"<c:p{number}>v</c:p{number}>" for number in range(others))
+            body += "<d:creator>Eve</d:creator><t:created>2024-03-01T08:00:00Z</t:created>"
+            with self.subTest(others=others):
+                embedded = self.embedded("padded.docx", self.docx({"docProps/core.xml": core_xml(body)}))
+                self.assertEqual(len(embedded["core_properties"]), 40)
+                self.assertEqual("creator" in embedded["core_properties"], not further)
+                note = f"Only the first 40 properties are recorded; {further} more were left out." if further else None
+                self.assertEqual(embedded.get("core_properties_note"), note)
+                self.assertEqual("properties are recorded" in report([metadata_record(1, **embedded)]), bool(further))
+
+    def test_encrypted_properties_are_not_passed_over_silently(self):
+        data = bytearray(self.docx({"docProps/core.xml": core_xml("<d:creator>Eve</d:creator>")}))
+        for signature, flags in ((b"PK\x03\x04", 6), (b"PK\x01\x02", 8)):
+            data[data.index(signature) + flags] |= 1
+        embedded = self.embedded("locked.docx", bytes(data))
+        self.assertEqual(embedded["zip_encrypted_entries"], 1)
+        self.assertEqual(embedded["core_properties"], {"_rejected": "The part is encrypted; not parsed."})
 
     def test_document_types_are_refused_in_every_encoding(self):
         body = '<!DOCTYPE x [<!ENTITY a "EXPANDED">]>' + core_xml("<d:creator>&a;</d:creator>")

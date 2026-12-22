@@ -11,16 +11,17 @@ Saved results are never rewritten, so review these after upgrading:
 - **Case reports:** reports with more than 500 timeline rows in one result could lack the newest events, and a case with many later results could lack evidence baselines or a hash mismatch, without saying so. Generate the report again.
 - **Memory images:** saved results and exports can contain parts of passwords from URLs. Review them before sharing, and analyze the image again if needed.
 - **Disk images:** an old filesystem signature could hide every MBR partition, and a leftover GPT could be shown instead of the MBR in use. Analyze such images again.
-- **PDF metadata:** titles and dates could come from a bookmark or an attachment. The case report marks values saved by earlier versions.
+- **PDF metadata:** titles and dates could come from a bookmark, an attachment or an older revision of the file. The case report marks values saved by earlier versions.
+- **Access times:** earlier versions could overwrite the last-access time of evidence without recording the original. The case report names the baselines this applies to.
 - **Infrastructure history:** relations could be shown as ended after a failed DNS query or a RIPEstat error. The next complete collection restores relations that still exist; the wrong end stays in the change history.
 - **DNSSEC:** a `secure` verdict could cover data that was not validated, and correct CNAME names were reported as `bogus`. Collect important seeds again.
 
 ### Corrected: Forensics lab
 
-- **Case report and AI brief:** all evidence baselines and verifications are loaded first, the timeline is merged before it is shortened and keeps its oldest and newest rows, and everything that is left out is stated. A date out of range no longer blocks the report. Text from evidence can no longer add links, images or HTML.
+- **Case report and AI brief:** all evidence baselines and verifications are loaded first, the timeline is merged before it is shortened and keeps its oldest and newest rows, and everything that is left out is stated. A date out of range no longer blocks the report. Text from evidence can no longer add web links, images or HTML.
 - **Disk images:** all partition layouts are listed and the one in effect is named, including hybrid MBR entries, leftover GPTs and 4096-byte sectors. Journal recovery and recorded errors on ext volumes, BitLocker To Go, non-ASCII volume labels and the VHD type are reported correctly. A partition table that was not verified is no longer called valid.
 - **Memory images:** UTF-16LE text is searched for signals, IPv4 and e-mail addresses. Passwords in URLs are redacted much more completely, but not in every case; see known limitations.
-- **Metadata:** damaged EXIF, Office and PDF files give a note instead of a failed job. Metadata late in large TIFF and PNG files is found, macOS dates and birth times are read, and unset camera dates no longer appear as events.
+- **Metadata:** damaged EXIF, Office and PDF files give a note instead of a failed job. Damaged or cut JPEG and PNG files and reached limits are named in the result. An Info dictionary that a later revision of a PDF replaced is not shown as the current one. Metadata late in large TIFF and PNG files is found, macOS dates and birth times are read, and unset camera dates no longer appear as events.
 - **Access times:** on Linux, evidence is read without changing its last-access time where the system allows it. Otherwise the original time is recorded and the result says so.
 - **Custody:** the chain check reports an entry whose hash was removed. Logs from earlier versions verify as before. Evidence with a very long path gets its automatic entry.
 

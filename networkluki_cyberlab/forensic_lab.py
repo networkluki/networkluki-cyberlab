@@ -53,13 +53,18 @@ MAX_ZIP_DIRECTORY_BYTES = 4 * 1024 * 1024  # zipfile loads the whole directory b
 MAX_PNG_CHUNKS = 1 << 18                # Covers a 2 GiB PNG written with the usual 8 KiB data chunks
 MAX_PNG_READ_BYTES = 8 * 1024 * 1024
 MAX_PDF_INFO_BYTES = 64 * 1024
+MAX_PDF_TRAILER_BYTES = 8 * 1024
+MAX_PDF_REVISIONS = 64                  # Cross-reference tables followed back from the end of the file
+MAX_XML_PROPERTIES = 40
 MAX_TIMELINE_ROW_BYTES = 1_900_000      # Leaves room for the rest of a result within the 2 MiB storage limit
 MAX_REPORT_TIMELINE_ROWS = 500
 MAX_REPORT_UNREADABLE_TIMES = 50
+MAX_REPORT_INLINE_CHECKS = 5            # Checks of files from elsewhere shown in the register row itself
 MAX_REPORT_FILESYSTEMS = 16
 MAX_REPORT_DRAFTS = 5
 MAX_REPORT_DRAFT_LINES = 80
 MAX_BRIEF_TIMELINE_ROWS = 60
+MAX_BRIEF_MISMATCHES = 50
 MAX_BRIEF_BYTES = 24_000
 SCAN_OVERLAP = 4096                     # Longest match plus URL_WINDOW, both as UTF-16
 FS_PROBE_BYTES = 0x10000 + 0x1000
@@ -1023,11 +1028,9 @@ def _parse_tiff(data: bytes) -> dict:
 def _read_tiff(fetch: Callable[[int, int], bytes], total: int) -> dict:
     """Read known tags through bounded reads, because a TIFF may keep its directories behind the pixels."""
     head = fetch(0, 8)
-    if len(head) < 8 or head[:2] not in (b"II", b"MM"):
-        return {}
+    if len(head) < 8 or head[:4] not in (b"II*\x00", b"MM\x00*"):
+        return {"exif_note": "The EXIF/TIFF header is damaged; no tags were read."}
     order = "<" if head[:2] == b"II" else ">"
-    if struct.unpack_from(order + "H", head, 2)[0] != 42:
-        return {}
     found: dict = {}
     gps: dict = {}
     visited: set[int] = set()
@@ -1044,12 +1047,11 @@ def _read_tiff(fetch: Callable[[int, int], bytes], total: int) -> dict:
             fmt = order + ("II" if kind == 5 else "ii")
             pairs = [struct.unpack_from(fmt, raw, i * 8) for i in range(min(count, 8))]
             return [numerator / denominator if denominator else None for numerator, denominator in pairs]
-        if kind == 1:
-            return list(raw[:8])
-        return None
+        return list(raw[:8])
 
     def walk(offset, tags, target):
         if offset in visited or len(visited) > 16:
+            problems["directories named twice or nested too deeply"] += 1
             return
         if not 8 <= offset <= total - 2:
             problems["directories outside the data"] += 1
@@ -1057,18 +1059,27 @@ def _read_tiff(fetch: Callable[[int, int], bytes], total: int) -> dict:
         visited.add(offset)
         count = struct.unpack(order + "H", fetch(offset, 2))[0]
         table = fetch(offset + 2, min(count, 512) * 12)
+        if count > 512:
+            problems["directory entries after the first 512"] += count - 512
+        if len(table) < min(count, 512) * 12:
+            problems["directory entries outside the data"] += min(count, 512) - len(table) // 12
         for entry in range(0, len(table) - 11, 12):
             tag, kind, number = struct.unpack_from(order + "HHI", table, entry)
             pointer = _EXIF_POINTERS.get(tag) if target is found else None
             size = _EXIF_TYPES.get(kind, 0) * number
-            if not size or size > 65536 or (tag not in tags and pointer is None):
+            if not number or (tag not in tags and pointer is None):
+                continue
+            if not size or size > 65536:
+                problems["tag values of an unknown type or over 64 KiB"] += 1
                 continue
             start = offset + 2 + entry + 8 if size <= 4 else struct.unpack_from(order + "I", table, entry + 8)[0]
             if start + size > total:
                 problems["tag values outside the data"] += 1
                 continue
             raw = fetch(start, min(size, _EXIF_VALUE_BYTES))
-            if pointer is None:
+            if pointer is None and kind == 7:
+                problems["tag values without a text or number type"] += 1
+            elif pointer is None:
                 target[tags[tag]] = value(kind, number, raw)
             elif kind in (4, 13):
                 walk(value(kind, 1, raw)[0], pointer, found if tag == 0x8769 else gps)
@@ -1084,34 +1095,44 @@ def _read_tiff(fetch: Callable[[int, int], bytes], total: int) -> dict:
         found["gps"] = {"latitude": round(-latitude if gps.get("lat_ref") == "S" else latitude, 6),
                         "longitude": round(-longitude if gps.get("lon_ref") == "W" else longitude, 6),
                         "gps_date": gps.get("date")}
+    elif coordinates != (None, None):
+        problems["GPS positions without complete coordinates"] += 1
     if problems:
         found["exif_note"] = ("Parts of the EXIF/TIFF structure could not be read: "
                               + ", ".join(f"{name} ({count})" for name, count in problems.items()) + ".")
     return found
 
 
-def _jpeg_metadata(head: bytes) -> dict:
+def _jpeg_metadata(head: bytes, total: int) -> dict:
+    """Read EXIF and comments up to the image data; if parsing stops before that, ``jpeg_note`` says why."""
     result: dict = {}
     position = 2
-    while position + 4 <= len(head):
-        if head[position] != 0xFF:
-            break
-        marker = head[position + 1]
+    while position + 2 <= len(head):
+        marker = head[position + 1] if head[position] == 0xFF else None
+        if marker in (0xDA, 0xD9):
+            return result
         if marker == 0xFF:
             position += 1
             continue
-        if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+        if marker is not None and (marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7):
             position += 2
             continue
-        if marker in (0xDA, 0xD9):
+        if position + 4 > len(head):
             break
         length = struct.unpack_from(">H", head, position + 2)[0]
+        if marker is None or length < 2:
+            result["jpeg_note"] = f"The segment structure is damaged at byte {position:,}; nothing after it was examined."
+            return result
         segment = head[position + 4:position + 2 + length]
         if marker == 0xE1 and segment.startswith(b"Exif\x00\x00"):
             result.update(_parse_tiff(segment[6:]))
         elif marker == 0xFE:
             result["comment"] = _clean(segment.decode("utf-8", "replace"))
         position += 2 + length
+    result["jpeg_note"] = (
+        f"The first {len(head):,} bytes were examined and do not reach the image data; later segments were not examined."
+        if position <= total and len(head) < total else
+        "The file ends before the image data starts, so it is cut or damaged and metadata can be missing.")
     return result
 
 
@@ -1124,11 +1145,16 @@ def _png_metadata(stream, total: int, cancel: threading.Event | None = None) -> 
         _check_cancel(cancel)
         header = stream.read(8)
         if len(header) < 8:
+            notes.append("The file ends without the closing IEND chunk, so it is cut or damaged and metadata can be missing.")
             break
         length, kind = struct.unpack(">I4s", header)
         position += 12 + length
         read += 8
-        if position > total or kind == b"IEND":
+        if position > total:
+            notes.append(f"The chunk at byte {position - 12 - length:,} runs past the end of the file, so the file is cut or "
+                         "damaged; that chunk and anything after it were not examined.")
+            break
+        if kind == b"IEND":
             break
         if kind not in (b"tEXt", b"zTXt", b"iTXt", b"tIME", b"eXIf"):
             stream.seek(length + 4, os.SEEK_CUR)
@@ -1148,7 +1174,7 @@ def _png_metadata(stream, total: int, cancel: threading.Event | None = None) -> 
             result["png_modified_utc"] = f"{year:04d}-{month:02d}-{day:02d}T{hour:02d}:{minute:02d}:{second:02d}+00:00"
         elif kind == b"eXIf":
             result.update(_parse_tiff(data))
-        elif b"\x00" in data:
+        elif kind != b"tIME" and b"\x00" in data:
             if len(text) >= 64:
                 skipped["beyond the first 64 text chunks"] += 1
                 continue
@@ -1166,6 +1192,8 @@ def _png_metadata(stream, total: int, cancel: threading.Event | None = None) -> 
                 continue
             encoding = "utf-8" if kind == b"iTXt" else "latin-1"
             text.append({"key": _clean(key.decode("latin-1"), 79), "value": _clean(body.decode(encoding, "replace"), 1000)})
+        else:
+            skipped["damaged"] += 1
     else:
         notes.append(f"Only the first {MAX_PNG_CHUNKS:,} chunks were examined.")
     if skipped:
@@ -1231,13 +1259,20 @@ _PDF_KEYS = ("Title", "Author", "Subject", "Keywords", "Creator", "Producer", "C
 _PDF_SIGNALS = ("JavaScript", "JS", "OpenAction", "AA", "Launch", "EmbeddedFile", "URI", "AcroForm", "XFA", "ObjStm", "Encrypt")
 
 
-_PDF_INFO_REFERENCE = re.compile(rb"/Info\s+(\d{1,10})\s+(\d{1,5})\s+R(?![A-Za-z0-9])")
+_PDF_REFERENCE = re.compile(rb"(\d{1,10})\s+(\d{1,5})\s+R(?![A-Za-z0-9])")
+_PDF_INFO_REFERENCE = re.compile(rb"/Info\s+" + _PDF_REFERENCE.pattern)
+_PDF_STARTXREF = re.compile(rb"startxref\s+(\d{1,15})")
+_PDF_XREF_TABLE = re.compile(rb"\s*xref([\s0-9nf]+)trailer")
+_PDF_NOT_IN_USE = -1
 _PDF_TOKEN = re.compile(rb"[\s\x00]+|%[^\r\n]*|<<|>>|/[^\s\x00()<>\[\]{}/%]*|[^\s\x00()<>\[\]{}/%]+|.", re.DOTALL)
 _PDF_PARENTHESIS = re.compile(rb"\\.|[()]", re.DOTALL)
 
 
-def _pdf_dictionary(data: bytes) -> dict[str, int]:
-    """Map the top-level keys of the dictionary that starts ``data`` to the offsets of their values."""
+def _pdf_dictionary(data: bytes) -> tuple[dict[str, int], bool]:
+    """Map the top-level keys of the dictionary that starts ``data`` to the offsets of their values.
+
+    The second value tells whether the end of the dictionary was found, so that no key can be missing.
+    """
     values: dict[str, int] = {}
     position, depth, key = 0, 0, None
     while position < len(data):
@@ -1252,7 +1287,7 @@ def _pdf_dictionary(data: bytes) -> dict[str, int]:
             continue
         if depth == 1:
             if text == b">>":
-                break
+                return values, True
             if key is None:
                 if text[:1] == b"/":
                     key = text[1:].decode("latin-1")
@@ -1264,7 +1299,7 @@ def _pdf_dictionary(data: bytes) -> dict[str, int]:
             while level:
                 found = _PDF_PARENTHESIS.search(data, position)
                 if found is None:
-                    return values
+                    return values, False
                 level += {b"(": 1, b")": -1}.get(found.group(), 0)
                 position = found.end()
         elif text == b"<":
@@ -1275,28 +1310,117 @@ def _pdf_dictionary(data: bytes) -> dict[str, int]:
             depth += 1
         elif text in (b">>", b"]") and depth > 1:
             depth -= 1
-    return values
+    return values, False
 
 
-def _pdf_info(regions: list[bytes]) -> tuple[str | None, dict]:
-    """Return the object the last trailer names as Info dictionary and its values, or no object if it is out of reach."""
-    reference = next((hits[-1] for hits in (_PDF_INFO_REFERENCE.findall(region) for region in reversed(regions)) if hits), None)
+def _pdf_place(regions: list[bytes], total: int, offset: int) -> tuple[bytes, int]:
+    """Return the examined region that holds a file offset, and the index in it; empty data if none does."""
+    for region, start in ((regions[-1], total - len(regions[-1])), (regions[0], 0)):
+        if start <= offset < start + len(region):
+            return region, offset - start
+    return b"", 0
+
+
+def _pdf_cross_reference(regions: list[bytes], total: int) -> tuple[tuple[int, int] | None, int | None]:
+    """Follow the last ``startxref`` to the Info reference of the newest trailer and the offset of that object.
+
+    The offset is None if a table on the way to the entry cannot be read, and _PDF_NOT_IN_USE if the tables are
+    complete but have no such object. Cross-reference streams are not decoded.
+    """
+    reference = None
+    starts = _PDF_STARTXREF.findall(regions[-1])
+    start = int(starts[-1]) if starts else -1
+    try:
+        for _ in range(MAX_PDF_REVISIONS):
+            region, index = _pdf_place(regions, total, start)
+            table = _PDF_XREF_TABLE.match(region, index)
+            if table is None:
+                break
+            trailer = region[table.end():table.end() + MAX_PDF_TRAILER_BYTES]
+            keys, complete = _pdf_dictionary(trailer)
+            if not complete:
+                break
+            if reference is None:
+                if "Info" not in keys:
+                    return None, _PDF_NOT_IN_USE
+                named = _PDF_REFERENCE.match(trailer, keys["Info"])
+                if named is None:
+                    break
+                reference = int(named[1]), int(named[2])
+            entries, position = table[1].split(), 0
+            while position + 1 < len(entries):
+                first, count = int(entries[position]), int(entries[position + 1])
+                position += 2
+                if first <= reference[0] < first + count:
+                    offset, generation, state = entries[position + 3 * (reference[0] - first):][:3]
+                    if state == b"n":
+                        return reference, int(offset) if int(generation) == reference[1] else _PDF_NOT_IN_USE
+                    if state != b"f":
+                        return reference, None
+                    if "XRefStm" not in keys:
+                        return reference, _PDF_NOT_IN_USE
+                    break
+                position += 3 * count
+            if "XRefStm" in keys:  # This stream takes precedence over older tables.
+                break
+            if "Prev" not in keys:
+                return reference, _PDF_NOT_IN_USE
+            previous = re.match(rb"\d{1,15}(?![\d.])", trailer[keys["Prev"]:])
+            start = int(previous[0]) if previous else -1
+    except ValueError:
+        pass  # A damaged table is an unreadable one.
+    return reference, None
+
+
+def _pdf_info(regions: list[bytes], total: int) -> tuple[str | None, dict, str]:
+    """Return the current Info object, its values and a statement on their origin.
+
+    An object that may have been replaced by a later revision of the file is not returned.
+    """
+    reference, offset = _pdf_cross_reference(regions, total)
+    if reference is None and offset is not None:
+        return None, {}, "The last trailer names no Info dictionary."
     if reference is None:
-        return None, {}
-    number, generation = map(int, reference)
-    pattern = re.compile(rb"(?<!\d)0*%d\s+0*%d\s+obj(?![A-Za-z])" % (number, generation))
-    for region in reversed(regions):
-        hits = list(pattern.finditer(region))
-        if hits:
-            data = region[hits[-1].end():hits[-1].end() + MAX_PDF_INFO_BYTES]
-            offsets = _pdf_dictionary(data)
-            values = {key.lower(): _pdf_string(data, offsets[key]) for key in _PDF_KEYS if key in offsets}
-            return f"{number} {generation}", {key: value for key, value in values.items() if value is not None}
-    return None, {}
+        found = next((hits[-1] for hits in map(_PDF_INFO_REFERENCE.findall, reversed(regions)) if hits), None)
+        reference = (int(found[0]), int(found[1])) if found else None
+    missing = "No Info dictionary could be located in the examined regions."
+    if reference is None:
+        return None, {}, missing
+    name = "%d %d" % reference
+    header = re.compile(rb"(?<!\d)0*%d\s+0*%d\s+obj(?![A-Za-z])" % reference)
+    if offset is None:
+        # Later revisions are appended, so the last definition is the current one if everything after it was examined.
+        region, hits = regions[-1], list(header.finditer(regions[-1]))
+        if not hits:
+            older = len(regions) > 1 and header.search(regions[0])
+            return None, {}, missing if not older else (
+                f"Object {name}, which the last trailer found names as Info dictionary, was found only in the first "
+                f"{len(regions[0]):,} bytes. No cross-reference table could be read to rule out a newer revision in the part "
+                "that was not examined, so its values are not given as current.")
+        place = hits[-1]
+        origin = "No cross-reference table could be read to confirm it; it is the last definition of that object in the file."
+    else:
+        region, index = _pdf_place(regions, total, offset)
+        place = header.match(region, re.compile(rb"\s*").match(region, index).end())
+        if place is None:
+            return None, {}, (f"The last trailer names object {name} as Info dictionary, but the cross-reference table "
+                              + ("has no such object in use." if offset == _PDF_NOT_IN_USE else
+                                 f"places it at byte {offset:,}, where the examined regions do not contain it."))
+        origin = "The cross-reference table confirms its place in the file."
+    data = region[place.end():place.end() + MAX_PDF_INFO_BYTES]
+    offsets, complete = _pdf_dictionary(data)
+    values = {key.lower(): _pdf_string(data, offsets[key]) for key in _PDF_KEYS if key in offsets}
+    note = f"Info values come from object {name}, which the last trailer found names as Info dictionary. {origin}"
+    if not complete:
+        note += " The end of the dictionary was not found, so entries can be missing."
+    unreadable = [key for key, value in values.items() if value is None]
+    if unreadable:
+        note += f" Present but not readable as text: {', '.join(unreadable)}."
+    return name, {key: value for key, value in values.items() if value is not None}, note
 
 
-def _pdf_metadata(regions: list[bytes]) -> dict:
-    info_object, info = _pdf_info(regions)
+def _pdf_metadata(regions: list[bytes], total: int) -> dict:
+    info_object, info, origin = _pdf_info(regions, total)
     signals = {}
     for name in _PDF_SIGNALS:
         pattern = re.compile(rb"/" + name.encode() + rb"(?![A-Za-z0-9])")
@@ -1304,9 +1428,9 @@ def _pdf_metadata(regions: list[bytes]) -> dict:
         if count:
             signals[name] = count
     result = {"pdf_info": info, "pdf_info_object": info_object, "pdf_signals": signals}
-    limits = "Compressed object streams and XMP packets are not decoded. Signals are name counts in examined regions only."
+    result["pdf_note"] = (f"{origin} Compressed object streams and XMP packets are not decoded. Signals are name counts in "
+                          "examined regions only.")
     if info_object is not None:
-        result["pdf_note"] = f"Info values come from object {info_object}, which the last trailer found names as Info dictionary. {limits}"
         return result
     unattributed = {}
     for key in _PDF_KEYS:
@@ -1317,11 +1441,10 @@ def _pdf_metadata(regions: list[bytes]) -> dict:
             if value is not None:
                 unattributed[key.lower()] = value
                 break
-    result["pdf_note"] = f"No Info dictionary could be located in the examined regions. {limits}"
     if unattributed:
         result["pdf_unattributed_values"] = unattributed
-        result["pdf_note"] += (" The unattributed values are the last matching names found anywhere; they can belong to a "
-                               "bookmark or an attachment and are not used in the timeline.")
+        result["pdf_note"] += (" The unattributed values are the last matching names found anywhere; they can belong to an "
+                               "older revision, a bookmark or an attachment and are not used in the timeline.")
     return result
 
 
@@ -1336,8 +1459,9 @@ class _NoDoctypeBuilder(ElementTree.TreeBuilder):
         raise _RejectedInput("XML declares a document type")
 
 
-def _xml_fields(data: bytes) -> dict:
-    rejected = {"_rejected": "XML is oversized or declares a DTD/entity; not parsed."}
+def _xml_fields(data: bytes) -> tuple[dict, int]:
+    """Return the first properties of a document part and the number of further ones."""
+    rejected = {"_rejected": "XML is oversized or declares a DTD/entity; not parsed."}, 0
     if len(data) > MAX_XML_BYTES or re.search(rb"<!(?:DOCTYPE|ENTITY)", data, re.IGNORECASE):
         return rejected
     try:
@@ -1345,13 +1469,18 @@ def _xml_fields(data: bytes) -> dict:
     except _RejectedInput:
         return rejected
     except (ElementTree.ParseError, LookupError, ValueError):
-        return {"_rejected": "XML is malformed or uses an unsupported encoding."}
-    fields = {}
+        return {"_rejected": "XML is malformed or uses an unsupported encoding."}, 0
+    fields: dict = {}
+    further: set[str] = set()
     for element in root.iter():
         name = element.tag.rsplit("}", 1)[-1]
-        if element.text and element.text.strip() and len(fields) < 40 and name not in fields:
+        if not element.text or not element.text.strip() or name in fields:
+            continue
+        if len(fields) < MAX_XML_PROPERTIES:
             fields[name] = _clean(element.text.strip(), 200)
-    return fields
+        else:
+            further.add(name)
+    return fields, len(further)
 
 
 class _BoundedZipFile:
@@ -1396,7 +1525,10 @@ def _zip_metadata(stream) -> dict:
             for member, label in (("docProps/core.xml", "core_properties"), ("docProps/app.xml", "app_properties"),
                                   ("meta.xml", "odf_meta")):
                 entry = names.get(member)
-                if entry is None or entry.flag_bits & 0x1:
+                if entry is None:
+                    continue
+                if entry.flag_bits & 0x1:
+                    result[label] = {"_rejected": "The part is encrypted; not parsed."}
                     continue
                 if entry.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
                     result[label] = {"_rejected": f"Compression method {entry.compress_type} is not used by Office or "
@@ -1406,7 +1538,9 @@ def _zip_metadata(stream) -> dict:
                     result[label] = {"_rejected": "Declared size exceeds the XML limit."}
                     continue
                 with archive.open(entry) as member_stream:
-                    result[label] = _xml_fields(member_stream.read(MAX_XML_BYTES + 1))
+                    result[label], further = _xml_fields(member_stream.read(MAX_XML_BYTES + 1))
+                if further:
+                    result[f"{label}_note"] = f"Only the first {MAX_XML_PROPERTIES} properties are recorded; {further} more were left out."
     except _RejectedInput as exc:
         result["zip_note"] = f"{exc}; the archive was not inspected."
     except (zipfile.BadZipFile, zipfile.LargeZipFile, NotImplementedError, RuntimeError, EOFError, zlib.error,
@@ -1417,7 +1551,7 @@ def _zip_metadata(stream) -> dict:
 
 def _embedded_metadata(kind: str, head: bytes, stream, total: int, cancel: threading.Event | None) -> dict:
     if kind == "JPEG":
-        return _jpeg_metadata(head)
+        return _jpeg_metadata(head, total)
     if kind == "TIFF":
         return _read_tiff(lambda offset, size: _read_at(stream, offset, size, total), total)
     if kind == "PNG":
@@ -1429,7 +1563,7 @@ def _embedded_metadata(kind: str, head: bytes, stream, total: int, cancel: threa
             tail = _read_at(stream, start, 1024 * 1024, total)
             # Adjacent regions are searched as one, so nothing is lost at the seam.
             regions = [head + tail] if start == len(head) else [head, tail]
-        return _pdf_metadata(regions)
+        return _pdf_metadata(regions, total)
     if kind == "ZIP container":
         stream.seek(0)
         return _zip_metadata(stream)
@@ -1600,7 +1734,7 @@ def build_timeline(path: str, cancel: threading.Event | None = None) -> dict:
 # --------------------------------------------------------------------------- reporting
 
 _MARKDOWN_ESCAPES = str.maketrans({"&": "&amp;", "<": "&lt;", ">": "&gt;",
-                                    **{char: "\\" + char for char in "\\`*_[]!#~^|$"}})
+                                    **{char: "\\" + char for char in "\\`*_[]{}!#~^|$"}})
 _BARE_LINK = re.compile(r"(?<=www)\.|:(?=//)", re.IGNORECASE)
 
 
@@ -1755,15 +1889,21 @@ def _event_table(events: list[dict], limit: int) -> list[str]:
 
 
 def _evidence_register(records: list[dict]) -> list[dict]:
-    """List every baselined file once; files with the same content stay separate entries."""
+    """List every baselined file once; files with the same content stay separate entries.
+
+    ``verifications`` are the checks of the file itself. ``elsewhere`` are those of files at paths without a baseline;
+    entries with the same hash share that one list, because nothing but the hash ties such a check to a baseline.
+    """
     evidence = [record for record in sorted(records, key=lambda item: item.get("id", 0))
                 if record.get("module") == "evidence" and isinstance(record.get("result", {}).get("sha256"), str)]
     register: dict[tuple, dict] = {}
+    elsewhere: dict[object, list[dict]] = {}
 
     def entry(digest: object, result: dict) -> dict:
         return register.setdefault((digest, result.get("source_path")), {
             "sha256": digest, "name": result.get("name"), "size_bytes": result.get("size_bytes"),
-            "source_path": result.get("source_path"), "baselines": [], "verifications": []})
+            "source_path": result.get("source_path"), "baselines": [], "verifications": [],
+            "elsewhere": elsewhere.setdefault(digest, [])})
 
     for record in evidence:
         result = record["result"]
@@ -1771,9 +1911,7 @@ def _evidence_register(records: list[dict]) -> list[dict]:
             entry(result["sha256"], result)["baselines"].append({
                 "record": record.get("id"), "accessed_utc": result.get("accessed_utc"),
                 "access_time_preserved": result.get("access_time_preserved")})
-    baselined: dict[object, list[dict]] = {}
-    for item in register.values():
-        baselined.setdefault(item["sha256"], []).append(item)
+    baselined = set(elsewhere)
     for record in evidence:
         result = record["result"]
         if result.get("operation") == "acquisition":
@@ -1781,13 +1919,55 @@ def _evidence_register(records: list[dict]) -> list[dict]:
         digest = result.get("expected_sha256") if result.get("operation") == "verification" else result["sha256"]
         # The recorded hash is all that ties a verification to a baseline. The same path decides
         # between equal files; a file from elsewhere is a check of every baseline with that hash.
-        own = register.get((digest, result.get("source_path")))
-        for item in [own] if own else baselined.get(digest) or [entry(digest, result)]:
-            item["verifications"].append({
-                "record": record.get("id"), "outcome": result.get("outcome"), "at": result.get("verified_at"),
-                "actual_sha256": result.get("sha256"),
-                "other_file": result.get("source_path") if item["source_path"] != result.get("source_path") else None})
+        own = (digest, result.get("source_path")) in register or digest not in baselined
+        (entry(digest, result)["verifications"] if own else elsewhere[digest]).append({
+            "record": record.get("id"), "outcome": result.get("outcome"), "source_path": result.get("source_path")})
     return list(register.values())
+
+
+def _checks_from_elsewhere(register: list[dict]) -> dict[str, list[dict]]:
+    """Return the checks of files from elsewhere once per expected hash; whatever is no match comes first."""
+    groups = {item["sha256"]: item["elsewhere"] for item in register if item["elsewhere"]}
+    return {digest: sorted(checks, key=lambda check: check["outcome"] == "match") for digest, checks in groups.items()}
+
+
+def _mismatches(register: list[dict]) -> list[int]:
+    groups = [*(item["verifications"] for item in register), *_checks_from_elsewhere(register).values()]
+    return sorted(check["record"] for checks in groups for check in checks if check["outcome"] == "mismatch")
+
+
+def _outcome_text(counts: Counter[str]) -> str:
+    return ", ".join(f"{counts[outcome]} {outcome}" for outcome in sorted(counts, key=lambda outcome: outcome == "match"))
+
+
+def _register_tables(register: list[dict]) -> tuple[list[str], list[str]]:
+    """Render the register, and apart from it the checks that would otherwise be repeated in many of its rows."""
+    lines = ["| Evidence | Source | Size (bytes) | SHA-256 baseline | Baseline record | Verifications |",
+             "| --- | --- | ---: | --- | --- | --- |"]
+    elsewhere = _checks_from_elsewhere(register)
+    rows = Counter(item["sha256"] for item in register)
+    # Many files with the same content and many checks of copies would fill the report with rows times checks.
+    listed = {digest: _cell(_outcome_text(Counter(str(check["outcome"]) for check in checks)))
+              for digest, checks in elsewhere.items() if max(len(checks), rows[digest]) > MAX_REPORT_INLINE_CHECKS}
+    for item in register:
+        checks = [f"#{check['record']} {_cell(check['outcome'])}" for check in item["verifications"]]
+        others = elsewhere.get(item["sha256"], [])
+        if item["sha256"] in listed:
+            checks.append(f"{len(others)} of files from elsewhere: {listed[item['sha256']]} (listed below)")
+        else:
+            checks += [f"#{check['record']} {_cell(check['outcome'])} ({_code(check['source_path'], 300, table=True)})"
+                       for check in others]
+        baselines = ", ".join(f"#{baseline['record']}" for baseline in item["baselines"]) or "not recorded"
+        lines.append(f"| {_code(item['name'], table=True)} | {_code(item['source_path'], 300, table=True)} | "
+                     f"{_cell(item['size_bytes'])} | {_digest(item['sha256'])} | {baselines} | {'; '.join(checks) or 'none'} |")
+    details = []
+    for digest, outcomes in listed.items():
+        details += ["", f"Verifications of files from elsewhere against the baseline hash {_digest(digest)}, which count for "
+                        f"every file with that hash: {outcomes}.", "",
+                    "| Record | Outcome | Verified file |", "| --- | --- | --- |"]
+        details += [f"| #{check['record']} | {_cell(check['outcome'])} | {_code(check['source_path'], 300, table=True)} |"
+                    for check in elsewhere[digest]]
+    return lines, details
 
 
 def _digest(value: object) -> str:
@@ -1853,7 +2033,7 @@ def _finding_lines(record: dict) -> list[str]:
         lines += [f"{key}: {_code(json.dumps(embedded[key], ensure_ascii=False, sort_keys=True), 300)}"
                   for key in embedded if key in _REPORTED_METADATA and embedded[key] not in ({}, None)]
         remarks = [key for key in embedded if key.endswith(("_note", "_error"))]
-        lines += [f"{key}: {(_cell if key.endswith('_note') else _code)(embedded[key], 600)}" for key in remarks]
+        lines += [f"{key}: {(_cell if key.endswith('_note') else _code)(embedded[key], 1000)}" for key in remarks]
         if embedded.get("pdf_info") and "pdf_info_object" not in embedded:
             lines.append("The pdf_info values were recorded by version 0.3.0 or earlier, which could take them from a bookmark "
                          "or an attachment. Extract the metadata again to confirm them.")
@@ -1906,28 +2086,33 @@ def case_report(project: str, examiner: str, records: list[dict], custody: list[
     lines += ["> Record the custody head hash outside this computer (for example in a signed case note). "
               "Anyone with write access to the local database can rebuild the chain; the external copy is what makes "
               "later tampering detectable.", "",
-              "Text in `code formatting` is copied from evidence, custody entries or AI drafts. It is not a statement by this tool.", "",
+              "File names, paths, metadata values, notes and AI text in `code formatting` are copied as found and are not "
+              "statements by this tool. Hashes, verification outcomes, counts, decimal coordinates and parser messages are results "
+              "of this tool, also where they appear in code formatting.", "",
               "## 1. Evidence register", ""]
     register = _evidence_register(records)
     if omitted.get("evidence"):
         lines += [f"**WARNING: this register is incomplete. {omitted['evidence']} older baseline or verification records "
                   "were not loaded, and a mismatch among them is not shown here.**", ""]
     if register:
-        lines += ["| Evidence | Source | Size (bytes) | SHA-256 baseline | Baseline record | Verifications |",
-                  "| --- | --- | ---: | --- | --- | --- |"]
-        for item in register:
-            checks = "; ".join(f"#{check['record']} {_cell(check['outcome'])}"
-                               + (f" ({_code(check['other_file'], 300, table=True)})" if check["other_file"] else "")
-                               for check in item["verifications"]) or "none"
-            baselines = ", ".join(f"#{baseline['record']}" for baseline in item["baselines"]) or "not recorded"
-            lines.append(f"| {_code(item['name'], table=True)} | {_code(item['source_path'], 300, table=True)} | "
-                         f"{_cell(item['size_bytes'])} | {_digest(item['sha256'])} | {baselines} | {checks} |")
-        if any(check["outcome"] == "mismatch" for item in register for check in item["verifications"]):
-            lines += ["", "**WARNING: at least one verification did not match its baseline.**"]
-        changed = [baseline for item in register for baseline in item["baselines"] if baseline["access_time_preserved"] is False]
+        table, details = _register_tables(register)
+        lines += table
+        mismatches = _mismatches(register)
+        if mismatches:
+            lines += ["", "**WARNING: at least one verification did not match its baseline.** "
+                          f"Records: {', '.join(f'#{number}' for number in mismatches)}."]
+        if not all(item["baselines"] for item in register):
+            lines += ["", "Where no baseline is recorded, the hash is the expected value that was entered for the verification."]
+        baselines = sorted((baseline for item in register for baseline in item["baselines"]), key=lambda baseline: baseline["record"])
+        changed = [baseline for baseline in baselines if baseline["access_time_preserved"] is False]
+        unknown = [f"#{baseline['record']}" for baseline in baselines if baseline["access_time_preserved"] is None]
         if changed:
             lines += ["", "Hashing may have updated the last-access time of these files. The time from before the baseline was:", ""]
             lines += [f"- Baseline #{baseline['record']}: {_cell(baseline['accessed_utc'])}" for baseline in changed]
+        if unknown:
+            lines += ["", "Recorded by version 0.3.0 or earlier, which did not store the original last-access time: baseline "
+                          f"{', '.join(unknown)}. Access times (A) of these files in the timeline can come from CyberLab itself."]
+        lines += details
     elif not omitted.get("evidence"):
         lines.append("No evidence baseline has been recorded for this case.")
     lines += ["", "## 2. Analyses", ""]
@@ -2010,11 +2195,26 @@ def hypothesis_brief(project: str, records: list[dict], custody: list[dict], cha
     if notice:
         sections.append(notice)
     register = _evidence_register(records)
+    mismatches = _mismatches(register)
+    if mismatches:
+        # Named first, because a long register is cut at the end.
+        rest = len(mismatches) - MAX_BRIEF_MISMATCHES
+        sections.append(f"WARNING: {len(mismatches)} verification(s) did not match the baseline: "
+                        + ", ".join(f"#{number}" for number in mismatches[:MAX_BRIEF_MISMATCHES])
+                        + (f" and {rest} more" if rest > 0 else ""))
     if register:
         sections.append("EVIDENCE:")
-        sections += [f"- {_clean(item['name'])} sha256={item['sha256']} "
-                     f"baseline={','.join('#' + str(baseline['record']) for baseline in item['baselines']) or 'not recorded'} "
-                     f"verifications={[check['outcome'] for check in item['verifications']]}" for item in register]
+        shared = {digest: Counter(str(check["outcome"]) for check in checks)
+                  for digest, checks in _checks_from_elsewhere(register).items()}
+        for item in register:
+            own = [check["outcome"] for check in item["verifications"]]
+            if len(own) + len(item["elsewhere"]) <= MAX_REPORT_INLINE_CHECKS:
+                outcomes = own + [check["outcome"] for check in item["elsewhere"]]
+            else:
+                outcomes = _outcome_text(Counter(map(str, own)) + shared.get(item["sha256"], Counter()))
+            sections.append(f"- {_clean(item['name'])} sha256={item['sha256']} "
+                            f"baseline={','.join('#' + str(baseline['record']) for baseline in item['baselines']) or 'not recorded'} "
+                            f"verifications={outcomes}")
     for record in sorted((r for r in records if r.get("module") in LAB_MODULES[1:]), key=lambda r: r.get("id", 0)):
         sections.append(f"RESULT #{record.get('id')} ({record.get('module')}):")
         sections += [f"  {line}" for line in _finding_lines(record)]
