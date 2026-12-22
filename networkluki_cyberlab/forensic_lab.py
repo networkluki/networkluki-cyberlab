@@ -8,8 +8,10 @@ forensic suite, or an organization's evidence-handling procedure.
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections import Counter
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 import hashlib
 import hmac
 import ipaddress
@@ -46,7 +48,7 @@ MAX_XML_BYTES = 512 * 1024
 MAX_ZIP_ENTRIES = 10_000
 MAX_REPORT_TIMELINE_ROWS = 500
 MAX_BRIEF_BYTES = 24_000
-SCAN_OVERLAP = 1024
+SCAN_OVERLAP = 4096                     # Longest match plus URL_WINDOW, both as UTF-16
 FS_PROBE_BYTES = 0x10000 + 0x1000
 SHA256_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
 LAB_MODULES = ("evidence", "disk_image", "memory", "metadata", "timeline")
@@ -101,10 +103,13 @@ MEMORY_KEYWORDS = {
     "bash_dev_tcp": (re.compile(rb"/dev/tcp/[0-9a-z.-]{1,253}/\d{1,5}"),),
     "netcat_exec": (re.compile(rb"nc(?:at)?(?:\.exe)?\s+[^\x00\r\n]{0,64}?-e\s"),),
 }
+# (signal, leading literal, pattern): a plain search for the literal is much faster when it is absent.
+_KEYWORD_SEARCHES = tuple((name, re.match(rb"[a-z:/-]+", pattern.pattern).group(), pattern)
+                          for name, patterns in MEMORY_KEYWORDS.items() for pattern in patterns)
 _URL = re.compile(rb"https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]{4,500}")
-_URL_UTF16 = re.compile(rb"h\x00t\x00t\x00p\x00(?:s\x00)?:\x00/\x00/\x00(?:[\x21-\x7e]\x00){4,250}")
-# Anchored on the second octet's dot; the first octet is read backwards in Python.
-_IPV4_TAIL = re.compile(rb"\.\d{1,3}\.\d{1,3}\.\d{1,3}(?![0-9.])")
+# Anchored on the second octet's dot; the first octet is read backwards in Python. A sentence may end
+# with an address; "@" marks URL userinfo and ".in-addr" a reversed name, which are not addresses.
+_IPV4_TAIL = re.compile(rb"\.\d{1,3}\.\d{1,3}\.\d{1,3}(?![0-9@]|\.[0-9]|\.(?i:in-addr\.))")
 # Anchored on "@"; the local part is read backwards. ":" and "/" before it mark URL
 # userinfo (user:password@host), which must not be reported as an e-mail address.
 _EMAIL_DOMAIN = re.compile(rb"@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\.[A-Za-z]{2,24}(?![A-Za-z])")
@@ -112,8 +117,37 @@ _DIGITS = frozenset(b"0123456789")
 _WORD = frozenset(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
 _EMAIL_LOCAL = frozenset(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._%+-")
 _EMAIL_BLOCKERS = _EMAIL_LOCAL | frozenset(b":/")
-SCAN_CONTEXT = 80
+URL_WINDOW = 1024                       # Characters searched around a match for the rest of a URL
+SCAN_CONTEXT = 2 * URL_WINDOW + 128     # The same window as UTF-16, plus the scheme
+MAX_NESTED_URLS = 4
 _PRIVATE_KEY = re.compile(rb"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----")
+# UTF-16LE text is found in a copy that maps text bytes to 1, NUL to 0 and the rest to 2.
+_TEXT_CLASSES = bytes(0 if value == 0 else 1 if 9 <= value <= 13 or 32 <= value <= 126 else 2 for value in range(256))
+_UTF16_SEED = b"\x01\x00" * 6           # Shorter runs are mostly binary data
+# Unrolled and possessive: a run can fill the whole buffer and is never matched backwards.
+_UTF16_RUN = re.compile(rb"(?:" + rb"\x01\x00" * 16 + rb")*+(?:\x01\x00)*+")
+# A host name and path only: nothing in it can be userinfo, a query or a fragment.
+_PLAIN_URL = re.compile(rb"https?://(?:[A-Za-z0-9-]{1,63}\.){1,8}[A-Za-z]{2,24}(?:/[A-Za-z0-9._~/!$&'()*+,;=-]{0,200})?")
+# URL text, once a match has been decoded.
+_URL_TEXT = re.compile(r"[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]*")
+_URL_AUTHORITY = re.compile(r"[^/?#]*")
+_URL_HOST_PORT = re.compile(r"(\[[^\]]*\]|[^:]*)(?::(.*))?", re.DOTALL)
+_SCHEME_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-"
+_HOST_NAME = re.compile(r"localhost|\d{1,3}(?:\.\d{1,3}){3}|\[[0-9A-Fa-f:.%]+\]"
+                        r"|(?:[A-Za-z0-9_-]{1,63}\.){1,10}(?:[A-Za-z]{2,24}|xn--[A-Za-z0-9-]{2,59})\.?", re.IGNORECASE | re.ASCII)
+_HOST_WORD = re.compile(r"(?:\[[0-9A-Fa-f:.%]+\]|[A-Za-z0-9._-]+)[^A-Za-z0-9]*")
+# A port, one with punctuation after it, or the placeholder of a format string.
+_PORT = re.compile(r"[0-9]{0,5}|[0-9]{1,5}[^A-Za-z0-9]+(?:https?:)?|%h?[dsu]")
+_BLANK = re.compile(r"[\x00-\x20\x7f]")
+_LINE_END = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
+# What was opened right before a URL closes it. A quote followed by a letter or digit is part of the text.
+_URL_CLOSERS = {'"': re.compile(r'(?<!\\)"(?![A-Za-z0-9])'), "'": re.compile(r"(?<!\\)'(?!['A-Za-z0-9])"),
+                "`": re.compile("`(?![A-Za-z0-9])"), "<": re.compile(">"), ">": re.compile("<")}
+_ESCAPED_QUOTE = re.compile(r'\\"(?![A-Za-z0-9])')
+_SHARED_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+_DOCUMENTATION_NETWORKS = tuple(map(ipaddress.ip_network, ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24")))
+_CREDENTIALS, _POSSIBLE_CREDENTIALS = "[credentials redacted]", "[possible credentials redacted]"
+_PORT_OR_CREDENTIALS = "[port, path or credentials redacted]"
 
 
 # --------------------------------------------------------------------------- helpers
@@ -601,6 +635,8 @@ class _IndicatorSet:
         entry = self.values.get(value)
         if entry is not None:
             entry["count"] += 1
+            if offset < entry["first_offset"]:
+                entry.update(first_offset=offset, **extra)
         elif len(self.values) < MAX_INDICATORS_PER_TYPE:
             self.values[value] = {"value": value, "first_offset": offset, "count": 1, **extra}
         else:
@@ -611,16 +647,200 @@ class _IndicatorSet:
         return {"unique": len(self.values), "omitted_occurrences": self.omitted, "items": items}
 
 
-def _redact_url(raw: str) -> str:
-    """Drop fragments, queries and userinfo, which commonly carry secrets."""
-    base = raw.split("#", 1)[0]
-    if "?" in base:
-        base = base.split("?", 1)[0] + "?[query redacted]"
-    scheme, _, rest = base.partition("://")
-    authority, slash, path = rest.partition("/")
+def _host_port(authority: str) -> tuple[str, str | None]:
+    return _URL_HOST_PORT.fullmatch(authority).groups()
+
+
+def _is_host(authority: str) -> bool:
+    """True for a dotted name, an IP address or localhost; a bare word before ":" can be a user name."""
+    host, port = _host_port(authority)
+    return _HOST_NAME.fullmatch(host) is not None and (port is None or _PORT.fullmatch(port) is not None)
+
+
+def _unbroken(text: str, opening: str) -> str:
+    """URL text up to a blank, a control or the quote that was opened right before the URL."""
+    blank = _BLANK.search(text)
+    text = text[:blank.start()] if blank else text
+    closer = _ESCAPED_QUOTE if opening.endswith('\\"') else _URL_CLOSERS.get(opening[-1:])
+    closed = closer.search(text) if closer else None
+    return text[:closed.start()] if closed else text
+
+
+def _userinfo_was_cut(token: str, after: str) -> bool:
+    """True when the "@" that follows `after` can still end userinfo that a blank or quote cut in `token`."""
+    authority = _URL_AUTHORITY.match(token).group()
+    place = authority.rpartition("@")[2]
+    if _is_host(place):
+        return False
+    port = _host_port(place)[1]
+    if port is not None and not _PORT.fullmatch(port):
+        return True
+    # A bare word can be a host, so only the next word is taken as the rest of the userinfo.
+    return ((place != authority or authority == token) and _BLANK.match(after) is not None
+            and ":" in token + after and not _BLANK.search(after, 1))
+
+
+def _belongs_to_url(before: str) -> bool:
+    """True when the "@" after this text lies in a URL, so what precedes it can be a password or a query."""
+    slashes = max(before.rfind("://"), before.rfind(":\\/\\/"))     # JSON may escape slashes.
+    if slashes < 0:
+        return False
+    text = before[slashes + (3 if before.startswith("://", slashes) else 5):]
+    if _LINE_END.search(text):
+        return False
+    token = _unbroken(text, before[:slashes].rstrip(_SCHEME_CHARS)[-2:])
+    return len(token) == len(text) or _userinfo_was_cut(token, text[len(token):])
+
+
+def _at_host(text: str) -> str:
+    found = re.match(r"(\[[^\]]*\]|[A-Za-z0-9._-]+)(?::\d{1,5})?", text)
+    return "@" + found.group() if found and _HOST_NAME.fullmatch(found.group(1)) else ""
+
+
+def _redact_path(rest: str, token: str, word: str = "") -> str:
+    """Host and path without query and fragment; a URL nested in the path is redacted the same way."""
+    path = re.match(r"[^?#]*", rest).group()
+    nested = path.find("://")
+    if nested >= 0:
+        start = len(path[:nested].rstrip(_SCHEME_CHARS))
+        if path.count("://") > MAX_NESTED_URLS:
+            return path[:start] + "[nested URLs redacted]"
+        return rest[:start] + _redact_userinfo(rest[start:], token[start:], word)
+    colon, at = path.lower().find("%3a"), path.rfind("%40")
+    shown = path[:colon] + _POSSIBLE_CREDENTIALS + path[at + 3:] if 0 <= colon < at else path
+    return shown + ("?[query redacted]" if rest.startswith("?", len(path)) else "")
+
+
+def _redact_userinfo(raw: str, token: str, word: str) -> str:
+    """Redact one URL; `token` is the URL with any text up to the next blank or closing quote, `word` what follows."""
+    scheme, separator, rest = raw.partition("://")
+    token = token.partition("://")[2]
+    shown = scheme + separator
+    authority = _URL_AUTHORITY.match(token).group()
+    at = token.rfind("@")
+    if "@" in word and _userinfo_was_cut(token, word.rpartition("@")[0]):
+        return shown + (_CREDENTIALS if "@" in authority else _POSSIBLE_CREDENTIALS)
     if "@" in authority:
-        authority = "[credentials redacted]@" + authority.rsplit("@", 1)[1]
-    return _clean(f"{scheme}://{authority}{slash}{path}", 300)
+        userinfo, _, place = authority.rpartition("@")
+        if "@" not in rest and ":" not in rest and _is_host(_URL_AUTHORITY.match(rest).group()):
+            return shown + _redact_path(rest, rest)             # The "@" is in text after a complete URL.
+        host, port = _host_port(place)
+        later = at > len(userinfo)
+        if (not _HOST_WORD.fullmatch(host) or port is not None and not _PORT.fullmatch(port)
+                or later and ":" in authority and not _is_host(place)):
+            return shown + _CREDENTIALS + (_at_host(token[at + 1:]) if later else "")     # `place` is still userinfo.
+        if port is not None and later and ":" not in userinfo:
+            return f"{shown}{_CREDENTIALS}@{host}:{_PORT_OR_CREDENTIALS}"
+        place = token[len(userinfo) + 1:]
+        return shown + _CREDENTIALS + "@" + _redact_path(_URL_TEXT.match(place).group(), place, word)
+    host, port = _host_port(authority)
+    if port is not None and at >= 0:
+        # A port with "@" further on reads as host:port/path, but also as user:password with a raw "/", "?" or "#".
+        if _is_host(authority):
+            return f"{shown}{host}:{_PORT_OR_CREDENTIALS}"
+        return shown + _POSSIBLE_CREDENTIALS + _at_host(token[at + 1:])
+    if port is not None and not _PORT.fullmatch(port):
+        return shown + _POSSIBLE_CREDENTIALS
+    path = re.match(r"[^?#]*", rest).group()
+    colon = path.find(":", len(authority))
+    if 0 <= colon < at and not path.startswith("://", colon):
+        return shown + path[:colon + 1] + _POSSIBLE_CREDENTIALS + _at_host(token[at + 1:])
+    return shown + _redact_path(rest, token, word)
+
+
+def _redact_url(raw: str, after: str = "", opening: str = "") -> str:
+    """Drop fragments, queries and userinfo, which commonly carry secrets.
+
+    A raw separator in a password ends the match or the authority too early. The text `after` the match
+    and the characters that precede it (`opening`) show whether an "@" further on belongs to this URL.
+    """
+    start = raw.index("://") + 3
+    text = raw + after
+    token = raw[:start] + _unbroken(text[start:], opening)
+    if len(token) < len(raw):
+        token = raw
+    rest = text[len(token):]
+    shown = _redact_userinfo(raw, token, rest[:1] + _BLANK.split(rest[1:], maxsplit=1)[0])
+    return shown if len(shown) <= 300 and shown.isprintable() else _clean(shown, 300)
+
+
+@lru_cache(maxsize=4096)
+def _ipv4(text: bytes) -> tuple[str, str] | None:
+    """Return a normalized IPv4 address and its scope; None when it is invalid or 0.0.0.0."""
+    try:
+        address = ipaddress.IPv4Address(text.decode("ascii"))
+    except ValueError:
+        return None
+    if address.is_unspecified:
+        return None
+    # is_private also covers most special ranges, so it is tested last.
+    scope = ("loopback" if address.is_loopback else "link-local" if address.is_link_local else
+             "multicast" if address.is_multicast else "reserved" if address.is_reserved else
+             "shared (CGNAT)" if address in _SHARED_NETWORK else
+             "documentation" if any(address in network for network in _DOCUMENTATION_NETWORKS) else
+             "private" if address.is_private else "public")
+    return str(address), scope
+
+
+class _AsciiText:
+    """The bytes of one scan buffer, with offsets in the image and the text around a match."""
+    encoding = "ascii"
+
+    def __init__(self, buffer: bytes, base: int):
+        self.data, self.base = buffer, base
+
+    def offset(self, index: int) -> int:
+        return self.base + index
+
+    def index(self, offset: int) -> int:
+        return offset - self.base
+
+    def before(self, index: int) -> str:
+        return self.data[max(0, index - URL_WINDOW):index].decode("latin-1")
+
+    def after(self, index: int) -> str:
+        return self.data[index:index + URL_WINDOW].decode("latin-1")
+
+
+class _Utf16Text(_AsciiText):
+    """The UTF-16LE text of one scan buffer, one byte per character and one NUL between runs."""
+    encoding = "utf-16le"
+
+    def __init__(self, buffer: bytes, base: int):
+        classes = buffer.translate(_TEXT_CLASSES)
+        parts, self.starts, self.raw_starts = [], [], []
+        length = 0
+        start = classes.find(_UTF16_SEED)
+        while start >= 0:
+            end = _UTF16_RUN.match(classes, start).end()
+            parts.append(buffer[start:end:2])
+            self.starts.append(length)
+            self.raw_starts.append(start)
+            length += len(parts[-1]) + 1
+            start = classes.find(_UTF16_SEED, end)
+        super().__init__(b"\x00".join(parts), base)
+        self.buffer = buffer
+
+    def offset(self, index: int) -> int:
+        run = bisect_right(self.starts, index) - 1
+        return self.base + self.raw_starts[run] + 2 * (index - self.starts[run])
+
+    def index(self, offset: int) -> int:
+        offset -= self.base
+        run = bisect_right(self.raw_starts, offset) - 1
+        if run < 0:
+            return 0
+        following = self.starts[run + 1] if run + 1 < len(self.starts) else len(self.data)
+        return min(self.starts[run] + (offset - self.raw_starts[run] + 1) // 2, following)
+
+    # The buffer itself is decoded, so characters outside ASCII do not end the text around a match.
+    def before(self, index: int) -> str:
+        end = self.offset(index) - self.base
+        return self.buffer[max(end - 2 * URL_WINDOW, end % 2):end].decode("utf-16-le", "replace")
+
+    def after(self, index: int) -> str:
+        start = self.offset(index) - self.base
+        return self.buffer[start:start + 2 * URL_WINDOW].decode("utf-16-le", "replace")
 
 
 def analyze_memory_image(path: str, cancel: threading.Event | None = None) -> dict:
@@ -631,12 +851,12 @@ def analyze_memory_image(path: str, cancel: threading.Event | None = None) -> di
         head = _read_at(stream, 0, 4096, total)
         image = _memory_format(stream, head, total, cancel)
         sets = {name: _IndicatorSet() for name in ("urls", "ipv4", "emails")}
-        keywords: Counter[str] = Counter()
-        keyword_offsets: dict[str, int] = {}
+        keywords: dict[str, dict] = {}
         key_markers: list[int] = []
         scan_limit = min(total, MAX_MEMORY_SCAN_BYTES)
         stream.seek(0)
         position, carry, owned_from = 0, b"", 0
+        searched: dict[tuple[str, re.Pattern], int] = {}
         while position < scan_limit:
             _check_cancel(cancel)
             chunk = stream.read(min(CHUNK_BYTES * 4, scan_limit - position))
@@ -649,52 +869,59 @@ def analyze_memory_image(path: str, cancel: threading.Event | None = None) -> di
             # overlap lets matches that start before owned_to finish inside this buffer,
             # and the extra context lets backward reads see bytes before owned_from.
             owned_to = position if position >= scan_limit else max(owned_from, position - SCAN_OVERLAP)
-            low_start, low_end = owned_from - base, owned_to - base
+            for text in (_AsciiText(buffer, base), _Utf16Text(buffer, base)):
+                data, encoding, high = text.data, text.encoding, text.index(owned_to)
 
-            def anchors(pattern, data=buffer):
-                for match in pattern.finditer(data, low_start):
-                    if match.start() >= low_end:
-                        break
-                    yield match
+                def anchors(pattern, data=data, text=text, high=high):
+                    # A match can end in the next buffer's range; the text inside it is not searched again there.
+                    key = (text.encoding, pattern)
+                    last = None
+                    for match in pattern.finditer(data, text.index(max(owned_from, searched.get(key, 0)))):
+                        if match.start() >= high:
+                            break
+                        last = match
+                        yield match
+                    if last is not None:
+                        searched[key] = text.offset(last.end())
 
-            for match in anchors(_URL):
-                sets["urls"].add(_redact_url(match.group().decode("ascii")), base + match.start(), encoding="ascii")
-            for match in anchors(_URL_UTF16):
-                sets["urls"].add(_redact_url(match.group().decode("utf-16-le")), base + match.start(), encoding="utf-16le")
-            for match in anchors(_IPV4_TAIL):
-                first = match.start()
-                while first > 0 and match.start() - first < 3 and buffer[first - 1] in _DIGITS:
-                    first -= 1
-                if first == match.start() or (first > 0 and (buffer[first - 1] in _DIGITS or buffer[first - 1] == 0x2E)):
-                    continue
-                try:
-                    address = ipaddress.IPv4Address(buffer[first:match.end()].decode("ascii"))
-                except ValueError:
-                    continue
-                if address.is_unspecified:
-                    continue
-                scope = ("loopback" if address.is_loopback else "private" if address.is_private else
-                         "multicast" if address.is_multicast else "reserved" if address.is_reserved else "public")
-                sets["ipv4"].add(str(address), base + first, scope=scope)
-            for match in anchors(_EMAIL_DOMAIN):
-                first = match.start()
-                while first > 0 and match.start() - first < 64 and buffer[first - 1] in _EMAIL_LOCAL:
-                    first -= 1
-                if first == match.start() or (first > 0 and buffer[first - 1] in _EMAIL_BLOCKERS):
-                    continue
-                address = buffer[first:match.end()].decode("ascii").lower()
-                sets["emails"].add(_clean(address, 254), base + first)
-            lowered = buffer.lower()
-            for name, patterns in MEMORY_KEYWORDS.items():
-                for pattern in patterns:
-                    for match in anchors(pattern, lowered):
+                for match in anchors(_URL):
+                    first, url = match.start(), match.group().decode("ascii")
+                    if not _PLAIN_URL.fullmatch(match.group()):
+                        url = _redact_url(url, text.after(match.end()), text.before(first)[-2:])
+                    sets["urls"].add(url, text.offset(first), encoding=encoding)
+                for match in anchors(_IPV4_TAIL):
+                    first = match.start()
+                    while first > 0 and match.start() - first < 3 and data[first - 1] in _DIGITS:
+                        first -= 1
+                    if first == match.start() or (first > 0 and (data[first - 1] in _DIGITS or data[first - 1] == 0x2E)):
+                        continue
+                    address = _ipv4(data[first:match.end()])
+                    if address is not None:
+                        sets["ipv4"].add(address[0], text.offset(first), scope=address[1], encoding=encoding)
+                for match in anchors(_EMAIL_DOMAIN):
+                    first = match.start()
+                    while first > 0 and match.start() - first < 64 and data[first - 1] in _EMAIL_LOCAL:
+                        first -= 1
+                    if first == match.start() or (first > 0 and data[first - 1] in _EMAIL_BLOCKERS):
+                        continue
+                    if _belongs_to_url(text.before(match.start())):
+                        continue
+                    address = data[first:match.end()].decode("ascii").lower()
+                    sets["emails"].add(address if len(address) <= 254 else _clean(address, 254), text.offset(first), encoding=encoding)
+                lowered = data.lower()
+                for name, literal, pattern in _KEYWORD_SEARCHES:
+                    for match in anchors(pattern, lowered) if literal in lowered else ():
                         if match.start() > 0 and lowered[match.start() - 1] in _WORD and name != "bash_dev_tcp":
                             continue
-                        keywords[name] += 1
-                        keyword_offsets[name] = min(keyword_offsets.get(name, base + match.start()), base + match.start())
-            for match in anchors(_PRIVATE_KEY):
-                if len(key_markers) < 50:
-                    key_markers.append(base + match.start())
+                        offset = text.offset(match.start())
+                        signal = keywords.setdefault(name, {"signal": name, "count": 0, "first_offset": offset, "encodings": []})
+                        signal["count"] += 1
+                        signal["first_offset"] = min(signal["first_offset"], offset)
+                        if encoding not in signal["encodings"]:
+                            signal["encodings"].append(encoding)
+                for match in anchors(_PRIVATE_KEY):
+                    if len(key_markers) < 50:
+                        key_markers.append(text.offset(match.start()))
             owned_from = owned_to
             carry = buffer[max(0, owned_to - base - SCAN_CONTEXT):]
         _check_cancel(cancel)
@@ -703,16 +930,18 @@ def analyze_memory_image(path: str, cancel: threading.Event | None = None) -> di
     result.update({
         "operation": "memory_image", "image": image, "bytes_scanned": scan_limit,
         "scan_truncated": total > scan_limit, "indicators": {name: item.export() for name, item in sets.items()},
-        "review_signals": [{"signal": name, "count": keywords[name], "first_offset": keyword_offsets[name]}
-                           for name in sorted(keywords)],
-        "private_key_markers": {"offsets": key_markers,
+        "review_signals": [keywords[name] for name in sorted(keywords)],
+        "private_key_markers": {"offsets": sorted(key_markers),
                                 "note": "Only offsets are recorded; key material is never copied into results."},
         "limitations": [
             "This is a byte-level indicator scan, not structure-aware memory analysis: no processes, "
             "network connections, handles or kernel objects are reconstructed.",
             "Use a dedicated framework such as Volatility 3 on a verified copy for process-level analysis.",
+            "Text is searched as ASCII and as UTF-16LE with ASCII characters; other encodings are not searched.",
             "Indicators are candidates: IPv4 matches include version numbers and stale freed memory.",
-            "URL queries, fragments and embedded credentials are redacted in results.",
+            "URL queries, fragments and embedded credentials are redacted in results. Where a password with a raw "
+            "separator cannot be told from a port or path, that part is redacted as well.",
+            "An address inside a URL, or joined to one without a space or closing quote, is not listed as e-mail.",
             f"Only the first {MAX_MEMORY_SCAN_BYTES:,} bytes are scanned.",
         ],
     })
