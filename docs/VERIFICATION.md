@@ -11,7 +11,18 @@ Executed on 2026-12-23 in an Ubuntu 24.04.5 LTS x86_64 container with Python 3.1
 - The change was reviewed by reviewers who had not written it. Among the problems that they found and that are corrected: an issuer name of several megabytes from crt.sh could take over 2 GB of memory, live TLS failed for an issuer with a bit string in its name, and an organization with quotation marks in its name gave a false change after the upgrade.
 - `--smoke-test` passed all 19 checks from source.
 
-Not verified: answers from the live crt.sh service, Windows, Debian 13, and the packages.
+Not verified: answers from the live crt.sh service.
+
+## 0.3.2 native release workflow
+
+**Run 51357694088** was dispatched on the working branch at `62a39ff`, so its `publish` job was skipped. Every other job succeeded:
+
+- **Windows Server 2025** (Python 3.14.10): 603 tests ran without failures; 9 of them were skipped because they do not apply there. The packaged smoke test passed. The Inno Setup installer was installed, the installed application's `--smoke-test` passed, and the application was uninstalled.
+- **Debian 13** (Python 3.13.5): 603 tests passed, no skips. The packaged and extracted-`.deb` smoke tests passed. The package was installed with `apt-get`, the installed application's `--smoke-test` passed with the xcb platform under Xvfb, and the package was removed.
+
+Before that, ten tests failed on Windows in the pull request's own test run at `12c4282`: the system refused the test DNS server a TCP port that UDP had been given. The test helper now lets UDP and TCP take turns to choose the port.
+
+Publishing: **run 51358994780** was dispatched on `main` at `6cc1f84`, the merge of PR #14, whose tree is identical to `62a39ff`. All four jobs succeeded with the same test counts, and the `publish` job created tag `v0.3.2` on `6cc1f84` and published the release. Its 15 assets were downloaded afterwards: every file listed in `SHA256SUMS` matched, `SOURCE_COMMIT.txt` names `6cc1f841407bd457041398b71b94d36e3f30e191`, and both installation reports show `ok`, `installer_verified`, version 0.3.2 and 19 checks (Windows Server 2025 with the offscreen platform, Debian 13 with xcb). The installer digests are `37010012a71ab1355e7a9d5fe679d276247c1c2471f5a42180a5d597f73024ad` (Windows) and `81353d78dd7740a651e184d10e76429badb7b407ac580eead7c9870feb5d5e23` (Debian).
 
 ## 0.3.1 corrections
 
