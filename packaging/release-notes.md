@@ -7,15 +7,16 @@ Documentation for this release: [README](https://github.com/networkluki/networkl
 ### Corrected: Infrastructure intel
 
 - **One certificate, one entity:** a live TLS handshake and Certificate Transparency now give a certificate the same ID. Before, it became two entities when the issuer's name has a state, city or unit, or a comma, as in `GoDaddy.com, Inc.`. Its relations were split between the two, and **Shared infrastructure** could list it twice.
-- **The issuer's organization** from live TLS is no longer cut at a comma: `GoDaddy.com, Inc.` instead of `GoDaddy.com`.
+- **The issuer's organization** from live TLS is no longer cut at a comma: `GoDaddy.com, Inc.` instead of `GoDaddy.com`. Quotation marks in the name of an organization are read correctly from both sources.
 
 ### Changed behavior
 
-- **Saved graphs are corrected:** the next collection in a project joins certificates that are stored twice there. Snapshots, relations and changes keep their dates and move to the remaining entity, and the cut organization names are replaced. None of this is recorded as a change. The number of joined certificates is in the run's history record, as `certificates_joined` under `graph_update`.
-- **Former IDs:** results, reports and change texts that were saved before still name the former ID. Search for the serial number to find the certificate.
+- **Saved graphs are corrected:** the next collection in a project joins certificates that are stored twice there. Snapshots, relations and changes keep their dates and move to the remaining entity, and organization names that were cut or read wrongly are replaced. None of this is recorded as a change. The number of joined certificates is in the run's history record, as `certificates_joined` under `graph_update`.
+- **Former IDs:** results, reports and change texts that were saved before still name the former ID. Search for the part before the `@`, the serial number without leading zeros, to find the certificate.
 
 ### Known limitations
 
+- A certificate that is already stored twice stays so if its issuer's name is longer than 200 characters.
 - A URL password in a memory image that contains several unescaped separators can still be partly stored.
 
 ### Upgrading

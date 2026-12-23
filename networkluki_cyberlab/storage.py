@@ -604,26 +604,25 @@ class Store:
         connection.execute("INSERT INTO intel_changes(project, detected_at, entity_id, provenance, change) VALUES (?, ?, ?, ?, ?)",
                            (project, now, entity_id, provenance, json.dumps(change, ensure_ascii=False, sort_keys=True)))
 
-    def _join_former_certificates(self, connection, project: str, observed: list[str], now: str, cache: dict) -> int:
+    def _join_former_certificates(self, connection, project: str, observed: list[str]) -> int:
         """Join certificates that live TLS stored under another ID than Certificate Transparency up to 0.3.1.
 
-        Snapshots, relations and changes keep their dates and move to the certificate's one ID. Text that is already
-        written in a change or a result still names the former ID. Returns how many certificates were joined.
+        Snapshots, relations and changes keep their dates and move to the certificate's one ID, and an organization that
+        was read wrongly from the issuer's name is replaced. Text that is already written in a change or a result still
+        names the former ID. Returns how many certificates were joined.
         """
         # An ID that another source used as well is no former ID, but the whole name of an issuer.
         former_ids = {row["value"]: row for row in connection.execute(
             "SELECT id, value, first_seen, last_seen FROM intel_entities e WHERE project = ? AND kind = 'certificate' "
             "AND NOT EXISTS (SELECT 1 FROM intel_snapshots WHERE entity_id = e.id AND provenance <> 'tls')", (project,))}
-        if not former_ids:
-            return 0
         stored = {row["value"]: row["id"] for row in connection.execute(
-            "SELECT id, value FROM intel_entities WHERE project = ? AND kind = 'certificate' ORDER BY id", (project,))}
+            "SELECT id, value FROM intel_entities WHERE project = ? AND kind = 'certificate' ORDER BY id", (project,))} if former_ids else {}
         serials = {value.partition("@")[0] for value in former_ids}
-        joined, cut_ids = 0, set()
+        joined = []
         for value in dict.fromkeys([*stored, *observed]):
             if value.partition("@")[0] not in serials:
                 continue
-            former, cut, organization = _intel.former_certificate(value)
+            former = _intel.former_certificate(value)[0]
             if former == value or former not in former_ids:
                 continue
             old = former_ids.pop(former)
@@ -635,26 +634,43 @@ class Store:
                                    "WHERE id = ?", (old["first_seen"], old["last_seen"], entity_id))
                 for table in ("intel_snapshots", "intel_changes"):
                     connection.execute(f"UPDATE {table} SET entity_id = ? WHERE entity_id = ?", (entity_id, old["id"]))
-            for edge in connection.execute(
-                    "SELECT e.*, o.value AS target FROM intel_edges e JOIN intel_entities o ON o.id = e.target_id "
-                    "WHERE e.project = ? AND (e.source_id = ? OR e.target_id = ?) ORDER BY e.id",
-                    (project, old["id"], old["id"])).fetchall():
-                source_id, target_id = (entity_id if end == old["id"] else end for end in (edge["source_id"], edge["target_id"]))
-                if edge["relation"] == "issued_by" and edge["target"] == cut and organization not in (None, cut):
-                    cut_ids.add(target_id)
-                    target_id = self._intel_entity(connection, project, "organization", organization, now, cache)
-                    connection.execute("UPDATE intel_entities SET first_seen = min(first_seen, ?) WHERE id = ?",
-                                       (edge["first_seen"], target_id))
-                self._move_edge(connection, edge, source_id, target_id)
-            if entity_id != old["id"]:
+                for edge in connection.execute("SELECT * FROM intel_edges WHERE project = ? AND (source_id = ? OR target_id = ?) "
+                                               "ORDER BY id", (project, old["id"], old["id"])).fetchall():
+                    self._move_edge(connection, edge, *(entity_id if end == old["id"] else end
+                                                        for end in (edge["source_id"], edge["target_id"])))
                 connection.execute("DELETE FROM intel_entities WHERE id = ?", (old["id"],))
-            joined += 1
-        for cut_id in cut_ids:  # a cut name is no organization, unless something else refers to it
+            joined.append(value)
+        self._correct_issuers(connection, project, [*joined, *observed])
+        return len(joined)
+
+    def _correct_issuers(self, connection, project: str, certificates: list[str]) -> None:
+        """Replace organizations that 0.3.1 read wrongly from the issuer's name, as part of a name with a comma."""
+        replaced = set()
+        for value in dict.fromkeys(certificates):
+            _, former, organization = _intel.former_certificate(value)
+            for provenance, name in former.items():
+                edge = None if name in (None, organization) else connection.execute(
+                    "SELECT e.* FROM intel_edges e JOIN intel_entities c ON c.id = e.source_id JOIN intel_entities o ON o.id = e.target_id "
+                    "WHERE c.project = ? AND c.kind = 'certificate' AND c.value = ? AND e.project = c.project "
+                    "AND e.relation = 'issued_by' AND e.provenance = ? AND o.value = ?", (project, value, provenance, name)).fetchone()
+                if edge is None:
+                    continue
+                replaced.add(edge["target_id"])
+                if organization is None:  # the whole name is one that is not stored as an organization
+                    connection.execute("DELETE FROM intel_edges WHERE id = ?", (edge["id"],))
+                    continue
+                connection.execute(  # with the dates of the relation: this run has not seen the organization yet
+                    "INSERT INTO intel_entities(project, kind, value, first_seen, last_seen) VALUES (?, 'organization', ?, ?, ?) "
+                    "ON CONFLICT(project, kind, value) DO UPDATE SET first_seen = min(first_seen, excluded.first_seen), "
+                    "last_seen = max(last_seen, excluded.last_seen)", (project, organization, edge["first_seen"], edge["last_seen"]))
+                self._move_edge(connection, edge, edge["source_id"], connection.execute(
+                    "SELECT id FROM intel_entities WHERE project = ? AND kind = 'organization' AND value = ?",
+                    (project, organization)).fetchone()["id"])
+        for entity_id in replaced:  # a wrong name is no organization, unless something else refers to it
             connection.execute(
                 "DELETE FROM intel_entities WHERE id = ? AND NOT EXISTS (SELECT 1 FROM intel_edges WHERE source_id = ? "
                 "OR target_id = ?) AND NOT EXISTS (SELECT 1 FROM intel_snapshots WHERE entity_id = ?) "
-                "AND NOT EXISTS (SELECT 1 FROM intel_changes WHERE entity_id = ?)", (cut_id,) * 5)
-        return joined
+                "AND NOT EXISTS (SELECT 1 FROM intel_changes WHERE entity_id = ?)", (entity_id,) * 5)
 
     @staticmethod
     def _move_edge(connection, edge: sqlite3.Row, source_id: int, target_id: int) -> None:
@@ -706,8 +722,8 @@ class Store:
                 cache: dict = {}
                 seed_id = self._intel_entity(connection, project, seed.get("kind"), seed.get("value"), now, cache)
                 summary["certificates_joined"] = self._join_former_certificates(connection, project, [
-                    item["value"] for item in observations if item.get("kind") == "certificate" and isinstance(item.get("value"), str)],
-                    now, cache)
+                    item["value"] for item in observations if item.get("kind") == "certificate"
+                    and isinstance(item.get("value"), str) and len(item["value"]) <= 512 and item["value"].isprintable()])
                 for observation in observations:
                     provenance = observation.get("provenance")
                     if provenance not in _intel.PROVENANCES or not isinstance(observation.get("payload"), dict) \

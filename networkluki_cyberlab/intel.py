@@ -67,6 +67,7 @@ MAX_RDAP_ASNS = 4
 MAX_RDAP_ENTITIES = 100
 MAX_CERTIFICATES = 200
 MAX_CERT_NAMES = 50
+MAX_DN_LENGTH = 2000  # characters of a distinguished name that are read; real ones have a few hundred
 MAX_RELATED_NAMES = 1000
 MAX_PREFIXES = 500
 MAX_TEXT = 300
@@ -1139,12 +1140,13 @@ def _collect_rdap(state: _Collection, kind: str, value: str, budget: Budget, can
                 state.link(me, "nameserver", ("domain", target), "rdap")
 
 
-# OpenSSL's short names for the attributes that the ssl module names in full; other attributes have only one name.
+# OpenSSL's short names, as crt.sh prints them, where the ssl module gives another, longer name.
 _DN_SHORT_NAMES = {
     "commonName": "CN", "surname": "SN", "countryName": "C", "localityName": "L", "stateOrProvinceName": "ST",
     "streetAddress": "street", "organizationName": "O", "organizationalUnitName": "OU", "givenName": "GN",
     "domainComponent": "DC", "userId": "UID", "jurisdictionLocalityName": "jurisdictionL",
-    "jurisdictionStateOrProvinceName": "jurisdictionST", "jurisdictionCountryName": "jurisdictionC"}
+    "jurisdictionStateOrProvinceName": "jurisdictionST", "jurisdictionCountryName": "jurisdictionC",
+    "rfc822Mailbox": "mail", "uniqueIdentifier": "uid", "countryCode3c": "c3", "countryCode3n": "n3"}
 _DN_ATTRIBUTE = re.compile(r'(?:^|, | \+ )([^=,+"\\]+)=("(?:[^"\\]|\\.)*"|(?:[^"\\,+]|\\.)*?)(?=, | \+ |\Z)', re.DOTALL)
 
 
@@ -1156,7 +1158,7 @@ def _cert_id(serial: str, issuer: str) -> str:
 def _dn_value(value: str) -> str:
     text = re.sub(r'(["\\])', r"\\\1", value)
     text = re.sub(r"[\x00-\x1f\x7f]", lambda match: f"\\{ord(match.group()):02X}", text)
-    return f'"{text}"' if re.search(r"[,+<>;]|^[ #]| $", value) else text
+    return f'"{text}"' if re.search(r"[,+<>;]|\A(?: |#(?!\Z))| \Z", value) else text
 
 
 def _issuer_name(parts) -> str:
@@ -1170,12 +1172,15 @@ def _issuer_name(parts) -> str:
 
 
 def _dn_attributes(name: str) -> list[tuple[str, str]]:
-    """The attributes of a name in the format of _issuer_name; reading ends at the first part that is not in it."""
-    found, position = [], 0
+    """The attributes of a name in the format of _issuer_name, also after _clean, which writes some characters as \\uXXXX.
+
+    Reading ends at the first part that is not in that format, and at a length that no real name has.
+    """
+    found, position, name = [], 0, name[:MAX_DN_LENGTH]
     while (match := _DN_ATTRIBUTE.match(name, position)):
         value = match.group(2)
         found.append((match.group(1), re.sub(
-            r"\\([0-9A-F]{2}|.)", lambda escape: chr(int(escape.group(1), 16)) if len(escape.group(1)) == 2 else escape.group(1),
+            r"\\(?:([0-9A-F]{2})|u([0-9a-f]{4})|(.))", lambda part: part.group(3) or chr(int(part.group(1) or part.group(2), 16)),
             value[1:-1] if value.startswith('"') else value, flags=re.DOTALL)))
         position = match.end()
     return found
@@ -1185,16 +1190,23 @@ def _issuer_org(issuer: str) -> str | None:
     return next((value for key, value in _dn_attributes(issuer) if key == "O"), None)
 
 
-def former_certificate(value: str) -> tuple[str, str | None, str | None]:
-    """The ID that live TLS gave this certificate up to 0.3.1, the organization it named then and the one it names now.
+def former_certificate(value: str) -> tuple[str, dict[str, str | None], str | None]:
+    """What a certificate's ID was with live TLS up to 0.3.1, the organization each source named then, and the one now.
 
-    That ID had only the issuer's C, O and CN, without quotation marks, and the organization ended at the first comma.
+    That ID had only the issuer's C, O and CN, without quotation marks. The organization was read without regard to
+    escaping, and with live TLS it ended at the first comma. An ID that was cut for its length tells none of this.
     """
     serial, _, issuer = value.partition("@")
+    if issuer.endswith(" [truncated]"):
+        return value, {}, None
     name = ", ".join(f"{key}={text}" for key, text in _dn_attributes(issuer) if key in ("C", "O", "CN"))
-    cut = re.search(r"(?:^|,\s*)O=(\"[^\"]+\"|[^,]+)", name)
-    organizations = (_organization(text) for text in (cut and cut.group(1).strip('"'), _issuer_org(issuer)))
-    return _cert_id(serial, name), *(found and found[1] for found in organizations)
+    former = {source: re.search(r"(?:^|,\s*)O=(\"[^\"]+\"|[^,]+)", text) for source, text in (("tls", name), ("ct", issuer))}
+
+    def stored(text: str | None) -> str | None:
+        organization = _organization(text)
+        return organization and organization[1]
+    return (_cert_id(serial, name), {source: stored(match and match.group(1).strip('"')) for source, match in former.items()},
+            stored(_issuer_org(issuer)))
 
 
 def _linked_names(names) -> list[str]:

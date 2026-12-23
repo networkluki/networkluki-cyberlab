@@ -913,8 +913,11 @@ class TlsServerTests(ReliabilityTestCase):
         with self.connected_to(self.serve(close_after_handshake)):
             tls = self.collect(sources=["dns", "tls"])
         self.assertEqual(tls["errors"], [])
-        self.store.ingest_intel("Case", tls)
-        self.run_once(sources=["ct"], routes=routes)
+        # Both sources write the same ID themselves; the graph does not have to join anything.
+        self.assertEqual([tls["tls"][0]["certificate"].partition("@")[2],
+                          *(item["value"].partition("@")[2] for item in tls["observations"] if item["kind"] == "certificate")], [issuer] * 2)
+        updates = [self.store.ingest_intel("Case", tls), self.run_once(sources=["ct"], routes=routes)[1]]
+        self.assertEqual([update["certificates_joined"] for update in updates], [0, 0])
         nodes = self.store.intel_export("Case")["nodes"]
         certificates = [node["value"] for node in nodes if node["kind"] == "certificate"]
         self.assertEqual([value.partition("@")[2] for value in certificates], [issuer])
