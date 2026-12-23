@@ -16,6 +16,15 @@ Executed on 2026-12-22 and 2026-12-23 in an Ubuntu 24.04.5 LTS x86_64 container 
 
 Not verified: native desktop sessions, screen readers, live infrastructure sources, real-zone DNSSEC, real disk and memory captures, and inference with a real model.
 
+## 0.3.1 native release workflow
+
+**Run 51210423304** was dispatched on the working branch at `765b865`, so its `publish` job was skipped. Every other job succeeded:
+
+- **Windows Server 2025** (Python 3.14.10): 584 tests ran without failures; 9 of them were skipped because they do not apply there. The packaged smoke test passed. The Inno Setup installer was installed, the installed application's `--smoke-test` passed, and the application was uninstalled.
+- **Debian 13** (Python 3.13.5): 584 tests passed, no skips. The packaged and extracted-`.deb` smoke tests passed. The package was installed with `apt-get`, the installed application's `--smoke-test` passed with the xcb platform under Xvfb, and the package was removed.
+
+Publishing: **run 51211853214** was dispatched on `main` at `0b3bfde`, the merge of PR #12, whose tree is identical to `765b865`. All four jobs succeeded with the same test counts, and the `publish` job created tag `v0.3.1` on `0b3bfde` and published the release. Its 15 assets were downloaded afterwards: every file listed in `SHA256SUMS` matched, `SOURCE_COMMIT.txt` names `0b3bfde225cffd4a66280354373cab8e3040dd47`, and both installation reports show `ok`, `installer_verified`, version 0.3.1 and 19 checks (Windows Server 2025 with the offscreen platform, Debian 13 with xcb). The installer digests are `ed7cfa132e304226c0cbcc59fdb0a5dc407a3290c1e810d68ed2bab5b74a1b95` (Windows) and `e0a7a324d3dfc0dfede868b5c5d9c9393bf04dcf690b45ae131007d614080bff` (Debian).
+
 ## Interface language and theme (0.3.0)
 
 Executed on 2026-12-11 in an Ubuntu 24.04.5 LTS x86_64 container with Python 3.13.18 and PySide6-Essentials 6.12.0 (Qt offscreen). These are local checks of the source tree, not a release workflow run:
