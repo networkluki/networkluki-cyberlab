@@ -1,10 +1,23 @@
 # Verification
 
+## 0.3.2 correction
+
+Executed on 2026-12-23 in an Ubuntu 24.04.5 LTS x86_64 container with Python 3.13.18 and PySide6-Essentials 6.12.0 (Qt offscreen). These are local checks of the source tree, not a release workflow run:
+
+- `python -m unittest`, one process per module: **603 tests passed**, no skips. They also pass with `os.O_NOATIME` removed; the one test that needs it is then skipped. The new test that collects one certificate from a live TLS server and from a prepared crt.sh answer failed on the 0.3.1 code, which gave it two IDs.
+- **Issuer names:** 4,400 certificates with random issuer names, among them separators, quotation marks, control characters, bit strings and unknown attributes, were printed by OpenSSL 3.0 with the flags in the source of crt.sh's libx509pq. The name that live TLS gives was identical for all of them.
+- **Saved graphs:** 0.3.1 and this version took turns on one database. The certificate that 0.3.1 had stored twice became one, no change was recorded, the results were kept, and SQLite's `integrity_check` and `foreign_key_check` found nothing. Going back to 0.3.1 and forward again works. Randomized sequences of runs by both versions were compared with an independent model of the expected graph.
+- **Time:** joining 100 duplicates in a graph with 2,000 certificates took 0.2 seconds, once.
+- The change was reviewed by reviewers who had not written it. Among the problems that they found and that are corrected: an issuer name of several megabytes from crt.sh could take over 2 GB of memory, live TLS failed for an issuer with a bit string in its name, and an organization with quotation marks in its name gave a false change after the upgrade.
+- `--smoke-test` passed all 19 checks from source.
+
+Not verified: answers from the live crt.sh service, Windows, Debian 13, and the packages.
+
 ## 0.3.1 corrections
 
 Executed on 2026-12-22 and 2026-12-23 in an Ubuntu 24.04.5 LTS x86_64 container with Python 3.13.18 and PySide6-Essentials 6.12.0 (Qt offscreen). These are local checks of the source tree, not a release workflow run:
 
-- A code review of 0.3.0 gave 109 findings. Separate reviewers then tried to refute each one: 106 were confirmed, one could not be shown, and two were duplicates. 105 of the 106 are corrected; the remaining one is listed under known limitations in the release notes.
+- A code review of 0.3.0 gave 109 findings. Separate reviewers then tried to refute each one: 106 were confirmed, one could not be shown, and two were duplicates. 105 of the 106 are corrected in 0.3.1; the remaining one, a certificate that could appear twice in the infrastructure graph, is corrected in 0.3.2.
 - `python -m unittest`, one process per module: **584 tests passed**, no skips (250 in 0.3.0). They also pass with `os.O_NOATIME` removed, which makes evidence reads behave as on Windows and macOS; the one test that needs it is then skipped. Each corrected defect has a test that failed on the earlier code. Tests that only close a gap in coverage were proven by breaking a copy of the code instead.
 - The corrections were reviewed twice by reviewers who had not written them. The first round confirmed 23 further problems and the second 11, among them an answer with 100 unsigned records in front of a signed one, which hid the genuine record while the verdict stayed `secure`. All that concern the code or the guides are corrected. A last check of the whole application, including databases filled by the 0.2.0 and 0.3.0 windows and a dry run of `tools/publish_release.py` against a local stand-in for GitHub, found six smaller problems, among them that a result export could replace another evidence file of the project. They are corrected or, for going back to 0.3.0, described in the release notes.
 - **Python 3.11:** PySide6-Essentials 6.12.0 loses a reference to `None` in every call without a return value, so the interpreter aborts after a few thousand calls (`Fatal Python error: none_dealloc`); a loop around `QLabel.setText` alone shows it. Python 3.12 and later are not affected, and source installs now require 3.12.
