@@ -3,8 +3,10 @@
 Names and IDs are written out as OpenSSL printed them and as 0.3.1 stored them, not computed by the code under test.
 """
 
+from datetime import datetime, timezone
 from pathlib import Path
 import tempfile
+import time
 import tracemalloc
 import unittest
 from unittest import mock
@@ -39,8 +41,8 @@ NAMES = ((
     ((("rfc822Mailbox", "a@b.example"),), (("uniqueIdentifier", "u"),), (("countryCode3c", "USA"),), (("countryCode3n", "840"),)),
     "mail=a@b.example, uid=u, c3=USA, n3=840"), (
     ((("organizationName", "a;b"),), (("organizationalUnitName", "a<b"),), (("commonName", "a>b"),)), 'O="a;b", OU="a<b", CN="a>b"'), (
-    ((("organizationName", "A, B"),), (("x500UniqueIdentifier", b"EXA010101AB1"),), (("x500UniqueIdentifier", None),), (("1.2.3.4.5.6", "x, y"),)),
-    'O="A, B", x500UniqueIdentifier=#030D00455841303130313031414231, x500UniqueIdentifier=#030100, 1.2.3.4.5.6="x, y"'), (
+    ((("organizationName", "A, B"),), (("x500UniqueIdentifier", b"EXA010101AB\xab"),), (("x500UniqueIdentifier", None),), (("1.2.3.4.5.6", "x, y"),)),
+    'O="A, B", x500UniqueIdentifier=#030D004558413031303130314142AB, x500UniqueIdentifier=#030100, 1.2.3.4.5.6="x, y"'), (
     ((("x500UniqueIdentifier", b"a" * 126),), (("x500UniqueIdentifier", b"a" * 127),), (("x500UniqueIdentifier", b"a" * 255),)),
     f"x500UniqueIdentifier=#037F00{'61' * 126}, x500UniqueIdentifier=#03818000{'61' * 127}, x500UniqueIdentifier=#0382010000{'61' * 255}"), (
     ((("domainComponent", "com"),), (("emailAddress", "a@b.example"),), (("streetAddress", "Gatan 1"),),
@@ -123,7 +125,11 @@ class StoredCertificateTests(unittest.TestCase):
         self.store = Store(Path(directory.name))
 
     def ingest(self, *arguments, project="Case", **options):
-        return self.store.ingest_intel(project, run(*arguments, **options))
+        update = self.store.ingest_intel(project, run(*arguments, **options))
+        finished = datetime.now(timezone.utc)
+        while datetime.now(timezone.utc) <= finished:  # the next run has a later time, also if the clock advances in steps
+            time.sleep(0.001)
+        return update
 
     def ingest_as_before(self, *arguments, **options):
         """Store a run as 0.3.1 did, which never joined certificates."""
