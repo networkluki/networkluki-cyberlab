@@ -1752,10 +1752,14 @@ class MainWindow(QMainWindow):
             if project := self._project_name():
                 changes = self.store.intel_changes(project, limit=200)
                 watches = self.store.list_intel_watches(project)
+                # A damaged row fails here, where the page can say so, and not while the window is being built.
+                for records, cells in ((changes, self._change_cells), (watches, self._watch_cells)):
+                    for record in records:
+                        cells(record)
         except Exception as exc:
             LOGGER.exception("Could not read intelligence data")
             problem = Text("Could not read intelligence data: {error}", error=str(exc))
-            changes, graph = [], False
+            changes, watches, graph = [], [], False
         project = self.visible_project
         if not project or self.intel_graph_data.get("project") not in (None, project):
             self.intel_view.clear_graph()
@@ -1967,7 +1971,8 @@ class MainWindow(QMainWindow):
 
     def _project_edited(self) -> None:
         self.refresh_history()
-        if self.project.isEnabled():  # a job that locks the field does not end the editing
+        # A job that locks the field, or a switch to another window and back, does not end the editing.
+        if self.project.isEnabled() and (self.project.hasFocus() or self.focusWidget() is not self.project):
             self._show_project_name()
 
     def _project_changed(self, text: str) -> None:

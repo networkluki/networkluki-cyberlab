@@ -569,7 +569,9 @@ def _read_mbr(stream, head: bytes, total: int, gpt: dict | None, protective: boo
             return None
         found = [p for p in _volumes(partitions)[:MAX_FILESYSTEM_PROBES] if p["start_offset"] and probe(p["start_offset"])]
         recognized = bool(found)
-        if usual is not None and found and not _other_size_holds(stream, usual, reading, found, probe, sector, total):
+        # 512 bytes is by far the most common size, so only 4096 needs more than a recognized filesystem.
+        if (sector == 4096 and usual is not None and found
+                and not _other_size_holds(stream, usual, reading, found, probe, sector, total)):
             offset, recognized = found[0]["start_offset"], False
             unconfirmed = (f"{probe(offset)['filesystem']} at offset {offset} would fit {sector}-byte sectors; not confirmed, "
                            "as it can be left over.")
@@ -932,6 +934,8 @@ def _is_everyday(char: str) -> bool:
 
 def _is_ascii_string(text: bytes) -> bool:
     """True when printable bytes in front of a UTF-16LE run look like an ASCII string, not like Chinese or Japanese text."""
+    if text[0] and len(text) < 4:
+        return False  # neither the end of the string before it nor its length tells it from binary data
     return (_LOWERCASE_STRING.fullmatch(text) is not None
             or not all(map(_is_everyday, text[len(text) % 2:].decode("utf-16-le"))))
 
@@ -1116,7 +1120,8 @@ def analyze_memory_image(path: str, cancel: threading.Event | None = None) -> di
             "network connections, handles or kernel objects are reconstructed.",
             "Use a dedicated framework such as Volatility 3 on a verified copy for process-level analysis.",
             "Text is searched as ASCII and as UTF-16LE with ASCII characters; other encodings are not searched. Where an ASCII "
-            "string ends directly in front of UTF-16LE text, the border is estimated, so the first character of an address can be wrong.",
+            "string or binary data ends directly in front of UTF-16LE text, the border is estimated, so the first character of an "
+            "address can be wrong or the address can be missing.",
             "Indicators are candidates: IPv4 matches include version numbers and stale freed memory.",
             "URL queries, fragments and embedded credentials are redacted in results. Where a password with a raw "
             "separator cannot be told from a port or path, that part is redacted as well, and so is a host that can be a user name.",
@@ -1260,11 +1265,18 @@ def _jpeg_metadata(head: bytes, total: int) -> dict:
     return result
 
 
+def _inflate_start(data: bytes) -> tuple[bytes, bool]:
+    """Decompress up to 64 KiB; the second value is False when the stream ends too early."""
+    stream = zlib.decompressobj()
+    text = stream.decompress(data, 65536)
+    return text, stream.eof or len(text) >= 65536
+
+
 def _png_metadata(stream, total: int, cancel: threading.Event | None = None) -> dict:
     """Read text, EXIF and time chunks; image data is skipped and does not use up the read budget."""
     stream.seek(8)
     text, result, notes = [], {}, []
-    position, read, skipped = 8, 8, Counter()
+    position, read, skipped, cut = 8, 8, Counter(), 0
     for _ in range(MAX_PNG_CHUNKS):
         _check_cancel(cancel)
         header = stream.read(8)
@@ -1303,17 +1315,19 @@ def _png_metadata(stream, total: int, cancel: threading.Event | None = None) -> 
                 skipped["beyond the first 64 text chunks"] += 1
                 continue
             key, body = data.split(b"\x00", 1)
+            whole = True
             try:
                 if kind == b"zTXt":
-                    body = zlib.decompressobj().decompress(body[1:], 65536)
+                    body, whole = _inflate_start(body[1:])
                 elif kind == b"iTXt":
                     compressed, rest = body[0], body[2:]
                     body = rest.split(b"\x00", 2)[-1]
                     if compressed:
-                        body = zlib.decompressobj().decompress(body, 65536)
+                        body, whole = _inflate_start(body)
             except (zlib.error, IndexError):
                 skipped["damaged"] += 1
                 continue
+            cut += not whole
             encoding = "utf-8" if kind == b"iTXt" else "latin-1"
             text.append({"key": _clean(key.decode("latin-1"), 79), "value": _clean(body.decode(encoding, "replace"), 1000)})
         else:
@@ -1322,6 +1336,8 @@ def _png_metadata(stream, total: int, cancel: threading.Event | None = None) -> 
         notes.append(f"Only the first {MAX_PNG_CHUNKS:,} chunks were examined.")
     if skipped:
         notes.append("Metadata chunks not recorded: " + ", ".join(f"{why} ({count})" for why, count in skipped.items()) + ".")
+    if cut:
+        notes.append(f"Compressed text that ends too early, so only its first part is shown: {cut} chunk(s).")
     if text:
         result["text_chunks"] = text
     if notes:
@@ -1454,12 +1470,14 @@ def _pdf_cross_reference(regions: list[bytes], total: int) -> tuple[tuple[int, i
     reference = None
     starts = _PDF_STARTXREF.findall(regions[-1])
     start = int(starts[-1]) if starts else -1
+    seen = set()  # tables do not overlap, so reading each one once bounds the work
     try:
         for _ in range(MAX_PDF_REVISIONS):
             region, index = _pdf_place(regions, total, start)
             table = _PDF_XREF_TABLE.match(region, index)
-            if table is None:
+            if table is None or (place := (region is regions[0], table.start(1))) in seen:
                 break
+            seen.add(place)
             trailer = region[table.end():table.end() + MAX_PDF_TRAILER_BYTES]
             keys, complete = _pdf_dictionary(trailer)
             if not complete:
@@ -1523,6 +1541,9 @@ def _pdf_info(regions: list[bytes], total: int) -> tuple[str | None, dict, str]:
                 "that was not examined, so its values are not given as current.")
         place = hits[-1]
         origin = "No cross-reference table could be read to confirm it; it is the last definition of that object in the file."
+        if b"/ObjStm" in region[place.end():]:
+            origin = ("No cross-reference table could be read to confirm it. It is the last uncompressed definition of that object; "
+                      "compressed object streams that follow it were not decoded and can hold a newer one.")
     else:
         region, index = _pdf_place(regions, total, offset)
         place = header.match(region, re.compile(rb"\s*").match(region, index).end())
@@ -1531,6 +1552,9 @@ def _pdf_info(regions: list[bytes], total: int) -> tuple[str | None, dict, str]:
                               + ("has no such object in use." if offset == _PDF_NOT_IN_USE else
                                  f"places it at byte {offset:,}, where the examined regions do not contain it."))
         origin = "The cross-reference table confirms its place in the file."
+        if header.search(region, place.end()) or region is not regions[-1] and header.search(regions[-1]):
+            origin += (" Another definition of that object follows later in the file and is not in use, as in a file that is cut "
+                       "inside its newest revision; its values are not shown.")
     data = region[place.end():place.end() + MAX_PDF_INFO_BYTES]
     offsets, complete = _pdf_dictionary(data)
     values = {key.lower(): _pdf_string(data, offsets[key]) for key in _PDF_KEYS if key in offsets}

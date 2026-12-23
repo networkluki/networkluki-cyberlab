@@ -701,6 +701,17 @@ class ImageMetadataTests(TemporaryCase):
         for reason in ("larger than 1 MiB (1)", "damaged (1)", "beyond the first 64 text chunks (6)"):
             self.assertIn(reason, embedded["png_note"])
 
+    def test_compressed_png_text_that_ends_too_early_is_marked(self):
+        packed = zlib.compress(bytes(range(65, 91)) * 40)
+        for kind, start in ((b"zTXt", b"Comment\x00\x00"), (b"iTXt", b"Comment\x00\x01\x00\x00\x00")):
+            with self.subTest(kind=kind):
+                whole = self.embedded("whole.png", png(png_chunk(kind, start + packed)))
+                self.assertNotIn("png_note", whole)
+                cut = self.embedded("cut.png", png(png_chunk(kind, start + packed[:-8])))
+                self.assertIn("only its first part is shown: 1 chunk(s)", cut["png_note"])
+                self.assertTrue(whole["text_chunks"][0]["value"].startswith(cut["text_chunks"][0]["value"][:20]))
+        long = self.embedded("long.png", png(png_chunk(b"zTXt", b"Comment\x00\x00" + zlib.compress(b"x" * 200_000))))
+        self.assertNotIn("png_note", long)
 
     def test_a_damaged_or_cut_png_says_that_metadata_can_be_missing(self):
         author = png_chunk(b"tEXt", b"Author\x00Mallory")
@@ -826,6 +837,29 @@ class PdfMetadataTests(TemporaryCase):
             data += table.replace(b"%d", b"%d" % len(data)) + b"\nstartxref\n%d\n%%%%EOF" % len(data)
             with self.subTest(name=name):
                 self.assert_current(self.embedded("damaged.pdf", data), "Draft", "No cross-reference table could be read to confirm it")
+
+    def test_a_table_that_names_itself_is_read_once(self):
+        table = b"xref\n" + b"9 0 " * 5000 + b"\ntrailer << /Info 7 0 R /Prev %d >>\n" % len(self.START)
+        data = self.START + table + b"startxref\n%d\n%%%%EOF" % len(self.START)
+        with mock.patch.object(lab, "_pdf_dictionary", wraps=lab._pdf_dictionary) as read:
+            self.embedded("self.pdf", data)
+        self.assertEqual(read.call_count, 1)
+
+    def test_a_newer_definition_that_is_not_shown_is_mentioned(self):
+        first = pdf_table(self.START + self.OLD, {1: (9, 0, "n")}, "/Info 1 0 R")
+        later = "Another definition of that object follows later in the file and is not in use"
+        for name, filler in (("cut.pdf", b""), ("cut-large.pdf", self.FILLER * 2)):
+            with self.subTest(name=name):
+                data = self.START + self.OLD + filler
+                data = pdf_table(data, {1: (9, 0, "n")}, "/Info 1 0 R") + self.NEW + b"5 0 obj << /Length 9000 >> stream\ncut"
+                self.assert_current(self.embedded(name, data), "Draft", later)
+        self.assertNotIn("Another definition", self.embedded("whole.pdf", first)["pdf_note"])
+        # A later revision can keep the new definition in a compressed object stream, which is not decoded.
+        stream = (self.START + self.OLD + b"7 0 obj << /Type /ObjStm /N 1 /First 4 >> stream\nx\nendstream endobj\n"
+                  b"9 0 obj << /Type /XRef /Info 1 0 R >> stream\nx\nendstream endobj\nstartxref\n9\n%%EOF")
+        note = self.embedded("stream.pdf", stream)["pdf_note"]
+        self.assertIn("compressed object streams that follow it were not decoded and can hold a newer one", note)
+        self.assertNotIn("it is the last definition of that object in the file", note)
 
     def test_info_entries_that_could_not_be_read_are_named(self):
         note = self.embedded("refs.pdf", pdf(b"/Title 5 0 R /Author (A) /Subject <zz>"))["pdf_note"]

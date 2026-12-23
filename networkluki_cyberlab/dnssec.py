@@ -125,24 +125,28 @@ class RR:
     rdata: bytes  # canonical RDATA: names expanded, lower-cased where RFC 4034/6840 require
 
 
-def _canonical_rdata(message: bytes, rtype: int, start: int, size: int) -> bytes:
+def canonical_rdata(message: bytes, rtype: int, start: int, size: int) -> bytes:
+    """Expand and lower-case the names in RDATA. ValueError when a name does not end where the RDATA says it does:
+    such a record would take part of its value from the records that follow it."""
     end = start + size
     if end > len(message):
         raise ValueError("Truncated RDATA")
-    if rtype in (T_NS, T_CNAME, T_PTR, T_DNAME):
-        return name_wire(_read_name(message, start)[0])
-    if rtype == T_MX and size >= 3:
-        return message[start:start + 2] + name_wire(_read_name(message, start + 2)[0])
-    if rtype == T_SRV and size >= 7:
-        return message[start:start + 6] + name_wire(_read_name(message, start + 6)[0])
+    fixed = {T_NS: 0, T_CNAME: 0, T_PTR: 0, T_DNAME: 0, T_MX: 2, T_SRV: 6}.get(rtype)
+    if fixed is not None and (size > fixed or not fixed):
+        name, offset = _read_name(message, start + fixed)
+        if offset != end:
+            raise ValueError("RDATA does not end where its name ends")
+        return message[start:start + fixed] + name_wire(name)
     if rtype == T_SOA:
         mname, offset = _read_name(message, start)
         rname, offset = _read_name(message, offset)
-        if offset + 20 > end:
-            raise ValueError("Truncated SOA")
-        return name_wire(mname) + name_wire(rname) + message[offset:offset + 20]
+        if offset + 20 != end:
+            raise ValueError("SOA RDATA does not end where its values end")
+        return name_wire(mname) + name_wire(rname) + message[offset:end]
     if rtype == T_RRSIG and size >= 19:
         signer, offset = _read_name(message, start + 18)
+        if offset > end:
+            raise ValueError("Truncated RRSIG")
         return message[start:start + 18] + name_wire(signer) + message[offset:end]
     if rtype == T_NSEC:
         # RFC 6840 section 5.1: the Next Domain Name is not down-cased. It is never compressed.
@@ -188,7 +192,7 @@ def parse_message(message: bytes) -> dict:
             rtype, rclass, ttl, size = struct.unpack(">HHIH", message[offset:offset + 10])
             offset += 10
             if rclass == 1:
-                records.append(RR(owner, rtype, ttl, _canonical_rdata(message, rtype, offset, size)))
+                records.append(RR(owner, rtype, ttl, canonical_rdata(message, rtype, offset, size)))
             offset += size
         sections.append(records)
     return {"id": identifier, "rcode": flags & 0xF, "flags": flags, "question": question,

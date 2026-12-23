@@ -296,14 +296,18 @@ def _parse_answers(message: bytes, query_id: int, name: str, rtype: int, tcp: bo
         if offset + size > len(message):
             raise SourceError("Truncated DNS record data.")
         if answer_class == 1 and answer_type in (rtype, TYPE_CODES["CNAME"]):
-            found[owner].setdefault((answer_type, message[offset:offset + size]), (ttl, offset))
+            try:  # records are compared as the validator does, so that both see the same set
+                data = _dnssec.canonical_rdata(message, answer_type, offset, size)
+            except ValueError as exc:
+                raise SourceError(f"{exc}.") from exc
+            found[owner].setdefault((answer_type, data), (ttl, offset, size))
         offset += size
     # Only records that the queried name leads to count toward the limit. Others can be added to a signed answer
     # without breaking it, and must not displace the ones that were asked for.
     answers, owners, complete = [], [_dnssec.name_from_text(name)], not truncated and ancount <= MAX_DNS_RECORDS
     for owner in owners:  # grows with every alias
-        for (answer_type, data), (ttl, start) in found.pop(owner, {}).items():
-            value = _rdata(message, answer_type, start, len(data)) if len(answers) < MAX_DNS_ANSWERS else None
+        for (answer_type, _), (ttl, start, size) in found.pop(owner, {}).items():
+            value = _rdata(message, answer_type, start, size) if len(answers) < MAX_DNS_ANSWERS else None
             if value is None:
                 complete = False
                 continue
@@ -879,10 +883,10 @@ def _follow_answers(answers: list[dict], name: str, rtype: str) -> tuple[list[di
     return aliases, data
 
 
-def _validate_dnssec(domain: str, raw: dict[str, bytes], capped: list[str], options: dict, budget: Budget, cancel) -> dict:
+def _validate_dnssec(domain: str, raw: dict[str, bytes], incomplete: list[str], options: dict, budget: Budget, cancel) -> dict:
     """Validate the chain of trust and the collected responses; never raises for DNS failures.
 
-    No answer in capped is secure: what the collector did not read can be missing from the stored records.
+    No answer in incomplete is secure: what the collector did not read or use is missing from the stored records.
     """
     def query(name: tuple, code: int) -> bytes:
         _check_cancel(cancel)
@@ -896,7 +900,7 @@ def _validate_dnssec(domain: str, raw: dict[str, bytes], capped: list[str], opti
             raise _dnssec.LookupFailed(_clean(f"DNSSEC {rtype} query failed: {exc}")) from exc
 
     return _dnssec.validate_domain(domain, raw, query, TYPE_CODES, options.get("trust_anchors", _dnssec.ROOT_TRUST_ANCHORS),
-                                   checkpoint=lambda: _check_cancel(cancel), incomplete=capped)
+                                   checkpoint=lambda: _check_cancel(cancel), incomplete=incomplete)
 
 
 def _require_answer(response: dict) -> None:
@@ -976,7 +980,7 @@ def _collect_dns_domain(state: _Collection, domain: str, options: dict, budget: 
     if (truncated := sorted(set(capped) | {label for label in records if len(stored[label]) < len(records[label])})):
         payload["truncated"] = truncated
     if validate:
-        validation = payload["dnssec"] = _validate_dnssec(domain, raw, capped, options, budget, cancel)
+        validation = payload["dnssec"] = _validate_dnssec(domain, raw, capped + unanswered, options, budget, cancel)
         if validation["status"] == "bogus":
             state.fail("dnssec", domain, SourceError(f"DNSSEC validation failed: {validation['reason']}"))
     state.observe("domain", domain, "dns", payload, covered=False)

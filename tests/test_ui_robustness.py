@@ -23,7 +23,7 @@ if QT_AVAILABLE:
     from PySide6.QtCore import QCoreApplication, QEvent, Qt
     from PySide6.QtGui import QColor, QHelpEvent, QImage, QTextDocumentFragment
     from PySide6.QtTest import QTest
-    from PySide6.QtWidgets import QApplication, QLabel, QTableWidget, QToolTip
+    from PySide6.QtWidgets import QApplication, QLabel, QTableWidget, QToolTip, QWidget
     from networkluki_cyberlab import i18n, intel, storage, ui
     from networkluki_cyberlab.storage import Store
 
@@ -229,6 +229,27 @@ class StoredDataTests(WindowTests):
                 self.assertTrue(window.custody_status.isVisible())
                 self.assertTrue(window.custody_status.text().startswith("Chain INVALID · "), window.custody_status.text())
 
+    def test_damaged_intelligence_rows_do_not_stop_the_start(self):
+        self.store.add_result(PROJECT, "web", {"status": 200})
+        self.store.ingest_intel(PROJECT, collection("example.com"))
+        self.store.ingest_intel(PROJECT, collection("example.com", "192.0.2.20"))
+        self.store.add_intel_watch(PROJECT, "example.com", 1440, ["dns"], "9.9.9.9")
+        self.assertTrue(self.store.intel_changes(PROJECT))
+        for table, column in (("intel_changes", "change"), ("intel_watchlist", "options")):
+            with contextlib.closing(sqlite3.connect(self.store.path)) as connection:
+                saved = connection.execute(f"SELECT id, {column} FROM {table}").fetchall()
+            for value in ("7", "null", "[]", '{"type": 5}', "{"):
+                with self.subTest(table=table, value=value):
+                    self.execute(f"UPDATE {table} SET {column} = ?", value)
+                    window = self.open_window()
+                    self.assertEqual(window.history.rowCount(), 1)
+                    self.assertIn("Could not read intelligence data", window.intel_pivots.toPlainText())
+            for number, value in saved:
+                self.execute(f"UPDATE {table} SET {column} = ? WHERE id = ?", value, number)
+        window = self.open_window()
+        self.assertGreater(window.intel_changes_table.rowCount(), 0)
+        self.assertEqual(window.intel_watch_table.rowCount(), 1)
+
     def test_undecodable_file_names_are_shown_as_they_are_saved(self):
         self.run_job("project", {"root": "r\udce4kning"})
         shown = json.loads(self.window.result_views["project"].toPlainText())
@@ -329,6 +350,24 @@ class ProjectNameTests(WindowTests):
                 self.run_job("web", {"status": 200})
                 self.assertEqual((field.text(), history.rowCount()), (name, 2))
         self.assertEqual(self.projects(), {self.OLD, self.PERSIAN, "Case 1"})
+
+    def test_switching_to_another_window_does_not_end_the_editing(self):
+        self.store_as_before(self.OLD)
+        field, other = self.window.project, QWidget()
+        self.addCleanup(other.deleteLater)
+        field.setFocus()
+        self.window.activateWindow()
+        self.wait_until(field.hasFocus, "The field did not get the keyboard focus")
+        field.clear()
+        self.type_text(self.OLD[:-1])
+        other.show()
+        other.activateWindow()
+        self.wait_until(lambda: not field.hasFocus(), "The other window did not get the focus")
+        self.window.activateWindow()
+        self.wait_until(field.hasFocus, "The field did not get the focus back")
+        self.type_text(self.OLD[-1])
+        self.assertEqual((field.text(), self.shown_projects()), (self.OLD, {self.OLD}))
+        other.close()
 
     def test_every_page_uses_the_stored_name_while_the_header_shows_the_typed_one(self):
         self.use_every_page("Case\u00a01", "Case 1")

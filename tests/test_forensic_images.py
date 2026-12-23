@@ -376,6 +376,23 @@ class DiskLayoutTests(TemporaryImage):
                 self.assertIn("at offset 262144 would fit 4096-byte sectors; not confirmed", result["mbr"]["problems"][0])
                 self.assertIn(result["mbr"]["problems"][0], self.report(result))
 
+    def test_leftover_gpt_with_4096_byte_sectors_does_not_change_the_mbr(self):
+        # A disk from an enclosure that emulates 4096-byte sectors, partitioned again with 512-byte sectors.
+        for name, block in (("LUKS", b"LUKS\xba\xbe\0\2"), ("small ext4", self.sized("ext4", 1024, 256))):
+            with self.subTest(name=name):
+                image, old = blank(), blank()
+                gpt(old, ((256, 511),))
+                put(image, 4096, old[SECTOR:2 * SECTOR])
+                put(image, 2 * 4096, old[2 * SECTOR:34 * SECTOR])
+                table(image, (0x00, 0x83, 2048, 6144))
+                put(image, 2048 * SECTOR, block)
+                result = self.analyze(image)
+                self.assertEqual(result["gpt"]["sector_bytes"], 4096)
+                self.assertEqual((result["partition_scheme"], result["sector_bytes"]), ("MBR", 512))
+                self.assertEqual([(p["start_offset"], p["size_bytes"], p["beyond_image_end"]) for p in result["partitions"]],
+                                 [(2048 * SECTOR, 6144 * SECTOR, False)])
+                self.assertNotEqual(self.found(result)["partition 1"], "not recognized")
+
     def test_filesystem_headers_confirm_4096_byte_sectors(self):
         for name in ("NTFS", "FAT32", "exFAT", "ext4", "XFS", "Btrfs", "HFS+", "APFS container", "Linux swap", "LVM2 physical volume",
                      "BitLocker encrypted volume"):
@@ -562,6 +579,14 @@ class MemoryScanTests(TemporaryImage):
         with mock.patch.object(lab, "CHUNK_BYTES", 311):
             self.assertEqual(self.summary(self.scan(data)), whole)
         self.assertIn("directly in front of UTF-16LE text", " ".join(self.scan(data)["limitations"]))
+
+    def test_a_few_printable_bytes_of_binary_data_are_no_ascii_string(self):
+        for before in (b"\x03\x02Ob", b"\x07\x01Us3", b"\xff\xfe7z", b"\x80\x90q8Z"):
+            for text, name in (("192.168.4.20", "ipv4"), ("8.8.8.8", "ipv4"), ("bob@corp.example", "emails")):
+                with self.subTest(before=before, text=text):
+                    found = self.summary(self.scan(b"\0\0" + before + text.encode("utf-16-le") + b"\0\0"))
+                    self.assertEqual({value for value, _, _ in found[name]}, {text})
+        self.assertIn("binary data", " ".join(self.scan(b"x")["limitations"]))
 
     def test_keyword_after_an_unclear_character_is_reported(self):
         # Two letters are too few to tell an ASCII string from an ideograph, so both readings count.

@@ -444,6 +444,50 @@ class IncompleteAnswerTests(unittest.TestCase):
                     self.assertEqual(payload, genuine[1])
                     self.assertEqual((result["edges"], result["errors"]), (genuine[0]["edges"], genuine[0]["errors"]))
 
+    def test_names_that_end_outside_their_record_hide_nothing(self):
+        """With RDLENGTH 0 the name is read from the next record, so every name server has the same empty RDATA."""
+        owner, question = dnssec.name_wire(name_of("corp.test")), message("corp.test|NS")
+        servers = [dnssec.RR(name_of("corp.test"), CODES["NS"], 300, dnssec.name_wire(name_of(f"ns{index}.corp.test"))) for index in (1, 2)]
+        sign = signature("corp.test", "NS", "corp.test", key_of("corp.test"))
+        genuine = message("corp.test|NS", [*servers, sign])
+        moved = question[:6] + struct.pack(">HHH", 5, 0, 0) + question[12:] + b"".join(
+            owner + struct.pack(">HHIH", rr.rtype, 1, rr.ttl, 0) + rr.rdata + struct.pack(">HHIH", 99, 1, 0, 0) for rr in servers
+        ) + message("corp.test|NS", [sign])[len(question):]
+        with accept_good():
+            result, payload = collect("corp.test", {"corp.test|NS": genuine})
+            self.assertEqual((payload["records"]["NS"], payload["dnssec"]["rrsets"]["NS"]["status"]),
+                             (["ns1.corp.test", "ns2.corp.test"], "secure"))
+            result, payload = collect("corp.test", {"corp.test|NS": moved})
+        self.assertNotIn("NS", payload["records"])
+        self.assertEqual(payload["unanswered"], ["NS"])
+        self.assertIn("RDATA does not end where its name ends.", [error["error"] for error in result["errors"]])
+        self.assertNotIn("NS", payload["dnssec"]["rrsets"])
+        self.assertNotIn("nameserver", [relation for item in result["coverage"] for relation in item.get("relations") or ()])
+
+    def test_both_parsers_refuse_names_that_do_not_fit_their_record(self):
+        name, preference = dnssec.name_wire(name_of("a.test")), b"\0\x0a"
+        numbers = struct.pack(">IIIII", 1, 2, 3, 4, 5)
+        for label, data in (("NS", name), ("CNAME", name), ("MX", preference + name), ("SOA", name + name + numbers)):
+            question = message(f"corp.test|{label}")
+            for size in (len(data), len(data) - 1, len(data) + 1, 3):
+                raw = (question[:6] + struct.pack(">HHH", 1, 0, 0) + question[12:] + dnssec.name_wire(name_of("corp.test"))
+                       + struct.pack(">HHIH", CODES[label], 1, 300, size) + data + bytes(20))
+                with self.subTest(label, size=size, right=len(data)):
+                    if size == len(data):
+                        self.assertEqual(len(intel._parse_response(raw, 1, "corp.test", CODES[label])["answers"]), 1)
+                        self.assertEqual(dnssec.parse_message(raw)["answer"][0].rdata, data)
+                        continue
+                    with self.assertRaises(intel.SourceError):
+                        intel._parse_response(raw, 1, "corp.test", CODES[label])
+                    with self.assertRaises(ValueError):
+                        dnssec.parse_message(raw)
+
+    def test_answer_with_an_error_code_is_never_secure(self):
+        key = "_dmarc.corp.test|TXT"
+        result, payload = collect("corp.test", changed(key, answer_of(key), authority_of(key), 2))
+        self.assertEqual((payload["unanswered"], "DMARC" in payload["records"]), (["DMARC"], False))
+        self.assertEqual((payload["dnssec"]["status"], payload["dnssec"]["rrsets"]["DMARC"]["status"]), ("indeterminate",) * 2)
+
     def test_repeated_genuine_records_hide_nothing(self):
         for domain in ("corp.test", "www.corp.test", "deep.corp.test"):
             with self.subTest(domain):
