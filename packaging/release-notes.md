@@ -11,12 +11,12 @@ Documentation for this release: [README](https://github.com/networkluki/networkl
 
 ### Changed behavior
 
-- **Saved graphs are corrected:** the next collection in a project joins certificates that are stored twice there. Snapshots, relations and changes keep their dates and move to the remaining entity, and organization names that were cut or read wrongly are replaced. None of this is recorded as a change. The number of joined certificates is in the run's history record, as `certificates_joined` under `graph_update`.
+- **Saved graphs are corrected:** the next collection in a project joins certificates that are stored twice there. Snapshots, relations and changes keep their dates and move to the remaining entity. A certificate that is stored once under its former ID gets the new one when it is collected again, and an organization name that was cut or read wrongly is replaced when its certificate is joined or collected again. None of this is recorded as a change. The number of joined certificates is in the run's history record, as `certificates_joined` under `graph_update`.
 - **Former IDs:** results, reports and change texts that were saved before still name the former ID. Search for the part before the `@`, the serial number without leading zeros, to find the certificate.
 
 ### Known limitations
 
-- A certificate that is already stored twice stays so if its issuer's name is longer than 200 characters.
+- If an issuer's name is longer than 200 characters, certificates that earlier versions stored from live TLS are not matched: they stay, or become, two entities. Other certificates are not affected.
 - A URL password in a memory image that contains several unescaped separators can still be partly stored.
 
 ### Upgrading

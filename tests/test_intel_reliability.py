@@ -905,8 +905,7 @@ class TlsServerTests(ReliabilityTestCase):
                                     check=True, capture_output=True, text=True, timeout=60)
             return result.stdout.strip().partition("=")[2]
         # The print flags of crt.sh's libx509pq: RFC 2253 escaping with quotation marks, short names, not reversed.
-        issuer = printed("-issuer", "-nameopt",
-                         "esc_2253,esc_ctrl,utf8,dump_unknown,dump_der,use_quote,sep_comma_plus_space,sname")
+        issuer = printed("-issuer", "-nameopt", "esc_2253,esc_ctrl,utf8,dump_nostr,dump_der,use_quote,sep_comma_plus_space,sname")
         self.assertEqual(issuer, 'C=US, ST=Arizona, O="Test CA, Inc.", CN=example.com')
         rows = [{**CRTSH[0], "issuer_name": issuer, "serial_number": "00" + printed("-serial").lower()}]
         routes = {**standard_routes(), ("crt.sh", "/?q=example.com"): (200, {}, rows)}

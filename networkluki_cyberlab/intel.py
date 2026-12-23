@@ -1155,7 +1155,10 @@ def _cert_id(serial: str, issuer: str) -> str:
     return f"{serial.lower().lstrip('0') or '0'}@{_clean(issuer, 200)}"
 
 
-def _dn_value(value: str) -> str:
+def _dn_value(value: str | bytes | None) -> str:
+    if not isinstance(value, str):  # a bit string, for which the ssl module gives bytes, or None if it is empty
+        value = value or b""
+        return f"#03{len(value) + 1:02X}00{value.hex().upper()}"
     text = re.sub(r'(["\\])', r"\\\1", value)
     text = re.sub(r"[\x00-\x1f\x7f]", lambda match: f"\\{ord(match.group()):02X}", text)
     return f'"{text}"' if re.search(r"[,+<>;]|\A(?: |#(?!\Z))| \Z", value) else text
@@ -1165,7 +1168,7 @@ def _issuer_name(parts) -> str:
     """The issuer of an ssl certificate as crt.sh writes it, so that both sources give a certificate the same ID.
 
     crt.sh prints every attribute with OpenSSL's short names and RFC 2253 escaping, but puts a value with a separator
-    in quotation marks and does not reverse the order.
+    in quotation marks and does not reverse the order. A bit string is printed as DER.
     """
     return ", ".join(" + ".join(f"{_DN_SHORT_NAMES.get(key, key)}={_dn_value(value)}" for key, value in rdn)
                      for rdn in parts or ())

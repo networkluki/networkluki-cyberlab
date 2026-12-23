@@ -674,14 +674,18 @@ class Store:
 
     @staticmethod
     def _move_edge(connection, edge: sqlite3.Row, source_id: int, target_id: int) -> None:
-        """Give a relation other ends; if that relation is stored already, the later observation decides if it ended."""
+        """Give a relation other ends; if that relation is stored already, the later observation decides if it ended.
+
+        A run of 0.3.1 that read an organization wrongly ended the right relation while it saw the wrong one, so at the
+        same time the relation that was seen decides.
+        """
         same = connection.execute(
             "SELECT id, first_seen, last_seen, ended_at FROM intel_edges WHERE project = ? AND source_id = ? AND target_id = ? "
             "AND relation = ? AND provenance = ?", (edge["project"], source_id, target_id, edge["relation"], edge["provenance"])).fetchone()
         if same is None:
             connection.execute("UPDATE intel_edges SET source_id = ?, target_id = ? WHERE id = ?", (source_id, target_id, edge["id"]))
         elif same["id"] != edge["id"]:
-            latest = max(same, edge, key=lambda item: item["ended_at"] or item["last_seen"])
+            latest = max(same, edge, key=lambda item: (item["ended_at"] or item["last_seen"], item["ended_at"] is None))
             connection.execute("UPDATE intel_edges SET first_seen = ?, last_seen = ?, ended_at = ? WHERE id = ?",
                                (min(same["first_seen"], edge["first_seen"]), max(same["last_seen"], edge["last_seen"]),
                                 latest["ended_at"], same["id"]))

@@ -18,7 +18,7 @@ SHORT = "C=US, O=GoDaddy.com, Inc., CN=Test CA - G2"
 CERTIFICATE, FORMER = f"faa3b@{WHOLE}", f"faa3b@{SHORT}"
 ISSUER, CUT = "GoDaddy.com, Inc.", "GoDaddy.com"
 
-# (parts from ssl.SSLSocket.getpeercert, the same name from "openssl x509 -issuer" with crt.sh's print flags)
+# (parts from ssl.SSLSocket.getpeercert, the same name from X509_NAME_print_ex with the flags of crt.sh's libx509pq)
 NAMES = ((
     ((("countryName", "US"),), (("stateOrProvinceName", "Arizona"),), (("localityName", "Scottsdale"),),
      (("organizationName", "GoDaddy.com, Inc."),), (("organizationalUnitName", "http://certs.example/"),), (("commonName", "Test CA - G2"),)),
@@ -38,6 +38,9 @@ NAMES = ((
     ((("organizationName", "CA \n"),), (("organizationalUnitName", " "),), (("commonName", "a\x7f"),)), 'O=CA \\0A, OU=" ", CN=a\\7F'), (
     ((("rfc822Mailbox", "a@b.example"),), (("uniqueIdentifier", "u"),), (("countryCode3c", "USA"),), (("countryCode3n", "840"),)),
     "mail=a@b.example, uid=u, c3=USA, n3=840"), (
+    ((("organizationName", "a;b"),), (("organizationalUnitName", "a<b"),), (("commonName", "a>b"),)), 'O="a;b", OU="a<b", CN="a>b"'), (
+    ((("organizationName", "A, B"),), (("x500UniqueIdentifier", b"EXA010101AB1"),), (("x500UniqueIdentifier", None),), (("1.2.3.4.5.6", "x, y"),)),
+    'O="A, B", x500UniqueIdentifier=#030D00455841303130313031414231, x500UniqueIdentifier=#030100, 1.2.3.4.5.6="x, y"'), (
     ((("domainComponent", "com"),), (("emailAddress", "a@b.example"),), (("streetAddress", "Gatan 1"),),
      (("organizationIdentifier", "VATES-1"),), (("givenName", "g"),), (("surname", "s"),), (("userId", "u"),),
      (("jurisdictionCountryName", "US"),), (("jurisdictionStateOrProvinceName", "DE"),), (("jurisdictionLocalityName", "W"),)),
@@ -56,7 +59,8 @@ class IssuerNameTests(unittest.TestCase):
 
     def test_only_an_attribute_is_the_organization(self):
         for name, expected in (('CN="x, O=wrong", O=Right', "Right"), ('CN="a \\", O=wrong", O="R, i"', "R, i"),
-                               ("CN=O=x", None), ('C=US, O="cut off [truncated]', None), ("", None)):
+                               ("CN=O=x", None), ('C=US, O="cut off [truncated]', None), ("", None), ("O=First, O=Second", "First"),
+                               (f"L={'x' * 1500}, O=After a long one", "After a long one")):
             with self.subTest(name):
                 self.assertEqual(intel._issuer_org(name), expected)
 
@@ -73,6 +77,9 @@ class IssuerNameTests(unittest.TestCase):
                 ("O=Multi + OU=Unit, CN=x", "O=Multi, CN=x", "Multi", "Multi + OU=Unit", "Multi")):
             with self.subTest(name):
                 self.assertEqual(intel.former_certificate(f"3ab@{name}"), (f"3ab@{former}", {"tls": tls, "ct": ct}, now))
+        # A longer name is cut, as 0.3.1 cut the IDs from crt.sh, which stay as they are; then nothing former can be told.
+        for length, expected in ((200, "O=" + "x" * 198), (201, "O=" + "x" * 198 + " [truncated]")):
+            self.assertEqual(intel._cert_id("0" + SERIAL, "O=" + "x" * (length - 2)), f"faa3b@{expected}")
         cut = '3ab@C=US, ST=x, O="A, B", CN=c [truncated]'
         self.assertEqual(intel.former_certificate(cut), (cut, {}, None))
 
@@ -176,6 +183,44 @@ class StoredCertificateTests(unittest.TestCase):
                                            "organization": [ISSUER, "Other"]})
         for value, dates in expected.items():  # joining is no observation
             self.assertEqual({key: self.detail(value)[key] for key in dates}, dates)
+        summary = intel.run_summary({"module": "intel"}, update)
+        self.assertEqual(summary["graph_update"]["certificates_joined"], 2)  # where the guide says it is
+
+    def test_an_organization_keeps_the_later_of_two_dates(self):
+        self.store_duplicate()  # crt.sh last
+        last = self.detail(ISSUER)["last_seen"]
+        self.ingest("ct", "1@C=US, O=Other, CN=Other", "Other")
+        self.assertEqual(self.detail(ISSUER)["last_seen"], last)
+
+    def test_a_pair_in_which_both_sources_read_the_organization_wrongly(self):
+        name = 'emailAddress=ca@example.com, O=OOO \\"Foo\\", CN=x'
+        for project in ("Case", "Second"):
+            self.ingest_as_before("tls", '3ab@O=OOO "Foo", CN=x', 'OOO "Foo', project=project)
+            self.ingest_as_before("ct", f"3ab@{name}", 'OOO \\"Foo\\', project=project)
+        before = self.store.intel_export("Second")
+        update = self.ingest("ct", "1@C=US, O=Other, CN=Other", "Other")
+        self.assertEqual((update["certificates_joined"], update["changes"]), (1, 0))
+        self.assertEqual(self.graph()[0], {"certificate": ["1@C=US, O=Other, CN=Other", f"3ab@{name}"], "organization": ['OOO "Foo"', "Other"]})
+        self.assertEqual(self.store.intel_export("Second"), before)
+
+    def test_an_older_version_in_between_leaves_no_change(self):
+        certificate, wrong, right = '3ab@O=OOO \\"Foo\\", CN=x', 'OOO \\"Foo\\', 'OOO "Foo"'
+        self.ingest("ct", certificate, right)
+        self.ingest_as_before("ct", certificate, wrong)  # ends the right relation and adds the wrong one at the same time
+        self.assertEqual(self.ingest("ct", certificate, right)["changes"], 0)
+        entities, relations = self.graph()
+        self.assertEqual(entities["organization"], [right])
+        self.assertIsNone(relations[(certificate, "issued_by", right, "ct")][2])
+
+    def test_a_value_that_cannot_be_an_id_is_skipped(self):
+        self.ingest_as_before("tls", FORMER, CUT)
+        for value in (None, 7, CERTIFICATE + "\n", CERTIFICATE + "x" * 512):
+            collection = run("ct", CERTIFICATE, ISSUER)
+            collection["observations"][0]["value"] = value
+            collection["edges"], collection["coverage"] = [], []
+            update = self.store.ingest_intel("Case", collection)
+            self.assertEqual((update["certificates_joined"], update["skipped_total"]), (0, 1))
+        self.assertEqual(self.graph()[0]["certificate"], [FORMER])
 
     def test_a_certificate_without_a_twin_gets_its_whole_name(self):
         for source in ("tls", "ct"):
