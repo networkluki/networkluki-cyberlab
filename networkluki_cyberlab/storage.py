@@ -1096,9 +1096,9 @@ class Store:
             raise ValueError(f"Export exceeds the {max_bytes // (1024 * 1024)} MiB limit")
         self._atomic_write(path, encoded)
 
-    def export_result(self, record: dict, path: Path) -> None:
-        """Atomically replace a user-selected export; GUI confirms overwrites."""
-        path = self._export_destination(path, [record.get("result", {}).get("source_path")])
+    def export_result(self, record: dict, path: Path, protected_sources: Iterable[object] = ()) -> None:
+        """Atomically write a result; GUI confirms overwrites, except of its own or another protected source file."""
+        path = self._export_destination(path, [record.get("result", {}).get("source_path"), *protected_sources])
         report = {
             "schema_version": 1,
             "application": "NetworkLuki CyberLab",

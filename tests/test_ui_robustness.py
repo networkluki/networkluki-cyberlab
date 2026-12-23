@@ -367,6 +367,19 @@ class ProjectNameTests(WindowTests):
         self.wait_until(field.hasFocus, "The field did not get the focus back")
         self.type_text(self.OLD[-1])
         self.assertEqual((field.text(), self.shown_projects()), (self.OLD, {self.OLD}))
+        # A switch that uses up the only signal for the end of the editing does not keep a typed variant in the header.
+        field.setText("New\u00a0case")
+        field.setModified(True)
+        QTest.keyClick(field, Qt.Key.Key_End)
+        field.insert("s")
+        other.activateWindow()
+        self.wait_until(lambda: not field.hasFocus(), "The other window did not get the focus")
+        self.window.activateWindow()
+        self.wait_until(field.hasFocus, "The field did not get the focus back")
+        self.assertEqual(field.text(), "New\u00a0cases")
+        QTest.keyClick(field, Qt.Key.Key_Tab)
+        self.wait_until(lambda: not field.hasFocus(), "Tab did not leave the field")
+        self.assertEqual(field.text(), "New cases")
         other.close()
 
     def test_every_page_uses_the_stored_name_while_the_header_shows_the_typed_one(self):

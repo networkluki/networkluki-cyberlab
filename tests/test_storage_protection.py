@@ -399,6 +399,25 @@ class EvidenceExportUiTests(StoreTestCase):
         self.assertEqual(self.export(self.window.generate_case_report, self.root / "report.md"), [])
         self.assertIn("# Case report", (self.root / "report.md").read_text(encoding="utf-8"))
 
+    def test_result_export_cannot_replace_other_evidence_of_the_case(self):
+        other = self.root / "other.bin"
+        other.write_bytes(b"other evidence")
+        self.store.add_result("Local lab", "evidence", forensic_lab.acquire_evidence(str(other)))
+        record = next(item for item in self.store.list_results("Local lab") if item["result"]["source_path"] == str(other))
+        for destination in (self.evidence, other):
+            with self.subTest(destination=destination.name):
+                before = destination.read_bytes()
+                self.assertEqual(self.export(lambda: self.window.export_record(record), destination),
+                                 [("Export failed", "An export cannot overwrite the analyzed source file")])
+                self.assertEqual(destination.read_bytes(), before)
+        self.assertEqual(self.export(lambda: self.window.export_record(record), self.root / "result.json"), [])
+        with patch.object(self.store, "source_paths", side_effect=sqlite3.OperationalError("database is locked")):
+            self.assertEqual(self.export(lambda: self.window.export_record(record), self.evidence),
+                             [("Export failed", "database is locked")])
+            unsaved = {key: value for key, value in record.items() if key != "id"}
+            self.assertEqual(self.export(lambda: self.window.export_record(unsaved), self.root / "unsaved.json"), [])
+        self.assertTrue((self.root / "unsaved.json").is_file())
+
     def test_graph_export_cannot_replace_evidence_of_the_case(self):
         evidence = self.root / "graph.json"
         evidence.write_bytes(b"original evidence")

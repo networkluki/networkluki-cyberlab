@@ -595,6 +595,7 @@ class MainWindow(QMainWindow):
         self.project.setMaximumWidth(240)
         self.project.setAccessibleName("Project name")
         self.project.editingFinished.connect(self._project_edited)
+        QApplication.instance().focusChanged.connect(self._focus_moved)
         header_layout.addWidget(self.project, 1)
         header_layout.addStretch()
         self.status = StatusLabel("Ready")
@@ -1975,6 +1976,11 @@ class MainWindow(QMainWindow):
         if self.project.isEnabled() and (self.project.hasFocus() or self.focusWidget() is not self.project):
             self._show_project_name()
 
+    def _focus_moved(self, old: QWidget | None, _new: QWidget | None) -> None:
+        # Qt reports the end of the editing only once per change, and a switch to another window can have used that up.
+        if old is self.project and self.project.isEnabled() and self.focusWidget() is not self.project:
+            self._show_project_name()
+
     def _project_changed(self, text: str) -> None:
         project, self.project_known = text.strip(), True
         if project:
@@ -2519,7 +2525,13 @@ class MainWindow(QMainWindow):
         if not path:
             return
         try:
-            self.store.export_result(record, Path(path))
+            try:
+                sources = self.store.source_paths(record["project"])
+            except Exception:
+                if "id" in record:
+                    raise
+                sources = []  # a result that could not be saved must stay exportable while the database is unavailable
+            self.store.export_result(record, Path(path), sources)
         except Exception as exc:
             LOGGER.exception("Could not export result")
             show_message(self, "Export failed", str(exc))

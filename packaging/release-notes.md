@@ -37,7 +37,7 @@ Saved results are never rewritten, so review these after upgrading:
 
 - A stored result with a very large number no longer breaks History or stops the application from starting.
 - Collected names are shown literally in graph tooltips. Before, a prepared name could make the application open a file or network path when the pointer rested on it.
-- Selecting a task with linked evidence, copying utility output, exporting an empty graph and using an unsaved result in AI work again.
+- Selecting a task with linked evidence, copying utility output, exporting an empty graph and using an unsaved result in AI now work or say why they cannot.
 - Automatic collection opens no dialogs and keeps the focus and the selected record. Switching the language keeps selections and custody warnings.
 - Every page fits the minimum window size. Controls have accessible names, and Tab leaves text fields.
 - Exports, case reports and graph exports cannot replace a file that the project's results name as analyzed.
@@ -48,6 +48,7 @@ Saved results are never rewritten, so review these after upgrading:
 ### Changed behavior
 
 - **One last change entry:** the first collection after the upgrade can record one change for certificates, RDAP objects, aliases, addresses with several routed prefixes and DNSSEC verdicts, because they are now stored in a fixed form, and for a `_dmarc` query that fails, because 0.3.0 stored that as an empty answer.
+- **Python 3.12 for running from source:** on Python 3.11, PySide6 6.12.0 makes the interpreter abort after some minutes of use, so 3.11 is no longer supported. The installers bundle Python and are not affected.
 - **Overview:** the counters for network and file results count only what their captions name, so they can be lower than before.
 - **Colors:** placeholder text and graph lines have a higher contrast in both themes. All other colors are unchanged.
 - **Project names:** a name entered with no-break spaces or invisible characters means the project with ordinary spaces, which the header shows when you leave the field. A project that an earlier version saved under exactly the entered name keeps it.
@@ -62,6 +63,7 @@ Saved results are never rewritten, so review these after upgrading:
 **Back up the application-data directory with CyberLab closed before upgrading.** Upgrading an installed package in place has not been tested.
 
 - **From 0.3.0:** the database format and the custody hash format are unchanged. Existing results, tasks, custody events and intelligence data are not modified.
+- **Back to 0.3.0:** the same database works there. First remove watchlist items from projects whose names contain no-break spaces or invisible characters; 0.3.0 stops its scheduled collection at such an item.
 - **From 0.2.0:** the first start adds the `preferences` table with `CREATE TABLE IF NOT EXISTS`, without a backup.
 - **From 0.1.2:** the 0.2.0 tasks migration also applies, including its `results.pre-workspace.sqlite3` backup; see [upgrading](https://github.com/networkluki/networkluki-cyberlab/blob/v0.3.1/docs/WORKSPACE.md#upgrading-an-existing-installation).
 - **No encryption:** local results, tasks, custody events, intelligence graphs and exports are still stored unencrypted. Protect the data directory and exported reports.

@@ -378,20 +378,25 @@ class DiskLayoutTests(TemporaryImage):
 
     def test_leftover_gpt_with_4096_byte_sectors_does_not_change_the_mbr(self):
         # A disk from an enclosure that emulates 4096-byte sectors, partitioned again with 512-byte sectors.
-        for name, block in (("LUKS", b"LUKS\xba\xbe\0\2"), ("small ext4", self.sized("ext4", 1024, 256))):
+        ext, other = self.sized("ext4", 1024, 256), self.sized("ext4", 4096, 64)
+        for name, blocks in (("LUKS", {2048: b"LUKS\xba\xbe\0\2"}), ("small ext4", {2048: ext}), ("unknown content", {2048: b"\x5a" * 512}),
+                             ("a filesystem at 8 times the offset too", {128: ext, 1024: other})):
             with self.subTest(name=name):
                 image, old = blank(), blank()
                 gpt(old, ((256, 511),))
                 put(image, 4096, old[SECTOR:2 * SECTOR])
                 put(image, 2 * 4096, old[2 * SECTOR:34 * SECTOR])
-                table(image, (0x00, 0x83, 2048, 6144))
-                put(image, 2048 * SECTOR, block)
+                start = min(blocks)
+                table(image, (0x00, 0x83, start, 8192 - start))
+                for sector, block in blocks.items():
+                    put(image, sector * SECTOR, block)
                 result = self.analyze(image)
                 self.assertEqual(result["gpt"]["sector_bytes"], 4096)
                 self.assertEqual((result["partition_scheme"], result["sector_bytes"]), ("MBR", 512))
                 self.assertEqual([(p["start_offset"], p["size_bytes"], p["beyond_image_end"]) for p in result["partitions"]],
-                                 [(2048 * SECTOR, 6144 * SECTOR, False)])
-                self.assertNotEqual(self.found(result)["partition 1"], "not recognized")
+                                 [(start * SECTOR, (8192 - start) * SECTOR, False)])
+                self.assertEqual(self.found(result)["partition 1"], {"LUKS": "LUKS encrypted container", "unknown content": "not recognized"}
+                                 .get(name, "ext4"))
 
     def test_filesystem_headers_confirm_4096_byte_sectors(self):
         for name in ("NTFS", "FAT32", "exFAT", "ext4", "XFS", "Btrfs", "HFS+", "APFS container", "Linux swap", "LVM2 physical volume",

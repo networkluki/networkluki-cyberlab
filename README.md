@@ -1,6 +1,6 @@
 # NetworkLuki CyberLab
 
-**Version 0.3.0** — released 2026-12-11 · [release page](https://github.com/networkluki/networkluki-cyberlab/releases/tag/v0.3.0)
+**Version 0.3.1** · [release page](https://github.com/networkluki/networkluki-cyberlab/releases/tag/v0.3.1)
 
 ![NetworkLuki CyberLab overview, dark theme on the left and light theme on the right](docs/overview.png)
 
@@ -12,41 +12,41 @@ The intended desktop targets are **Windows, Linux, and macOS**, using Python and
 
 ## Native installers
 
-The current release is **[0.3.0](https://github.com/networkluki/networkluki-cyberlab/releases/tag/v0.3.0)**, published on 2026-12-11 from commit `126d1a9`. Besides the installers, the release attaches:
+Version 0.3.1 is published on [GitHub Releases](https://github.com/networkluki/networkluki-cyberlab/releases/tag/v0.3.1) as a Windows x64 installer and a Debian 13 amd64 package. It corrects defects in the Forensics lab, Infrastructure intel and DNSSEC validation, so 0.2.0 and 0.3.0 should be upgraded; the [release notes](https://github.com/networkluki/networkluki-cyberlab/releases/tag/v0.3.1) list what to check in work done with them. Besides the installers, the release attaches:
 - `SHA256SUMS` and `SOURCE_COMMIT.txt`
 - the corresponding Qt/PySide sources
 - the build and installation-verification reports of the workflow run that built it
 
-In that run, the installed application passed all 18 smoke checks, including the Swedish interface and the light theme, on Windows Server 2025 and Debian 13. The reports cover only the checks that run performed. Earlier releases remain available under [GitHub Releases](https://github.com/networkluki/networkluki-cyberlab/releases): 0.2.0 without the language and theme selectors, and 0.1.2 without the workspace pages.
+The reports cover only the checks that run performed. Earlier releases remain available under [GitHub Releases](https://github.com/networkluki/networkluki-cyberlab/releases): 0.3.0 without these corrections, 0.2.0 without the language and theme selectors, and 0.1.2 without the workspace pages.
 
-| Platform | File | SHA-256 |
-| --- | --- | --- |
-| Windows x64 | `NetworkLuki-CyberLab-0.3.0-Setup-x64.exe` | `7f0e99ae337df88c6a93d028e6822bf1b66658f9785d1f8081f58253d3fac801` |
-| Debian 13 amd64 | `networkluki-cyberlab_0.3.0_amd64.deb` | `c0d6638387858fcc1523772a44494fff3e969b1404eadcb4158fa2d19928a500` |
+| Platform | File |
+| --- | --- |
+| Windows x64 | `NetworkLuki-CyberLab-0.3.1-Setup-x64.exe` |
+| Debian 13 amd64 | `networkluki-cyberlab_0.3.1_amd64.deb` |
 
 Native packages include Python and Qt. The Windows installer is unsigned and installs for the current user without administrator privileges; Windows SmartScreen may warn. The Debian package requires administrator privileges to install, then runs as a normal desktop application:
 
 ```bash
-base=https://github.com/networkluki/networkluki-cyberlab/releases/download/v0.3.0
-curl -fL --remote-name-all "$base/networkluki-cyberlab_0.3.0_amd64.deb" "$base/SHA256SUMS"
-sha256sum -c --ignore-missing SHA256SUMS   # expect: networkluki-cyberlab_0.3.0_amd64.deb: OK
-sudo apt install ./networkluki-cyberlab_0.3.0_amd64.deb
+base=https://github.com/networkluki/networkluki-cyberlab/releases/download/v0.3.1
+curl -fL --remote-name-all "$base/networkluki-cyberlab_0.3.1_amd64.deb" "$base/SHA256SUMS"
+sha256sum -c --ignore-missing SHA256SUMS   # expect: networkluki-cyberlab_0.3.1_amd64.deb: OK
+sudo apt install ./networkluki-cyberlab_0.3.1_amd64.deb
 networkluki-cyberlab
 ```
 
-On Windows, check the downloaded installer before running it. The comparison is case-insensitive:
+On Windows, check the downloaded installer before running it: compare the output of the following command with the installer's line in the release's `SHA256SUMS`. The comparison is case-insensitive.
 
 ```powershell
-(Get-FileHash .\NetworkLuki-CyberLab-0.3.0-Setup-x64.exe -Algorithm SHA256).Hash -eq '7f0e99ae337df88c6a93d028e6822bf1b66658f9785d1f8081f58253d3fac801'
+(Get-FileHash .\NetworkLuki-CyberLab-0.3.1-Setup-x64.exe -Algorithm SHA256).Hash
 ```
 
-When upgrading from 0.2.0 or 0.1.2, close CyberLab and back up its data directory first; see [upgrading](docs/WORKSPACE.md#upgrading-an-existing-installation). In-place upgrades have not been tested.
+When upgrading from an earlier version, close CyberLab and back up its data directory first; see [upgrading](docs/WORKSPACE.md#upgrading-an-existing-installation). In-place upgrades have not been tested.
 
 The footer displays `Skapat av Luki Hackwell` on the left and `Powered by networkluki.com` on the right in every language. The interface is available in English and Swedish, with a dark or light theme; see [interface language and theme](#interface-language-and-theme).
 
 ## Implemented modules
 
-| Workspace page | Available in 0.3.0 | Boundaries |
+| Workspace page | Available in 0.3.1 | Boundaries |
 | --- | --- | --- |
 | Daily tasks | Project checklist, optional due dates, open/done status, links to evidence records | At most 1,000 tasks per project; the table shows the latest 200; no scheduled execution or notifications |
 | Servers | On-demand local snapshot, imported server JSON, keyword-based log review | Point-in-time observations only; no SSH, agents, continuous polling, or system changes |
@@ -71,7 +71,7 @@ An open port is not proof of a vulnerability. A header's presence or absence doe
 
 ## Run from source
 
-Use **Python 3.11 or newer** with a compatible `PySide6-Essentials` wheel. The application currently pins `PySide6-Essentials==6.12.0`. Platform availability also depends on that dependency's supported OS and CPU architecture. A desktop graphical session is required.
+Use **Python 3.12 or newer** with a compatible `PySide6-Essentials` wheel. The application currently pins `PySide6-Essentials==6.12.0`. Platform availability also depends on that dependency's supported OS and CPU architecture. A desktop graphical session is required.
 
 Extract the project, then open a terminal in the directory containing `pyproject.toml`. Installation downloads the declared build and runtime dependencies. Use a virtual environment; administrative privileges and system policy changes are unnecessary.
 
@@ -111,7 +111,7 @@ Added in 0.3.0. The 0.2.0 installers have an English interface and the dark them
 
 The header has two selectors: **English / Svenska** for the interface language and **Dark / Light** for the color theme. A change applies immediately, without a restart, and keeps entered text, selections and the graph layout. The choice is saved in the `preferences` table of `results.sqlite3` and restored at the next start. That table accepts only these two settings; an unknown or unreadable saved value falls back to English and the dark theme. If a choice cannot be saved, it still applies until the application closes and the status bar says so.
 
-Only interface text is translated. Stored results, custody entries, automatically created review-task titles, JSON exports, case reports, AI prompts and error messages from the analysis modules stay English, so records do not depend on the language in use when they were made. Project names, task titles and other entered data are shown as entered. Standard Qt dialog buttons use Qt's own Swedish translation (`qtbase_sv.qm`) when the installed Qt provides it, and otherwise stay English. The dark theme is unchanged from 0.2.0. The test suite checks the light theme's text and graph colors against the WCAG 2.x AA contrast ratio of 4.5:1.
+Only interface text is translated. Stored results, custody entries, automatically created review-task titles, JSON exports, case reports, AI prompts and error messages from the analysis modules stay English, so records do not depend on the language in use when they were made. Project names, task titles and other entered data are shown as entered. Standard Qt dialog buttons use Qt's own Swedish translation (`qtbase_sv.qm`) when the installed Qt provides it, and otherwise stay English. The dark theme differs from 0.2.0 only in the contrast of placeholder text and graph lines. The test suite checks the light theme's text and graph colors against the WCAG 2.x AA contrast ratio of 4.5:1.
 
 ## Local data
 

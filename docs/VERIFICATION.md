@@ -1,5 +1,21 @@
 # Verification
 
+## 0.3.1 corrections
+
+Executed on 2026-12-22 and 2026-12-23 in an Ubuntu 24.04.5 LTS x86_64 container with Python 3.13.18 and PySide6-Essentials 6.12.0 (Qt offscreen). These are local checks of the source tree, not a release workflow run:
+
+- A code review of 0.3.0 gave 109 findings. Separate reviewers then tried to refute each one: 106 were confirmed, one could not be shown, and two were duplicates. 105 of the 106 are corrected; the remaining one is listed under known limitations in the release notes.
+- `python -m unittest`, one process per module: **584 tests passed**, no skips (250 in 0.3.0). They also pass with `os.O_NOATIME` removed, which makes evidence reads behave as on Windows and macOS; the one test that needs it is then skipped. Each corrected defect has a test that failed on the earlier code. Tests that only close a gap in coverage were proven by breaking a copy of the code instead.
+- The corrections were reviewed twice by reviewers who had not written them. The first round confirmed 23 further problems and the second 11, among them an answer with 100 unsigned records in front of a signed one, which hid the genuine record while the verdict stayed `secure`. All that concern the code or the guides are corrected. A last check of the whole application, including databases filled by the 0.2.0 and 0.3.0 windows and a dry run of `tools/publish_release.py` against a local stand-in for GitHub, found six smaller problems, among them that a result export could replace another evidence file of the project. They are corrected or, for going back to 0.3.0, described in the release notes.
+- **Python 3.11:** PySide6-Essentials 6.12.0 loses a reference to `None` in every call without a return value, so the interpreter aborts after a few thousand calls (`Fatal Python error: none_dealloc`); a loop around `QLabel.setText` alone shows it. Python 3.12 and later are not affected, and source installs now require 3.12.
+- **DNSSEC:** the fixture was recorded again from BIND 9.18.39 and now has 49 cases and 515 responses. The verdict matches BIND's in 47; the other two are the policy differences described under [DNSSEC validation](#dnssec-validation). `tests/test_dnssec_forgeries.py` rearranges genuine answers without any key, and none of them may be `secure`.
+- **Database compatibility:** databases written by the 0.2.0 and 0.3.0 code keep their schema (0.2.0 gains only `preferences`), their rows and their custody head hash, and the chain still verifies.
+- **Windows:** the first run of the new `Tests` workflow showed that Cancel did not interrupt a stalled TLS handshake there. TLS requests now wait in short steps, and a test that disables `shutdown` shows the same defect on every platform.
+- **Memory scan speed** on 128 MiB of synthetic data, best of three: 113 MiB/s on random data (0.3.0: 121), 76 MiB/s on ASCII text (95) and 5 MiB/s where every 64 bytes contain a URL, an e-mail address and an IPv4 address (4).
+- `--smoke-test` passed all 19 checks from source. The new `memory_scan` check makes sure that the packages contain the text codecs that the scan needs; it failed as intended when they were made unavailable.
+
+Not verified: native desktop sessions, screen readers, live infrastructure sources, real-zone DNSSEC, real disk and memory captures, and inference with a real model.
+
 ## Interface language and theme (0.3.0)
 
 Executed on 2026-12-11 in an Ubuntu 24.04.5 LTS x86_64 container with Python 3.13.18 and PySide6-Essentials 6.12.0 (Qt offscreen). These are local checks of the source tree, not a release workflow run:
@@ -48,7 +64,7 @@ Executed on 2026-12-08 in the Ubuntu 24.04.5 LTS x86_64 container with Python 3.
 
 - `python -m unittest discover -s tests -v`: **226 tests passed**, no skips (23 added for DNSSEC).
 - **Cryptography against OpenSSL 3.0.13.** In a one-off check, 30 random messages per case were signed by OpenSSL for RSA-1024/2048 with SHA-256, RSA-2048/4096 with SHA-512, ECDSA P-256 and P-384, and Ed25519. All 210 valid signatures were accepted and all modified messages, signatures and keys were rejected. The unit tests repeat a smaller version of this when `openssl` is installed. RFC 8032 test vector 1 passes, and a non-canonical S is rejected. The curve generators lie on their curves, and n·G is the point at infinity.
-- **Independent oracle (BIND 9.18.39).** `tests/fixtures/dnssec_bind_hierarchy.sh` builds a private root with zones signed by `dnssec-signzone`, serves them from an authoritative `named`, and runs a validating recursive `named` that trusts only the test root key. Across 18 cases, CyberLab's verdict matched BIND's in 16:
+- **Independent oracle (BIND 9.18.39).** `tests/fixtures/dnssec_bind_hierarchy.sh` builds a private root with zones signed by `dnssec-signzone`, serves them from an authoritative `named`, and runs a validating recursive `named` that trusts only the test root key. Across the 18 cases of the first recording, CyberLab's verdict matched BIND's in 16:
   - secure zones for all five algorithms
   - NSEC and NSEC3 NODATA and NXDOMAIN
   - an empty non-terminal
@@ -59,7 +75,7 @@ Executed on 2026-12-08 in the Ubuntu 24.04.5 LTS x86_64 container with Python 3.
   - a record changed after signing
 
   The two remaining cases are deliberate policy differences: RSASHA1 is insecure for CyberLab and secure for BIND, and NSEC3 with 120 iterations is insecure for CyberLab (RFC 9276 limit 100) and secure for BIND (limit 150). The first comparison found a real defect: empty non-terminals and wildcard NODATA were misclassified as bogus. It was fixed before the fixture was recorded.
-- **Recorded fixture.** `tests/fixtures/dnssec_bind.json` holds 174 responses recorded with DO+CD from that resolver, plus BIND's verdicts. The tests replay them at the recording time, and add:
+- **Recorded fixture.** `tests/fixtures/dnssec_bind.json` holds responses recorded with DO+CD from that resolver, plus BIND's verdicts: 174 responses in 0.2.0 and 0.3.0, and 515 responses for 49 cases since 0.3.1. The tests replay them at the recording time, and add:
   - a modified signature
   - a stripped DS without proof (bogus, not insecure)
   - stripped record signatures

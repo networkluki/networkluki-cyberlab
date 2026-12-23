@@ -559,9 +559,8 @@ def _read_mbr(stream, head: bytes, total: int, gpt: dict | None, protective: boo
     An MBR does not record its sector size. The usual size is used unless a recognized filesystem lies in
     a partition only with the other one, and the rest of the layout agrees.
     """
-    sizes = (4096, 512) if gpt is not None and gpt["sector_bytes"] == 4096 else (512, 4096)
-    if gpt is not None and protective:
-        sizes = sizes[:1]
+    # A GPT that is not in effect says nothing about the table that replaced it.
+    sizes = (gpt["sector_bytes"],) if gpt is not None and protective else (512, 4096)
     mbr, usual, unconfirmed = None, None, ""
     for sector in sizes:
         reading = partitions, truncated, _ = _parse_mbr(stream, head[:512], total, sector, cancel)
@@ -569,9 +568,7 @@ def _read_mbr(stream, head: bytes, total: int, gpt: dict | None, protective: boo
             return None
         found = [p for p in _volumes(partitions)[:MAX_FILESYSTEM_PROBES] if p["start_offset"] and probe(p["start_offset"])]
         recognized = bool(found)
-        # 512 bytes is by far the most common size, so only 4096 needs more than a recognized filesystem.
-        if (sector == 4096 and usual is not None and found
-                and not _other_size_holds(stream, usual, reading, found, probe, sector, total)):
+        if usual is not None and found and not _other_size_holds(stream, usual, reading, found, probe, sector, total):
             offset, recognized = found[0]["start_offset"], False
             unconfirmed = (f"{probe(offset)['filesystem']} at offset {offset} would fit {sector}-byte sectors; not confirmed, "
                            "as it can be left over.")
