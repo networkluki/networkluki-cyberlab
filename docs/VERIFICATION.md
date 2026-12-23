@@ -4,7 +4,7 @@
 
 Executed on 2026-12-23 in an Ubuntu 24.04.5 LTS x86_64 container with Python 3.13.18 and PySide6-Essentials 6.12.0 (Qt offscreen). These are local checks of the source tree, not a release workflow run:
 
-- `python -m unittest`, one process per module: **602 tests passed**, no skips. They also pass with `os.O_NOATIME` removed; the one test that needs it is then skipped. The new test that collects one certificate from a live TLS server and from a prepared crt.sh answer failed on the 0.3.1 code, which gave it two IDs.
+- `python -m unittest`, one process per module: **603 tests passed**, no skips. They also pass with `os.O_NOATIME` removed; the one test that needs it is then skipped. The new test that collects one certificate from a live TLS server and from a prepared crt.sh answer failed on the 0.3.1 code, which gave it two IDs.
 - **Issuer names:** 4,400 certificates with random issuer names, among them separators, quotation marks, control characters, bit strings and unknown attributes, were printed by OpenSSL 3.0 with the flags in the source of crt.sh's libx509pq. The name that live TLS gives was identical for all of them.
 - **Saved graphs:** 0.3.1 and this version took turns on one database. The certificate that 0.3.1 had stored twice became one, no change was recorded, the results were kept, and SQLite's `integrity_check` and `foreign_key_check` found nothing. Going back to 0.3.1 and forward again works. Randomized sequences of runs by both versions were compared with an independent model of the expected graph.
 - **Time:** joining 100 duplicates in a graph with 2,000 certificates took 0.2 seconds, once.

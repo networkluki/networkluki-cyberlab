@@ -1119,6 +1119,20 @@ class LoopbackServerTests(unittest.TestCase):
             self.addCleanup(server.close)
             self.assertEqual((Busy.failures, server.udp.getsockname()[1]), (3, server.tcp.getsockname()[1]))
 
+    def test_every_port_that_one_protocol_gets_is_reserved_for_the_other(self):
+        for refused in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+            class Reserved(socket.socket):
+                def bind(self, address):
+                    if self.type == refused and address[1]:
+                        raise PermissionError(errno.EACCES, "An attempt was made to access a socket in a way forbidden")
+                    super().bind(address)
+
+            with self.subTest(refused=refused):
+                with mock.patch.object(socket, "socket", Reserved):
+                    server = FakeDNS(ZONE)
+                self.addCleanup(server.close)
+                self.assertEqual(server.udp.getsockname(), server.tcp.getsockname())
+
 
 if __name__ == "__main__":
     unittest.main()
