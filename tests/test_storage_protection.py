@@ -43,6 +43,32 @@ class StoreTestCase(unittest.TestCase):
 
 
 class CustodyVerificationTests(StoreTestCase):
+    def test_any_damaged_value_is_listed_and_makes_the_chain_invalid(self):
+        self.store.add_result("case", "evidence", {})
+        for number in range(3):
+            self.store.add_custody_event("case", "note", "Alice", "disk.raw", "a" * 64, "ok", record_id=1)
+        with closing(sqlite3.connect(self.store.path)) as connection:
+            connection.execute("PRAGMA synchronous = OFF")
+            # Damage does not respect the constraints of the table, so the copy has none.
+            connection.execute("CREATE TABLE intact AS SELECT * FROM custody_events")
+            connection.execute("DROP TABLE custody_events")
+            connection.execute("CREATE TABLE custody_events AS SELECT * FROM intact")
+            connection.commit()
+            self.assertTrue(self.store.verify_custody_chain("case")["valid"])
+            columns = [row[1] for row in connection.execute("PRAGMA table_info(custody_events)") if row[1] != "id"]
+            self.assertEqual(len(columns), 11)
+            for column in columns:
+                for value in ("NULL", "7", "1.5", "9e999", "''", "'text'", "x''", "x'00ff'", "CAST(x'ff' AS TEXT)"):
+                    with self.subTest(column=column, value=value):
+                        connection.execute(f"UPDATE custody_events SET {column} = {value} WHERE id = 2")
+                        connection.commit()
+                        self.assertEqual(len(self.store.list_custody_events("case")), 2 if column == "project" else 3)
+                        self.assertFalse(self.store.verify_custody_chain("case")["valid"])
+                    connection.execute("DELETE FROM custody_events")
+                    connection.execute("INSERT INTO custody_events SELECT * FROM intact")
+            connection.commit()
+        self.assertTrue(self.store.verify_custody_chain("case")["valid"])
+
     def test_event_that_cannot_be_hashed_is_reported_and_stays_reported(self):
         for number in range(3):
             self.store.add_custody_event("case", "acquired", "Alice", f"disk{number}.raw", "a" * 64, "ok")

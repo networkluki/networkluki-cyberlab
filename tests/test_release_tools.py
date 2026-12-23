@@ -22,6 +22,7 @@ TAG = f"v{VERSION}"
 COMMIT = "c" * 40
 OTHER_COMMIT = "d" * 40
 BOT = "github-actions[bot]"
+START_PROCESS = subprocess.Popen
 
 # A stand-in for the gh executable, run as a real process. It keeps the tags and
 # releases in a JSON file and answers only the calls publishing is expected to make.
@@ -69,7 +70,17 @@ if arguments[0] == "api" and arguments[1].startswith(repository):
     if method == "GET" and endpoint == "releases?per_page=100" and options == ["--paginate", "--slurp"]:
         if state["listing_fails"]:
             finish(error="Service Unavailable (HTTP 503)")
-        finish([[item] for item in state["releases"]])
+        listing = [{**item, "assets": [{"name": name, "state": "uploaded"} for name in item["assets"]]}
+                   for item in state["releases"]]
+        for item in listing:
+            for asset in list(item["assets"]):
+                if state["listing_lacks"][:1] == [asset["name"]]:  # one entry for each answer that lacks an asset
+                    state["listing_lacks"].pop(0)
+                    item["assets"].remove(asset)
+                    break
+                if asset["name"] == state["incomplete_asset"]:
+                    asset["state"] = "starter"
+        finish([[item] for item in listing])
     if method == "DELETE" and endpoint.startswith("releases/"):
         remaining = [item for item in state["releases"] if str(item["id"]) != endpoint.split("/")[1]]
         if len(remaining) == len(state["releases"]):
@@ -131,7 +142,8 @@ class PublishReleaseTests(unittest.TestCase):
         self.write_state({
             "refs": {f"refs/tags/{TAG}0": {"type": "commit", "sha": OTHER_COMMIT}},
             "releases": [self.published(1, f"{TAG}0")],
-            "next_id": 100, "upload_failure": None, "listing_fails": False})
+            "next_id": 100, "upload_failure": None, "listing_fails": False, "listing_lacks": [],
+            "incomplete_asset": None})
 
     @staticmethod
     def draft(identifier: int, tag: str = TAG, *, author: str = BOT, published_at: str | None = None) -> dict:
@@ -157,18 +169,18 @@ class PublishReleaseTests(unittest.TestCase):
         self.write_state(state)
         return state
 
-    def publish(self) -> None:
-        start = subprocess.Popen
-
+    def publish(self, before_call=lambda arguments: None) -> None:
         def popen(arguments, *args, **kwargs):
             self.assertEqual(arguments[0], "gh")
+            before_call(arguments[1:])
             kwargs.setdefault("stderr", subprocess.DEVNULL)
-            return start([sys.executable, "-I", str(self.gh), *arguments[1:]], *args, **kwargs)
+            return START_PROCESS([sys.executable, "-I", str(self.gh), *arguments[1:]], *args, **kwargs)
 
         environment = {"GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "networkluki/networkluki-cyberlab",
                        "GITHUB_SHA": COMMIT, "FAKE_GH_STATE": str(self.state_path)}
         module = load_tool("publish_release")
         with mock.patch.object(module, "ROOT", self.root), mock.patch.dict(os.environ, environment), \
+                mock.patch.object(module, "time", create=True), \
                 mock.patch.object(subprocess, "Popen", popen), contextlib.redirect_stdout(io.StringIO()):
             module.main()
 
@@ -215,6 +227,56 @@ class PublishReleaseTests(unittest.TestCase):
                 self.publish()
                 self.assert_published_once()
 
+    def test_draft_without_every_verified_file_is_not_published(self):
+        initial = self.read_state()
+        for name, changes in (("missing", {"listing_lacks": ["SHA256SUMS"] * 9}),
+                              ("not completely uploaded", {"incomplete_asset": "source.tar.xz"})):
+            with self.subTest(name):
+                self.write_state({**initial, **changes})
+                with self.assertRaisesRegex(RuntimeError, "with every verified file, found .*; not published"):
+                    self.publish()
+                draft = self.read_state()["releases"][-1]
+                self.assertEqual((draft["tag_name"], draft["draft"]), (TAG, True))
+        self.write_state({**self.read_state(), "incomplete_asset": None})
+        self.publish()  # a rerun, as after a failed upload
+        self.assert_published_once()
+
+    def test_listing_that_lags_behind_the_upload_is_read_again(self):
+        self.prepare(sha=None, listing_lacks=["SHA256SUMS"])
+        self.publish()
+        self.assertEqual(self.read_state()["listing_lacks"], [])
+        self.assert_published_once()
+
+    def test_draft_of_another_run_is_not_published(self):
+        def another_run(arguments: list[str]) -> None:
+            state = self.read_state()
+            if arguments[1].endswith(f"/git/ref/tags/{TAG}") and state["releases"][-1]["tag_name"] == TAG \
+                    and state["next_id"] == 101:  # the first run has just uploaded its files
+                self.write_state({**state, **changes})
+                with contextlib.suppress(subprocess.CalledProcessError):
+                    self.publish()
+
+        initial = self.read_state()
+        # The other run deletes the complete draft; its own upload stops before or after it has created one.
+        for failure in ("before the draft", "during the upload"):
+            with self.subTest(failure=failure):
+                self.write_state(initial)
+                changes = {"upload_failure": failure}
+                with self.assertRaisesRegex(RuntimeError, "not published"):
+                    self.publish(another_run)
+                self.assertTrue(all(item["draft"] for item in self.read_state()["releases"] if item["tag_name"] == TAG))
+                self.publish()
+                self.assert_published_once()
+
+    def test_second_draft_for_the_tag_stops_publishing(self):
+        def add_draft(arguments: list[str]) -> None:
+            if arguments[:2] == ["release", "create"]:
+                self.prepare(self.draft(5))
+
+        with self.assertRaisesRegex(RuntimeError, "Expected one draft .*stale.bin.*; not published"):
+            self.publish(add_draft)
+        self.assertTrue(all(item["draft"] for item in self.read_state()["releases"] if item["tag_name"] == TAG))
+
     def test_published_release_is_never_replaced(self):
         initial = self.read_state()
         published = self.published(5)
@@ -243,6 +305,19 @@ class PublishReleaseTests(unittest.TestCase):
 
     def test_unreadable_release_list_stops_a_rerun(self):
         self.assert_refused(self.prepare(self.draft(5), listing_fails=True))
+
+
+class ReleaseWorkflowTests(unittest.TestCase):
+    def test_publish_jobs_do_not_overlap_and_run_only_for_the_release_branches(self):
+        text = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
+        publish = job("release.yml", "publish")
+        # Runs for different branches can overlap, so the group must not depend on the branch.
+        self.assertIn("\n    concurrency:\n      group: cyberlab-publish\n      cancel-in-progress: false\n", publish)
+        self.assertEqual(re.findall(r"^ *group: (.+)$", text, re.MULTILINE),
+                         ["cyberlab-release-${{ github.ref }}", "cyberlab-publish"])
+        self.assertIn("\n    needs: [sources, windows, debian]\n"
+                      "    if: github.ref == 'refs/heads/codex/release-0.1.2' || github.ref == 'refs/heads/main'\n", publish)
+        self.assertEqual(text.count("contents: write"), 1)
 
 
 class BuildToolTests(unittest.TestCase):

@@ -22,6 +22,7 @@ QT_AVAILABLE = importlib.util.find_spec("PySide6") is not None
 if QT_AVAILABLE:
     from PySide6.QtCore import QCoreApplication, QEvent, Qt
     from PySide6.QtGui import QColor, QHelpEvent, QImage, QTextDocumentFragment
+    from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication, QLabel, QTableWidget, QToolTip
     from networkluki_cyberlab import i18n, intel, storage, ui
     from networkluki_cyberlab.storage import Store
@@ -174,9 +175,11 @@ class StoredDataTests(WindowTests):
 
 
     def test_pasted_project_name_opens_the_stored_project(self):
+        self.store.add_result("Case 1", "web", {"status": 200})
         self.window.project.setText("Case\u00a01")
-        self.assertEqual(self.window.project.text(), "Case 1")
+        self.assertEqual(self.window.history.rowCount(), 1)
         self.run_job("evidence", {"operation": "acquisition", "source_path": "disk.raw", "sha256": "a" * 64})
+        self.assertEqual(self.window.project.text(), "Case 1")  # shown when the job starts
         self.assertEqual(len(self.store.list_custody_events("Case 1")), 1)
         self.window.history.selectRow(0)
         self.app.processEvents()
@@ -190,12 +193,294 @@ class StoredDataTests(WindowTests):
         self.assertEqual(self.window.project.text(), "Case\u00a01")
         self.assertEqual(self.window.history.rowCount(), 1)
 
+    def test_damaged_custody_values_stop_neither_the_start_nor_the_verdict(self):
+        """Open the window on a log with one event for every custody column and every type of value in it."""
+        self.store.add_result(PROJECT, "web", {"status": 200})
+        self.store.add_task(PROJECT, "Check backups")
+        self.store.add_custody_event(PROJECT, "note", "Analyst", "Laptop", "a" * 64, record_id=1)
+        with contextlib.closing(sqlite3.connect(self.store.path)) as connection, connection:
+            # Damage does not respect the constraints of the table, so the copy has none.
+            connection.execute("CREATE TABLE damaged AS SELECT * FROM custody_events")
+            connection.execute("DROP TABLE custody_events")
+            connection.execute("ALTER TABLE damaged RENAME TO custody_events")
+            columns = [row[1] for row in connection.execute("PRAGMA table_info(custody_events)")]
+        columns.remove("id")
+        columns.remove("project")  # an event with another project is missing here; see test_storage_protection.py
+        expected = 1
+        for values, digests in ((("NULL", "7", "1.5", "''", "'text'", "x''", "x'00ff'"),
+                                 {"a" * 16 + "…", "—", "7…", "1.5…", "…", "text…", "b''…", "b'\\x00\\xff'…"}),
+                                (("CAST(x'ff' AS TEXT)",), {"b'\\xff'…"})):
+            with self.subTest(values=values):
+                for column in columns:
+                    for value in values:
+                        self.execute("INSERT INTO custody_events SELECT * FROM custody_events WHERE id = 1")
+                        self.execute(f"UPDATE custody_events SET id = NULL, {column} = {value} "
+                                     "WHERE rowid = (SELECT MAX(rowid) FROM custody_events)")
+                        expected += 1
+                window = self.open_window()
+                self.assertEqual((window.history.rowCount(), window.tasks.rowCount()), (1, 1))
+                self.assertEqual(window.custody_table.rowCount(), expected)
+                self.assertLessEqual(digests, {window.custody_table.item(row, 5).text() for row in range(expected)})
+                window.navigation.setCurrentRow(ui.LAB_PAGE)
+                window.lab_tabs.setCurrentIndex(window.lab_tabs.count() - 1)
+                with patch.object(ui, "show_message") as message:
+                    window.verify_custody()
+                self.assertEqual(message.call_args.args[1], "Custody chain invalid")
+                self.assertTrue(window.custody_status.isVisible())
+                self.assertTrue(window.custody_status.text().startswith("Chain INVALID · "), window.custody_status.text())
+
     def test_undecodable_file_names_are_shown_as_they_are_saved(self):
         self.run_job("project", {"root": "r\udce4kning"})
         shown = json.loads(self.window.result_views["project"].toPlainText())
         self.assertEqual(shown, self.store.list_results(PROJECT)[0]["result"])
         self.assertIn("kning", shown["root"])
         self.assertNotIn("\udce4", shown["root"])
+
+
+@unittest.skipUnless(QT_AVAILABLE, "Install project dependencies for GUI tests")
+class ProjectNameTests(WindowTests):
+    """The header shows what is typed; everything else uses the name the project is stored under."""
+
+    OLD = "Case\u00a012"  # stored by 0.3.0, which kept a no-break space
+    PERSIAN = "\u067e\u0631\u0648\u0646\u062f\u0647\u200c\u0647\u0627"  # written with a zero-width non-joiner
+
+    def store_as_before(self, *names):
+        """Save one result under each name exactly as given, as 0.3.0 and earlier did."""
+        with contextlib.closing(sqlite3.connect(self.store.path)) as connection, connection:
+            connection.executemany("INSERT INTO results(project, module, created_at, payload) VALUES (?, 'web', '', '{}')",
+                                   [(name,) for name in names])
+
+    def projects(self):
+        with contextlib.closing(sqlite3.connect(self.store.path)) as connection:
+            return {row[0] for table in ("results", "tasks", "custody_events", "intel_entities", "intel_watchlist")
+                    for row in connection.execute(f"SELECT project FROM {table}")}
+
+    def type_text(self, text):
+        """Insert one character at a time, as the keyboard does; nothing may change what is already there."""
+        field = self.window.project
+        for character in text:
+            position, before = field.cursorPosition(), field.text()
+            field.insert(character)
+            self.assertEqual((field.text(), field.cursorPosition()),
+                             (before[:position] + character + before[position:], position + 1))
+
+    def shown_projects(self):
+        return {record["project"] for record in self.window._table_records[self.window.history]}
+
+    def use_every_page(self, name, stored):
+        """Open a project under the given name and use each page; no action may fail, or do nothing."""
+        window, earlier = self.window, len(self.store.list_results(stored))
+        self.store.add_result(name, "evidence", {"source_path": "disk.raw"})
+        self.store.ingest_intel(name, collection("example.com"))
+        window.project.setText(name)
+        window.history.selectRow(0)
+        self.app.processEvents()
+        with patch.object(ui, "show_message") as message:
+            window.use_history_in_ai()
+            self.assertIn("disk.raw", window.ai_evidence.toPlainText())
+            window.create_review_task()
+            window.tasks.selectRow(0)
+            self.app.processEvents()
+            window.toggle_task()
+            window.lab_examiner.setText("Analyst")
+            window.custody_evidence.setText("Laptop")
+            window.add_custody_entry()
+            window.verify_custody()
+            self.assertIn("Chain VALID · entries: 1", window.custody_status.text())
+            window.navigation.setCurrentRow(ui.INTEL_PAGE)
+            window.intel_search.setText("shared.example")
+            window.focus_intel_search()
+            self.assertIn("shared.example", window.intel_details.toPlainText())
+            window.intel_seed.setText("example.com")
+            window.add_intel_watch()
+            with patch.object(intel, "collect", side_effect=lambda seed, options, cancel=None: collection(seed)):
+                window._intel_tick(force=True)
+                self.wait_idle()
+            self.assertNotEqual(window.intel_watch_table.item(0, 4).text(), "—")
+            window.prepare_intel_ai()
+            self.assertIn("PROJECT: " + stored.replace("\u00a0", r"\u00a0"), window.ai_evidence.toPlainText())
+            self.assertEqual(window.project.text(), name)
+            self.run_job("evidence", {"operation": "acquisition", "source_path": "disk.raw", "sha256": "a" * 64})
+            self.assertEqual(window.project.text(), stored)
+            window.verify_custody()
+            self.assertIn("Chain VALID · entries: 2", window.custody_status.text())
+        self.assertEqual([call.args[1:] for call in message.call_args_list], [])
+        self.assertEqual((self.shown_projects(), self.projects()), ({stored}, {stored}))
+        self.assertEqual(window.history.rowCount(), earlier + 3)
+        self.assertEqual([task["status"] for task in self.store.list_tasks(stored)], ["done"])
+
+    def test_name_stored_by_an_earlier_version_can_be_typed(self):
+        self.store_as_before(self.OLD, self.PERSIAN, "Case 1")
+        field, history = self.window.project, self.window.history
+        for name in (self.OLD, self.PERSIAN):
+            with self.subTest(name=ascii(name)):
+                field.clear()
+                self.type_text(name)
+                self.assertEqual((self.shown_projects(), history.rowCount()), ({name}, 1))
+                field.backspace()
+                self.assertNotIn(name, self.shown_projects())
+                self.type_text(name[-1])
+                self.assertEqual((self.shown_projects(), history.rowCount()), ({name}, 1))
+                QTest.keyClick(field, Qt.Key.Key_Return)
+                self.assertEqual((field.text(), history.rowCount()), (name, 1))
+                field.setText("Other")
+                field.setText(name)  # pasted
+                self.assertEqual((field.text(), self.shown_projects()), (name, {name}))
+                self.run_job("web", {"status": 200})
+                self.assertEqual((field.text(), history.rowCount()), (name, 2))
+        self.assertEqual(self.projects(), {self.OLD, self.PERSIAN, "Case 1"})
+
+    def test_every_page_uses_the_stored_name_while_the_header_shows_the_typed_one(self):
+        self.use_every_page("Case\u00a01", "Case 1")
+
+    def test_every_page_works_in_a_project_of_an_earlier_version(self):
+        self.store_as_before(self.OLD)
+        self.use_every_page(self.OLD, self.OLD)
+
+    def test_views_follow_the_text_and_the_cursor_stays_until_editing_ends(self):
+        self.store_as_before("AlphaGamma", "Alpha Gamma", "Alpha Beta Gamma")
+        window, field = self.window, self.window.project
+        field.setText("AlphaGamma")
+        window.lab_expected_hash.setText("a" * 64)
+        field.setCursorPosition(5)
+        self.type_text("\u00a0")
+        self.assertEqual(self.shown_projects(), {"Alpha Gamma"})
+        self.assertEqual(window.lab_expected_hash.text(), "")  # it belongs to the previous project
+        self.type_text("Beta ")
+        self.assertEqual((field.text(), self.shown_projects()), ("Alpha\u00a0Beta Gamma", {"Alpha Beta Gamma"}))
+        window.lab_expected_hash.setText("b" * 64)
+        QTest.keyClick(field, Qt.Key.Key_Return)
+        self.assertEqual((field.text(), field.cursorPosition()), ("Alpha Beta Gamma", len("Alpha Beta ")))
+        self.assertEqual(window.lab_expected_hash.text(), "b" * 64)  # the project is still the same one
+        # Characters that disappear before the cursor move it; Qt counts the folder symbol as two characters.
+        for start in (field.editingFinished.emit, lambda: self.run_job("web", {"status": 200})):
+            field.setText("  \U0001f4c1\u200b\u00a0Case 1  ")
+            field.setCursorPosition(8)  # before "se 1"
+            self.assertEqual(window.visible_project, "\U0001f4c1 Case 1")
+            start()
+            field.insert("|")
+            self.assertEqual(field.text(), "\U0001f4c1 Ca|se 1")
+        field.setText("Case 1  ")
+        field.editingFinished.emit()
+        self.assertEqual((field.text(), field.cursorPosition()), ("Case 1", 6))
+
+    def test_name_entered_while_the_database_is_locked(self):
+        self.store_as_before("Case 1")
+        window, connect = self.window, sqlite3.connect
+        with contextlib.closing(connect(self.store.path, isolation_level=None)) as lock, \
+                patch.object(storage.sqlite3, "connect", lambda path, timeout: connect(path, timeout=0)):
+            lock.execute("BEGIN EXCLUSIVE")
+            with patch.object(ui, "LOGGER"), patch.object(ui, "show_message") as message:
+                window.project.setText("Case\u00a01")
+                window.project.editingFinished.emit()
+                window._start("web", lambda cancel: {"status": 200}, ())
+                window._intel_tick(force=True)
+            self.assertIsNone(window.worker)
+            self.assertEqual([call.args[1:3] for call in message.call_args_list],
+                             [("Could not open the project", "database is locked"),
+                              ("Could not read the watchlist", "database is locked")])
+            self.assertIn("database is locked", window.history_count.text())
+            self.assertEqual((window.project.text(), window.history.rowCount()), ("Case\u00a01", 0))
+            window.lab_evidence_path.setText("disk.raw")
+            lock.execute("ROLLBACK")
+            window.navigation.setCurrentRow(5)  # the next page that needs the name looks it up
+            self.assertEqual((window.project.text(), self.shown_projects()), ("Case\u00a01", {"Case 1"}))
+            window.history.selectRow(0)
+            self.app.processEvents()
+            window.use_history_in_ai()
+            self.assertIn('"project": "Case 1"', window.ai_evidence.toPlainText())
+            self.run_job("web", {"status": 200})
+            self.assertEqual(window.project.text(), "Case 1")
+            self.assertEqual(window.lab_evidence_path.text(), "disk.raw")  # finding the stored name is no project change
+            self.assertIn("saved to project Case 1.", window.result_summaries["web"].text())
+            self.assertEqual((window.history.rowCount(), self.shown_projects()), (2, {"Case 1"}))
+            # The actions in History work, or say why they do not, when the database is locked again.
+            window.history.selectRow(0)
+            self.app.processEvents()
+            lock.execute("BEGIN EXCLUSIVE")
+            with patch.object(ui, "LOGGER"), patch.object(ui, "show_message") as message:
+                window.use_history_in_ai()
+                self.assertIn('"status": 200', window.ai_evidence.toPlainText())
+                window.create_review_task()
+            message.assert_called_once_with(window, "Could not create review task", "database is locked")
+            lock.execute("ROLLBACK")
+        self.assertEqual(self.projects(), {"Case 1"})
+
+    def test_project_switch_during_a_job_mixes_no_results(self):
+        self.store_as_before(self.OLD, "Case 12", "Case 1")
+        window = self.window
+        for started, switched, stored, shown in ((self.OLD, "Case 12", self.OLD, False), ("Case 12", self.OLD, "Case 12", False),
+                                                 ("Case\u00a01", self.OLD, "Case 1", False), (self.OLD, "Case\u00a01", self.OLD, False),
+                                                 ("Case\u00a01", "Case\u202f1", "Case 1", True)):
+            for fails in (False, True):
+                with self.subTest(started=ascii(started), switched=ascii(switched), fails=fails):
+                    window.project.setText(started)
+                    count = len(self.store.list_results(stored))
+                    gate = threading.Event()
+                    self.addCleanup(gate.set)
+
+                    def job(cancel):
+                        gate.wait(10)
+                        if fails:
+                            raise RuntimeError("unreachable")
+                        return {"status": 200}
+
+                    with patch.object(ui, "show_message"), patch.object(ui, "LOGGER"):
+                        window._start("web", job, ())
+                        window.project.setText(switched)
+                        gate.set()
+                        self.wait_idle()
+                    self.assertEqual(len(self.store.list_results(stored)), count + (not fails))
+                    self.assertEqual("web" in window.last_records, shown and not fails)
+                    self.assertEqual(bool(window.result_views["web"].toPlainText()), shown)
+                    self.assertEqual(self.shown_projects(), {self.store.project_name(switched)})
+        self.assertEqual(self.projects(), {self.OLD, "Case 12", "Case 1"})
+
+    def test_automatic_run_does_not_change_a_name_that_is_being_typed(self):
+        self.store_as_before(self.OLD, "Local lab")
+        self.store.add_intel_watch("Case 1", "example.com", 60, ["dns"], "9.9.9.9")
+        self.store.add_intel_watch("Local", "example.com", 60, ["dns"], "9.9.9.9")
+        window, field = self.window, self.window.project
+        for typed, rest, project in (("Case\u00a01", "2", self.OLD), ("Local ", "lab", "Local lab")):
+            with self.subTest(typed=ascii(typed)):
+                window.intel_auto.setChecked(True)
+                field.clear()
+                field.setFocus()
+                self.type_text(typed)
+                with patch.object(intel, "collect", side_effect=lambda seed, options, cancel=None: collection(seed)):
+                    window.intel_timer.timeout.emit()
+                    self.assertFalse(field.isEnabled())
+                    self.wait_idle()
+                self.assertEqual(self.shown_projects(), {window.active_project})  # the run is in the project it was read from
+                self.assertIs(window.focusWidget(), field)
+                self.type_text(rest)
+                self.assertEqual((field.text(), self.shown_projects()), (typed + rest, {project}))
+                QTest.keyClick(field, Qt.Key.Key_Return)
+                self.assertEqual((field.text(), window.history.rowCount()), (project, 1))
+
+    def test_intelligence_actions_without_a_project_say_what_is_missing(self):
+        self.window.project.clear()
+        with patch.object(ui, "LOGGER"), patch.object(ui, "show_message") as message:
+            self.window._intel_tick(force=True)
+            self.window.show_intel_graph(None)
+        self.assertEqual([call.args[1:] for call in message.call_args_list],
+                         [("Could not read the watchlist", "Project must be 1–100 printable characters")])
+        self.assertIn("Could not build graph: Project must be", self.window.intel_pivots.toPlainText())
+
+    def test_history_actions_never_ignore_a_click(self):
+        window = self.window
+        self.store.add_result(PROJECT, "web", {"status": 200})
+        window.refresh_history()
+        window.history.selectRow(0)
+        self.app.processEvents()
+        window.history_record["project"] = "Other"
+        with patch.object(ui, "show_message") as message:
+            window.history_task.click()
+            window.history_ai.click()
+        text = "The selected result belongs to another project. Select it again in History."
+        self.assertEqual([call.args[1:] for call in message.call_args_list],
+                         [("Could not create review task", text), ("Could not prepare AI input", text)])
+        self.assertEqual((self.store.list_tasks(PROJECT), window.ai_evidence.toPlainText()), ([], ""))
 
 
 @unittest.skipUnless(QT_AVAILABLE, "Install project dependencies for GUI tests")

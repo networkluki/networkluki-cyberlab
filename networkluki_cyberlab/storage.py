@@ -127,6 +127,14 @@ def _is_sha256(value: object) -> bool:
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
 
 
+def _stored_text(value: bytes) -> str | bytes:
+    """Keep damaged text that is not UTF-8 as bytes, so that its row can still be listed and fails verification."""
+    try:
+        return value.decode("utf-8")
+    except UnicodeDecodeError:
+        return value
+
+
 def _custody_hash(event: dict) -> str:
     """Hash a canonical encoding of every custody field, including the previous hash."""
     canonical = json.dumps({field: event[field] for field in _CUSTODY_FIELDS}, sort_keys=True,
@@ -521,8 +529,10 @@ class Store:
             connection.close()
 
     def list_custody_events(self, project: str) -> list[dict]:
+        """Return the log as it is stored; in a damaged database any value can have an unexpected type."""
         project = self.project_name(project)
         connection = self._connect()
+        connection.text_factory = _stored_text
         try:
             rows = connection.execute(
                 "SELECT project, sequence, created_at, action, examiner, evidence, evidence_sha256, note, "

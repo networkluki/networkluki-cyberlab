@@ -174,6 +174,7 @@ SWEDISH: dict[str, str] = {
     "Choose an input": "Välj indata",
     "Choose the local file or folder before starting.": "Välj den lokala filen eller mappen innan du startar.",
     "Project name required": "Projektnamn krävs",
+    "Could not open the project": "Kunde inte öppna projektet",
     "Enter a project name before starting the analysis.": "Ange ett projektnamn innan analysen startar.",
     "Could not save the result": "Kunde inte spara resultatet",
     "Could not complete the analysis": "Kunde inte slutföra analysen",
@@ -346,6 +347,8 @@ SWEDISH: dict[str, str] = {
     "Could not read history: {error}": "Kunde inte läsa historiken: {error}",
     "Results: {count} · {project}": "Resultat: {count} · {project}",
     "Could not create review task": "Kunde inte skapa granskningsuppgiften",
+    "The selected result belongs to another project. Select it again in History.":
+        "Det valda resultatet hör till ett annat projekt. Välj det igen i Historik.",
     "Review task added": "Granskningsuppgift tillagd",
 
     # Module names shown in History
@@ -715,6 +718,7 @@ SWEDISH: dict[str, str] = {
     "Could not add watch": "Kunde inte lägga till bevakningen",
     "Seed added to watchlist": "Startpunkten lades till i bevakningslistan",
     "Could not update watchlist": "Kunde inte uppdatera bevakningslistan",
+    "Could not read the watchlist": "Kunde inte läsa bevakningslistan",
     "No watchlist item is due": "Inget objekt i bevakningslistan har förfallit",
     "Could not read intelligence data: {error}": "Kunde inte läsa infrastrukturdata: {error}",
     "Could not build graph: {error}": "Kunde inte bygga grafen: {error}",
