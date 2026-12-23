@@ -53,6 +53,27 @@ def _snapshot_changes(before: os.stat_result, after: os.stat_result) -> str:
     )
 
 
+def _open_quietly(path: str | Path, flags: int, dir_fd: int | None = None) -> int:
+    """Open for reading without updating the last-access time where the system allows it."""
+    noatime = getattr(os, "O_NOATIME", 0)
+    if noatime:
+        try:
+            return os.open(path, flags | noatime, dir_fd=dir_fd)
+        except PermissionError:
+            pass  # Linux reserves O_NOATIME for the file's owner; read it the ordinary way.
+    return os.open(path, flags, dir_fd=dir_fd)
+
+
+def _access_time_kept(stream: BinaryIO, before: os.stat_result) -> bool:
+    """Tell whether reading certainly left the last-access time alone; False means it may have changed."""
+    noatime = getattr(os, "O_NOATIME", 0)
+    if not noatime:
+        return False
+    import fcntl  # POSIX only; every system with O_NOATIME has it.
+    return bool(fcntl.fcntl(stream.fileno(), fcntl.F_GETFL) & noatime) \
+        and os.fstat(stream.fileno()).st_atime_ns == before.st_atime_ns
+
+
 @contextmanager
 def _open_regular(path: str, max_bytes: int | None = None) -> Iterator[tuple[Path, BinaryIO, os.stat_result]]:
     if not isinstance(path, str) or not path or "\x00" in path:
@@ -74,7 +95,7 @@ def _open_regular(path: str, max_bytes: int | None = None) -> Iterator[tuple[Pat
     flags |= getattr(os, "O_NOFOLLOW", 0)
     # Prevent blocking if a regular path is replaced with a FIFO before open.
     flags |= getattr(os, "O_NONBLOCK", 0)
-    descriptor = os.open(source, flags)
+    descriptor = _open_quietly(source, flags)
     try:
         opened = os.fstat(descriptor)
         if not stat.S_ISREG(opened.st_mode):

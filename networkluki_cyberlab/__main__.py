@@ -24,7 +24,7 @@ def smoke_test(report_path: Path) -> int:
     from .ui import MainWindow
     from .operations import collect_system_snapshot
     from .development import inspect_project, inspect_source
-    from .forensic_lab import acquire_evidence, case_report, verify_evidence
+    from .forensic_lab import acquire_evidence, analyze_memory_image, case_report, verify_evidence
     from .intel import pivots
     from . import dnssec, themes
     from .ui import PAGE_NAMES
@@ -109,6 +109,11 @@ def smoke_test(report_path: Path) -> int:
                                                      store.list_results("Packaging verification"),
                                                      store.list_custody_events("Packaging verification"), chain):
                 raise RuntimeError("Packaged case report failed")
+            memory = root / "memory.raw"  # the border of UTF-16 text is judged with codecs that the bundle must contain
+            memory.write_bytes(b"\0\0" + "\u5730\u574010.20.30.40".encode("utf-16-le") + b"\0\0")
+            found = analyze_memory_image(str(memory))["indicators"]["ipv4"]["items"]
+            if [item["value"] for item in found] != ["10.20.30.40"]:
+                raise RuntimeError("Packaged memory image scan failed")
             for addresses in (["192.0.2.10"], ["192.0.2.20"]):  # offline: no source is contacted
                 store.ingest_intel("Packaging verification", {
                     "seed": {"kind": "domain", "value": "example.com"},
@@ -135,7 +140,7 @@ def smoke_test(report_path: Path) -> int:
                            "checks": ["desktop", "footer", "hashing", "sqlite", "json_export",
                                       "tasks", "system_snapshot", "development", "code_review",
                                       "json_formatting", "text_comparison", "evidence_integrity",
-                                      "custody_chain", "case_report", "intel_graph_history", "dnssec_crypto",
+                                      "custody_chain", "case_report", "memory_scan", "intel_graph_history", "dnssec_crypto",
                                       "interface_language", "theme"],
                            "ollama_inference_tested": False})
     except Exception as exc:
@@ -167,14 +172,19 @@ def main() -> int:
     if args.smoke_test is not None:
         return smoke_test(args.smoke_test)
     if args.intel_collect_due:
+        import sqlite3
         from .intel import collect_due
         from .storage import Store
         try:
             store = Store()
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, sqlite3.Error) as exc:
             print(f"Could not open the CyberLab data directory: {exc}", file=sys.stderr)
             return 1
-        failures = collect_due(store, log=lambda line: print(line, flush=True))
+        try:
+            failures = collect_due(store, log=lambda line: print(line, flush=True))
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            print(f"Infrastructure-intel collection stopped: {exc}", file=sys.stderr)
+            return 1
         return 1 if failures else 0
     if args.collect_snapshot is not None:
         from .operations import collect_system_snapshot

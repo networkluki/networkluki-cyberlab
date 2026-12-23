@@ -1,0 +1,7 @@
+# Direct build inputs of the native packages. PySide6-Essentials comes from
+# pyproject.toml. docs/BUILDING.md explains how to regenerate the hashed
+# requirements-windows.txt and requirements-debian.txt from these files.
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.10
+# Build backend for the project itself, installed with --no-build-isolation.
+setuptools>=77

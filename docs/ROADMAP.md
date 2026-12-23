@@ -2,9 +2,9 @@
 
 ## Current release
 
-Version 0.3.0 adds an English or Swedish interface and a dark or light theme to the 0.2.0 workspace. Version 0.2.0 brought daily tasks, server observations, development review, bounded Python code review, local JSON/text utilities, a Digital Forensics Intelligence Lab, infrastructure intelligence, and an optional AI assistant into the existing desktop workbench. Network checks, web/TLS observations, file hashing, static binary inspection, project labels, and JSON history remain available. The intended targets are Windows, Linux, and macOS; intended support is distinct from verified behavior.
+Version 0.3.1 corrects the defects that a code review of 0.3.0 confirmed; it adds no pages. Version 0.3.0 added an English or Swedish interface and a dark or light theme to the 0.2.0 workspace. Version 0.2.0 brought daily tasks, server observations, development review, bounded Python code review, local JSON/text utilities, a Digital Forensics Intelligence Lab, infrastructure intelligence, and an optional AI assistant into the existing desktop workbench. Network checks, web/TLS observations, file hashing, static binary inspection, project labels, and JSON history remain available. The intended targets are Windows, Linux, and macOS; intended support is distinct from verified behavior.
 
-Version 0.3.0 is distributed as Windows x64 and Debian 13 amd64 installers that the release workflow tests, installs and smoke-tests before publishing. The earlier 0.2.0 release has no language or theme selectors, and 0.1.2 does not contain the workspace pages. macOS remains source-only and unverified. See [VERIFICATION.md](VERIFICATION.md) for evidence of actual checks and [BUILDING.md](BUILDING.md) for build mechanics.
+Version 0.3.1 is distributed as Windows x64 and Debian 13 amd64 installers that the release workflow tests, installs and smoke-tests before publishing. The earlier 0.2.0 release has no language or theme selectors, and 0.1.2 does not contain the workspace pages. macOS remains source-only and unverified. See [VERIFICATION.md](VERIFICATION.md) for evidence of actual checks and [BUILDING.md](BUILDING.md) for build mechanics.
 
 ## Architecture
 
@@ -18,7 +18,7 @@ Version 0.3.0 is distributed as Windows x64 and Debian 13 amd64 installers that 
 | AI | Optional loopback Ollama API client, explicitly reviewed evidence | External downloaded model with cloud disabled; unverified text only |
 | Background jobs | Worker threads and cooperative cancellation | Core limits remain independent of UI validation |
 | Forensics lab | Standard-library evidence hashing, disk/memory image triage, metadata, MACB timelines, hash-chained custody log, Markdown case reports | Read-only bounded parsers; no file enumeration inside images, process reconstruction, container formats or signatures |
-| Infrastructure intel | Standard-library DNS and HTTPS clients, allow-listed DNS/RDAP/CT/RIPEstat sources, change-based graph history, QGraphicsView graph, watchlist and headless collection | Passive by default, one level deep, rate limited and budgeted; DNSSEC validated for the seed domain only, no passive-DNS history or bulk enumeration |
+| Infrastructure intel | Standard-library DNS and HTTPS clients, allow-listed DNS/RDAP/CT/RIPEstat sources, change-based graph history, QGraphicsView graph, watchlist and headless collection | Passive by default, one level deep, rate limited and budgeted; DNSSEC validated for the seed domain and its CNAME targets only, no passive-DNS history or bulk enumeration |
 | Results | Local SQLite and JSON export; pre-workspace migration backup | Unencrypted observations, not signed reports |
 
 The core and headless snapshot collector use the Python standard library without GUI dependencies. See [WORKSPACE.md](WORKSPACE.md) for implemented limits. Real-model inference has not been tested; AI validation currently uses fixtures.
@@ -38,7 +38,7 @@ The following work is **planned**, not implemented:
 | 7 | Security tool adapters | Start with Nmap XML import, then bounded optional Nmap profiles, YARA analysis, TShark file imports, and Ghidra static-analysis links; no arbitrary shell-command field |
 | 8 | Reviewable reports | Case reports with evidence hashes, custody log and timeline exist in the Forensics lab; add signing of reports and custody head hashes, analyst interpretation fields and comparisons |
 | 9 | Deeper forensic parsing | Optional, version-pinned adapters for E01/qcow2 conversion, file-system enumeration (for example The Sleuth Kit) and Volatility 3, with documented resource limits and no arbitrary command field |
-| 10 | Infrastructure intel depth | DNSSEC validation of CNAME targets and related names, updatable root trust anchors (RFC 5011 or signed IANA anchors), configurable source terms acknowledgement, and optional API-key sources (for example passive DNS) through stored credentials with explicit scoping |
+| 10 | Infrastructure intel depth | DNSSEC validation of related names (name servers, mail exchangers, reverse DNS), updatable root trust anchors (RFC 5011 or signed IANA anchors), configurable source terms acknowledgement, and optional API-key sources (for example passive DNS) through stored credentials with explicit scoping |
 
 Nmap, TShark, YARA, and Ghidra are not bundled or executed. The current binary page displays static signatures, bytes, and strings; it does not disassemble or decompile files.
 

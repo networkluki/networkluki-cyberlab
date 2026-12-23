@@ -1,12 +1,24 @@
-# Workspace guide — 0.3.0
+# Workspace guide — 0.3.1
 
 The workspace brings daily work, server observations, and development review into one project context. The existing Network, Web / TLS, File analysis, Binary analysis, and History pages remain available. The interface can be switched between English and Swedish and between a dark and a light theme; see [interface language and theme](../README.md#interface-language-and-theme). The footer retains `Skapat av Luki Hackwell` and `Powered by networkluki.com` in every language.
 
-This guide describes CyberLab 0.3.0. Releases up to 0.1.2 do not contain these workspace features, and 0.2.0 does not have the language and theme selectors. Check [VERIFICATION.md](VERIFICATION.md) and the verification reports attached to each release for actual validation status. The Forensics lab and Infrastructure intel pages have their own guides: [FORENSICS_LAB.md](FORENSICS_LAB.md) and [INFRASTRUCTURE_INTEL.md](INFRASTRUCTURE_INTEL.md).
+This guide describes CyberLab 0.3.1. Releases up to 0.1.2 do not contain these workspace features, and 0.2.0 does not have the language and theme selectors. Check [VERIFICATION.md](VERIFICATION.md) and the verification reports attached to each release for actual validation status. The Forensics lab and Infrastructure intel pages have their own guides: [FORENSICS_LAB.md](FORENSICS_LAB.md) and [INFRASTRUCTURE_INTEL.md](INFRASTRUCTURE_INTEL.md).
+
+## Overview, tables and status
+
+The Overview counts the results it shows for the project. **Network and web results** counts network and web checks only; **File, forensic and binary results** counts file, binary and Forensics lab results. All other results, including Infrastructure intel, snapshots, log reviews, source reviews, utilities and AI answers, are part of the total only.
+
+Changing the language, finishing a job or an automatic watchlist run updates the tables without losing the selected row, the open result or its scroll position. While a job runs, the inputs are locked; afterwards the keyboard focus returns to the field you were in, unless you have moved it. Text typed while the inputs are locked is not entered. The verdict of **Verify chain** stays visible until the custody log or the project changes; it describes the log as it was when you chose the button.
+
+When the window is too narrow for a status message in the header, the message ends in an ellipsis, and its tooltip shows all of it. A failure in a watchlist run that the app started by itself opens no dialog: it is shown in the status, with the Infrastructure intel result, and as the latest problem in the **Watchlist** tab. Failures in runs you start yourself open a dialog.
+
+The Tab key moves between controls, also out of tables and text fields, and the arrow keys move inside a table. Graph entities are not in the tab order: enter a name in the graph's search field and press Enter to select that entity and show its details.
 
 ## Daily tasks
 
 Choose a project label, enter a title, select Daily work, Server operations, or Development, and optionally enter a due date as `YYYY-MM-DD`. Add the task explicitly, then mark it done or reopen it as work progresses. Due dates are calendar dates; overdue counts use the computer's local date.
+
+A project label typed or pasted with no-break spaces or invisible characters means the project with ordinary spaces, on every page. The header keeps the label as you enter it and shows the stored label when you leave the field, press Enter or start a job; an automatic watchlist run does not change it. A project that 0.3.0 or earlier already saved under exactly such a label keeps it, and its results stay available when you type or paste that label.
 
 A project can contain at most **1,000 tasks**, including completed tasks. The table displays the latest 200. Tasks are local checklist records, without reminders, scheduled execution, or automatic system changes.
 
@@ -82,7 +94,7 @@ The default endpoint is `http://127.0.0.1:11434`. Only literal loopback HTTP add
 4. Confirm that you reviewed the text and disabled Ollama cloud features, then choose **Generate explanation**. Editing the endpoint, model, question, or evidence clears confirmation.
 5. Treat the answer as an unverified draft and check its factual claims and references against the original evidence. Prompts and model output never execute commands or make changes.
 
-Questions are limited to **2,000 characters** and evidence to **24,000 UTF-8 bytes**. Requests have a **60-second overall limit**, a **3-second connection limit**, **64 KiB** of response-header budget, and a **1 MiB** response-body limit. Responses must be complete JSON with at most **64,000 answer characters**. A cold or large model may exceed these limits. Listing models accepts at most 128 entries.
+Questions are limited to **2,000 characters** and evidence to **24,000 UTF-8 bytes**. Requests have a **60-second overall limit**, a **3-second connection limit**, **64 KiB** of response-header budget, and a **1 MiB** response-body limit. Responses must be complete JSON with at most **64,000 answer characters**. An answer is limited to **512 output tokens**: a longer one is cut off, starts with an "Incomplete answer" notice and lists the cut in its limitations. A reasoning model can use the whole limit before it answers, which is reported as an error. CyberLab does not set or check the model's context size, so Ollama may drop part of a long input; choose a smaller excerpt if the answer seems to ignore evidence. A cold or large model may exceed these limits. Listing models accepts at most 128 entries.
 
 Successful AI results save the exact `input_evidence`, `question`, `response`, model, endpoint, and evidence SHA-256 in the local database **without encryption**. The hash identifies submitted evidence text, not its accuracy. Sending sanitized evidence does not remove an unsanitized original result from History. The model can still be wrong or influenced by malicious source text; the system prompt is guidance, not a proof against prompt injection. **A real model has not been tested for this preview; AI protocol and error handling were exercised with fixtures.**
 

@@ -30,10 +30,11 @@ QListWidget#navigation::item:selected {{ background: {nav_selected}; color: {nav
 QListWidget#navigation::item:hover {{ background: {nav_hover}; }}
 QLineEdit, QPlainTextEdit, QComboBox {{ background: {input}; border: 1px solid {input_border};
                           border-radius: 7px; padding: 9px; selection-background-color: {selection}; }}
+QLineEdit, QPlainTextEdit {{ placeholder-text-color: {muted}; }}
 QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus {{ border: 1px solid {focus}; }}
 QComboBox QAbstractItemView {{ background: {popup}; color: {popup_text}; selection-background-color: {selection}; }}
 QComboBox::drop-down {{ border: none; width: 22px; }}
-QLineEdit:disabled {{ color: {input_disabled_text}; }}
+QLineEdit:disabled {{ color: {input_disabled_text}; placeholder-text-color: {input_disabled_text}; }}
 QPushButton {{ background: {button}; border: 1px solid {button_border}; border-radius: 7px;
               padding: 10px 15px; color: {button_text}; font-weight: 600; }}
 QPushButton:hover {{ background: {button_hover}; border-color: {button_hover_border}; }}
@@ -103,13 +104,13 @@ _STYLE_COLORS = {
 # Colors drawn with QPainter in the infrastructure graph, outside the style sheet.
 GRAPH_COLORS = {
     "dark": {
-        "background": "#0a1422", "edge": "#3c5a78", "edge_ended": "#56677d", "node_outline": "#0b1220",
+        "background": "#0a1422", "edge": "#4b7096", "edge_ended": "#56677d", "node_outline": "#0b1220",
         "focus_outline": "#f1f7ff", "caption": "#c9d6e4", "unknown": "#aaaabb",
         "kinds": {"domain": "#63decb", "ip": "#6aa7ff", "prefix": "#9b8cff", "netblock": "#c08cff",
                   "asn": "#f2b84b", "organization": "#f27a7a", "certificate": "#8fd16a"},
     },
     "light": {
-        "background": "#fbfcfe", "edge": "#8299b1", "edge_ended": "#a9b6c4", "node_outline": "#ffffff",
+        "background": "#fbfcfe", "edge": "#687a8e", "edge_ended": "#848e99", "node_outline": "#ffffff",
         "focus_outline": "#0d1b2a", "caption": "#22344a", "unknown": "#66778a",
         "kinds": {"domain": "#0b7568", "ip": "#2463c4", "prefix": "#5b4bc4", "netblock": "#8a3fc0",
                   "asn": "#8a5a00", "organization": "#c03535", "certificate": "#3f7a1f"},

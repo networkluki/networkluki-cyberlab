@@ -1,0 +1,430 @@
+[
+ {
+  "id": 1,
+  "project": "Case",
+  "module": "evidence",
+  "created_at": "2026-11-20T10:00:00+00:00",
+  "result": {
+   "source_path": "/evidence/case/disk.raw",
+   "name": "disk.raw",
+   "size_bytes": 4194304,
+   "modified_utc": "2023-11-14T22:13:20+00:00",
+   "operation": "acquisition",
+   "sha256": "c2f13d93f27014a80013e5bc4d9cf945e28a60b75250913fb201e1133ac289fe",
+   "bytes_hashed": 4194304,
+   "detected_type": "Unknown",
+   "acquired_at": "2026-12-22T22:00:42.798536+00:00",
+   "limitations": [
+    "The baseline describes this file as read now; it does not prove how the file was collected or that it matches the original source medium.",
+    "Use a hardware or software write blocker when imaging original media."
+   ]
+  }
+ },
+ {
+  "id": 2,
+  "project": "Case",
+  "module": "evidence",
+  "created_at": "2026-11-20T10:00:01+00:00",
+  "result": {
+   "source_path": "/evidence/case/copy.raw",
+   "name": "copy.raw",
+   "size_bytes": 7,
+   "modified_utc": "2023-11-14T22:13:20+00:00",
+   "operation": "verification",
+   "sha256": "d67e2e944994496c8d8ec76eed0cf9f09679448d584b532bebf941852a37f5ed",
+   "expected_sha256": "c2f13d93f27014a80013e5bc4d9cf945e28a60b75250913fb201e1133ac289fe",
+   "outcome": "mismatch",
+   "bytes_hashed": 7,
+   "detected_type": "Unknown",
+   "verified_at": "2026-12-22T22:00:42.798877+00:00",
+   "interpretation": "MISMATCH: the content differs from the recorded baseline. Preserve both and investigate before relying on this evidence."
+  }
+ },
+ {
+  "id": 3,
+  "project": "Case",
+  "module": "disk_image",
+  "created_at": "2026-11-20T10:00:02+00:00",
+  "result": {
+   "source_path": "/evidence/case/disk.raw",
+   "name": "disk.raw",
+   "size_bytes": 4194304,
+   "modified_utc": "2023-11-14T22:13:20+00:00",
+   "operation": "disk_image",
+   "image_format": "raw (assumed)",
+   "partition_scheme": "GPT",
+   "partitions": [
+    {
+     "index": 1,
+     "type_guid": "0fc63daf-8483-4772-8e79-3d69d8477de4",
+     "type": "Linux filesystem",
+     "unique_guid": "11111111-2222-3333-4444-555555555555",
+     "name": "root|fs",
+     "first_lba": 2048,
+     "last_lba": 4095,
+     "start_offset": 1048576,
+     "size_bytes": 1048576,
+     "attributes": "0x0000000000000000",
+     "beyond_image_end": false
+    }
+   ],
+   "gpt": {
+    "sector_bytes": 512,
+    "valid": true,
+    "problems": [],
+    "disk_guid": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+    "backup_header_lba": 8191,
+    "backup_header_within_image": true,
+    "entries_declared": 128,
+    "entries_truncated": false,
+    "partitions": [
+     {
+      "index": 1,
+      "type_guid": "0fc63daf-8483-4772-8e79-3d69d8477de4",
+      "type": "Linux filesystem",
+      "unique_guid": "11111111-2222-3333-4444-555555555555",
+      "name": "root|fs",
+      "first_lba": 2048,
+      "last_lba": 4095,
+      "start_offset": 1048576,
+      "size_bytes": 1048576,
+      "attributes": "0x0000000000000000",
+      "beyond_image_end": false
+     }
+    ]
+   },
+   "mbr_signature": true,
+   "filesystems": [
+    {
+     "location": "partition 1",
+     "offset": 1048576,
+     "filesystem": "ext4",
+     "block_bytes": 1024,
+     "inodes": 0,
+     "blocks": 0,
+     "uuid": "00000000-0000-0000-0000-000000000000",
+     "volume_label": "rootfs",
+     "last_mounted_path": "",
+     "last_mount_utc": "2023-11-14T22:13:20+00:00",
+     "last_write_utc": "2023-11-14T22:15:00+00:00",
+     "last_check_utc": null,
+     "created_utc": null,
+     "mount_count": 0,
+     "state": "not cleanly unmounted"
+    }
+   ],
+   "filesystem_probes_truncated": false,
+   "limitations": [
+    "Only partition tables and filesystem headers were read; files inside filesystems are not enumerated.",
+    "To review file-level activity, mount a verified copy read-only (ro,noexec,nodev,nosuid) and run Timeline.",
+    "Header timestamps are values recorded by the filesystem and can be wrong or manipulated."
+   ]
+  }
+ },
+ {
+  "id": 4,
+  "project": "Case",
+  "module": "memory",
+  "created_at": "2026-11-20T10:00:03+00:00",
+  "result": {
+   "source_path": "/evidence/case/memory.raw",
+   "name": "memory.raw",
+   "size_bytes": 73,
+   "modified_utc": "2023-11-14T22:13:20+00:00",
+   "operation": "memory_image",
+   "image": {
+    "format": "raw or unknown",
+    "note": "No container header recognized; treated as raw physical memory."
+   },
+   "bytes_scanned": 73,
+   "scan_truncated": false,
+   "indicators": {
+    "urls": {
+     "unique": 1,
+     "omitted_occurrences": 0,
+     "items": [
+      {
+       "value": "http://c2.example/a?[query redacted]",
+       "first_offset": 1,
+       "count": 1,
+       "encoding": "ascii"
+      }
+     ]
+    },
+    "ipv4": {
+     "unique": 1,
+     "omitted_occurrences": 0,
+     "items": [
+      {
+       "value": "8.8.8.8",
+       "first_offset": 25,
+       "count": 1,
+       "scope": "public"
+      }
+     ]
+    },
+    "emails": {
+     "unique": 1,
+     "omitted_occurrences": 0,
+     "items": [
+      {
+       "value": "a@b.example",
+       "first_offset": 33,
+       "count": 1
+      }
+     ]
+    }
+   },
+   "review_signals": [],
+   "private_key_markers": {
+    "offsets": [
+     45
+    ],
+    "note": "Only offsets are recorded; key material is never copied into results."
+   },
+   "limitations": [
+    "This is a byte-level indicator scan, not structure-aware memory analysis: no processes, network connections, handles or kernel objects are reconstructed.",
+    "Use a dedicated framework such as Volatility 3 on a verified copy for process-level analysis.",
+    "Indicators are candidates: IPv4 matches include version numbers and stale freed memory.",
+    "URL queries, fragments and embedded credentials are redacted in results.",
+    "Only the first 1,073,741,824 bytes are scanned."
+   ]
+  }
+ },
+ {
+  "id": 5,
+  "project": "Case",
+  "module": "metadata",
+  "created_at": "2026-11-20T10:00:04+00:00",
+  "result": {
+   "source_path": "/evidence/case/photo.jpg",
+   "name": "photo.jpg",
+   "size_bytes": 216,
+   "modified_utc": "2023-11-14T22:13:20+00:00",
+   "operation": "metadata",
+   "sha256": "546f31846a4089cd503c03051a411f4743955ccd0e0d289e5ef2a65af8638aff",
+   "detected_type": "JPEG",
+   "filesystem_metadata": {
+    "mode": "-rw-r--r--",
+    "inode": 1000,
+    "links": 1,
+    "modified_utc": "2023-11-14T22:13:20+00:00",
+    "accessed_utc": "2023-11-14T22:13:20+00:00",
+    "uid": 1000,
+    "gid": 1000,
+    "metadata_changed_utc": "2026-12-22T22:00:42.799707+00:00"
+   },
+   "embedded_metadata": {
+    "camera_make": "ExampleCam",
+    "camera_model": "Model\\u000aX",
+    "gps": {
+     "latitude": 59.325,
+     "longitude": -18.066667,
+     "gps_date": null
+    },
+    "comment": "comment"
+   },
+   "limitations": [
+    "Embedded metadata is author-controlled and trivially edited; corroborate it with independent sources.",
+    "EXIF/PDF times often lack a timezone; they are reported as recorded.",
+    "Filesystem times describe this copy, which may differ from the original medium."
+   ]
+  }
+ },
+ {
+  "id": 6,
+  "project": "Case",
+  "module": "metadata",
+  "created_at": "2026-11-20T10:00:05+00:00",
+  "result": {
+   "source_path": "/evidence/case/doc.pdf",
+   "name": "doc.pdf",
+   "size_bytes": 156,
+   "modified_utc": "2023-11-14T22:13:20+00:00",
+   "operation": "metadata",
+   "sha256": "1b88c10053ba6dac91e3de2aae39fcbc69490eae2eb3151776abb6358fbd5b71",
+   "detected_type": "PDF",
+   "filesystem_metadata": {
+    "mode": "-rw-r--r--",
+    "inode": 1000,
+    "links": 1,
+    "modified_utc": "2023-11-14T22:13:20+00:00",
+    "accessed_utc": "2023-11-14T22:13:20+00:00",
+    "uid": 1000,
+    "gid": 1000,
+    "metadata_changed_utc": "2026-12-22T22:00:42.799990+00:00"
+   },
+   "embedded_metadata": {
+    "pdf_info": {
+     "title": "Bookmark",
+     "creationdate": "D:20240102030405Z00'00'"
+    },
+    "pdf_signals": {},
+    "pdf_note": "Info dictionary values from the latest uncompressed occurrence; values inside compressed object streams and XMP packets are not decoded. Signals are name counts in examined regions only."
+   },
+   "limitations": [
+    "Embedded metadata is author-controlled and trivially edited; corroborate it with independent sources.",
+    "EXIF/PDF times often lack a timezone; they are reported as recorded.",
+    "Filesystem times describe this copy, which may differ from the original medium."
+   ]
+  }
+ },
+ {
+  "id": 7,
+  "project": "Case",
+  "module": "timeline",
+  "created_at": "2026-11-20T10:00:06+00:00",
+  "result": {
+   "operation": "timeline",
+   "source_path": "/evidence/case",
+   "name": "case",
+   "entries_examined": 5,
+   "truncated": false,
+   "skipped": {},
+   "event_rows": 15,
+   "earliest_utc": "2023-11-14T22:13:20+00:00",
+   "latest_utc": "2026-12-22T22:00:42.800044+00:00",
+   "busiest_days": [
+    {
+     "date": "2026-12-22",
+     "rows": 10
+    },
+    {
+     "date": "2023-11-14",
+     "rows": 5
+    }
+   ],
+   "timeline": [
+    {
+     "time": "2023-11-14T22:13:20+00:00",
+     "macb": "M...",
+     "path": "copy.raw",
+     "kind": "file",
+     "size_bytes": 7
+    },
+    {
+     "time": "2023-11-14T22:13:20+00:00",
+     "macb": "M...",
+     "path": "disk.raw",
+     "kind": "file",
+     "size_bytes": 4194304
+    },
+    {
+     "time": "2023-11-14T22:13:20+00:00",
+     "macb": "M...",
+     "path": "doc.pdf",
+     "kind": "file",
+     "size_bytes": 156
+    },
+    {
+     "time": "2023-11-14T22:13:20+00:00",
+     "macb": "M...",
+     "path": "memory.raw",
+     "kind": "file",
+     "size_bytes": 73
+    },
+    {
+     "time": "2023-11-14T22:13:20+00:00",
+     "macb": "M...",
+     "path": "photo.jpg",
+     "kind": "file",
+     "size_bytes": 216
+    },
+    {
+     "time": "2026-12-22T22:00:42.778112+00:00",
+     "macb": "..C.",
+     "path": "disk.raw",
+     "kind": "file",
+     "size_bytes": 4194304
+    },
+    {
+     "time": "2026-12-22T22:00:42.780501+00:00",
+     "macb": ".A..",
+     "path": "disk.raw",
+     "kind": "file",
+     "size_bytes": 4194304
+    },
+    {
+     "time": "2026-12-22T22:00:42.798688+00:00",
+     "macb": "..C.",
+     "path": "copy.raw",
+     "kind": "file",
+     "size_bytes": 7
+    },
+    {
+     "time": "2026-12-22T22:00:42.798808+00:00",
+     "macb": ".A..",
+     "path": "copy.raw",
+     "kind": "file",
+     "size_bytes": 7
+    },
+    {
+     "time": "2026-12-22T22:00:42.799291+00:00",
+     "macb": "..C.",
+     "path": "memory.raw",
+     "kind": "file",
+     "size_bytes": 73
+    },
+    {
+     "time": "2026-12-22T22:00:42.799346+00:00",
+     "macb": ".A..",
+     "path": "memory.raw",
+     "kind": "file",
+     "size_bytes": 73
+    },
+    {
+     "time": "2026-12-22T22:00:42.799707+00:00",
+     "macb": "..C.",
+     "path": "photo.jpg",
+     "kind": "file",
+     "size_bytes": 216
+    },
+    {
+     "time": "2026-12-22T22:00:42.799766+00:00",
+     "macb": ".A..",
+     "path": "photo.jpg",
+     "kind": "file",
+     "size_bytes": 216
+    },
+    {
+     "time": "2026-12-22T22:00:42.799990+00:00",
+     "macb": "..C.",
+     "path": "doc.pdf",
+     "kind": "file",
+     "size_bytes": 156
+    },
+    {
+     "time": "2026-12-22T22:00:42.800044+00:00",
+     "macb": ".A..",
+     "path": "doc.pdf",
+     "kind": "file",
+     "size_bytes": 156
+    }
+   ],
+   "legend": "MACB: M=content modified, A=accessed, C=metadata changed (POSIX), B=created/birth where available.",
+   "limitations": [
+    "Only filesystem metadata was read; file contents were not opened.",
+    "Access times are often disabled or coarse (noatime/relatime) and listing directories can update them on writable mounts. Mount evidence read-only.",
+    "Times of a copy reflect the copy operation unless the tool preserved them.",
+    "At most 1,000 entries and 32 directory levels."
+   ]
+  }
+ },
+ {
+  "id": 8,
+  "project": "Case",
+  "module": "assistant",
+  "created_at": "2026-11-20T10:01:00+00:00",
+  "result": {
+   "module": "assistant",
+   "endpoint": "http://127.0.0.1:11434",
+   "model": "llama3.2:3b",
+   "response": "Hypothesis 1\n\n- observed fact",
+   "question": "q",
+   "input_evidence": "e",
+   "input_sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+   "verification": "unverified_ai",
+   "limitations": []
+  }
+ }
+]

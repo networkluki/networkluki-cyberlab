@@ -11,7 +11,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import socket
 import struct
 import subprocess
 import tempfile
@@ -20,6 +19,7 @@ import unittest
 from unittest import mock
 
 from networkluki_cyberlab import dnssec, intel
+from tests.loopback import bind_udp_and_tcp
 
 FIXTURE = json.loads(Path(__file__).with_name("fixtures").joinpath("dnssec_bind.json").read_text(encoding="utf-8"))
 RESPONSES = {key: base64.b64decode(value) for key, value in FIXTURE["responses"].items()}
@@ -62,7 +62,7 @@ def without_records(raw: bytes) -> bytes:
 
 class ChainReplayTests(unittest.TestCase):
     def test_verdicts_match_bind_except_documented_policy(self):
-        self.assertEqual(len(FIXTURE["bind_verdicts"]), 18)
+        self.assertEqual(len(FIXTURE["bind_verdicts"]), 49)
         for domain, bind in FIXTURE["bind_verdicts"].items():
             with self.subTest(domain=domain):
                 result = validate(domain)
@@ -260,13 +260,7 @@ class ReplayResolver:
     """UDP/TCP resolver on loopback answering from the recorded responses, with the query's ID."""
 
     def __init__(self):
-        self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.udp.bind(("127.0.0.1", 0))
-        self.port = self.udp.getsockname()[1]
-        self.tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.tcp.bind(("127.0.0.1", self.port))
-        self.tcp.listen()
+        self.udp, self.tcp, self.port = bind_udp_and_tcp()
         self.flags, self.stop, self.udp_limit, self.tcp_queries = [], threading.Event(), 1232, 0
         threading.Thread(target=self.serve_udp, daemon=True).start()
         threading.Thread(target=self.serve_tcp, daemon=True).start()

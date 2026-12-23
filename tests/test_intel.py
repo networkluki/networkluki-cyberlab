@@ -19,6 +19,7 @@ from unittest import mock
 
 from networkluki_cyberlab import intel
 from networkluki_cyberlab.storage import Store
+from tests.loopback import bind_udp_and_tcp
 
 
 def encode(name):
@@ -38,13 +39,7 @@ class FakeDNS:
 
     def __init__(self, zone, truncate=(), spoof_first=False):
         self.zone, self.truncate, self.spoof_first = zone, set(truncate), spoof_first
-        self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.udp.bind(("127.0.0.1", 0))
-        self.port = self.udp.getsockname()[1]
-        self.tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.tcp.bind(("127.0.0.1", self.port))
-        self.tcp.listen()
+        self.udp, self.tcp, self.port = bind_udp_and_tcp()
         self.queries = []
         self.stop = threading.Event()
         for target in (self._serve_udp, self._serve_tcp):
@@ -190,7 +185,8 @@ def standard_routes(ripestat=None):
                    ("rdap.rir.test", "/autnum/15133"): (200, {"content-type": "application/rdap+json"}, RDAP_ASN),
                    ("crt.sh", "/?q=example.com"): (200, {}, CRTSH)})
     if ripestat is not None:
-        routes[("stat.ripe.net", "/data/announced-prefixes")] = (200, {}, {"data": {"prefixes": [{"prefix": p} for p in ripestat]}})
+        routes[("stat.ripe.net", "/data/announced-prefixes")] = (200, {}, {"status": "ok", "data": {
+            "prefixes": [{"prefix": p} for p in ripestat]}})
     return routes
 
 
@@ -510,12 +506,15 @@ class GraphHistoryTests(IntelTestCase):
         for bad in ({**good, "edges": [{"source": ["domain", "example.com"], "relation": "owns",
                                         "target": ["ip", "192.0.2.1"], "provenance": "dns"}]},
                     {**good, "observations": [{"kind": "person", "value": "x", "provenance": "dns", "payload": {}}]},
-                    {**good, "observations": [{"kind": "domain", "value": "x", "provenance": "dns",
-                                               "payload": {"blob": "x" * (300 * 1024)}}]},
                     {**good, "seed": {"kind": "domain", "value": "bad\nvalue"}}):
             with self.subTest(bad=str(bad)[:80]), self.assertRaises(ValueError):
                 self.store.ingest_intel("Case", bad)
         self.assertEqual(self.store.intel_graph("Case")["nodes"], [])
+        # A value that cannot be stored is a failure of its source only: it is skipped and reported.
+        update = self.store.ingest_intel("Case", {**good, "observations": [
+            {"kind": "domain", "value": "x", "provenance": "dns", "payload": {"blob": "x" * (300 * 1024)}}]})
+        self.assertEqual([(item["source"], item["subject"]) for item in update["skipped"]], [("dns", "x")])
+        self.assertEqual([node["value"] for node in self.store.intel_graph("Case")["nodes"]], ["example.com"])
 
     def test_watchlist_schedule_and_collect_due(self):
         watch = self.store.add_intel_watch("Case", "Example.com", 60, ["dns"], "127.0.0.1")

@@ -38,6 +38,8 @@ QT_SOURCE_MODULES = {
     "WaylandWlShellIntegration", "WlShellIntegration",
 }
 LINUX_DEPENDS = [
+    # TLS checks and the HTTPS sources verify against the system's CA store.
+    "ca-certificates",
     "libgcc-s1", "libstdc++6", "libgl1", "libegl1", "libfontconfig1",
     "libfreetype6", "libdbus-1-3", "libx11-6", "libx11-xcb1", "libxcb1",
     "libxcb-cursor0", "libxcb-icccm4", "libxcb-image0", "libxcb-keysyms1",

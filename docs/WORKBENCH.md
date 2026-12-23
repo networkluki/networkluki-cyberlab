@@ -1,6 +1,6 @@
 # Security, utilities and AI in one workspace
 
-This guide describes the Code review and Utilities pages in CyberLab 0.3.0; both were introduced in 0.2.0.
+This guide describes the Code review and Utilities pages in CyberLab 0.3.1; both were introduced in 0.2.0.
 Releases up to 0.1.2 do not include these pages. Since 0.3.0 the interface can be switched between English and Swedish; see [interface language and theme](../README.md#interface-language-and-theme). The author/powered-by footer is unchanged.
 
 ## One connected workflow
@@ -9,8 +9,9 @@ Releases up to 0.1.2 do not include these pages. Since 0.3.0 the interface can b
    Python code review.
 2. Use Utilities to validate/format JSON or compare two pieces of text. Inputs
    are pasted into the app; original files are not changed.
-3. Choose **Explain with AI** on a result, or select a saved result in History.
-   The selected record becomes editable evidence in the AI assistant.
+3. Choose **Use in AI** on a result, or select a saved result in History and
+   choose **Use in AI** there. The record becomes editable evidence in the AI
+   assistant.
 4. Inspect the evidence, remove anything private, enter a question, load the
    available models from the configured loopback Ollama service and select an
    already downloaded local model. Confirm the request before sending.
@@ -44,7 +45,8 @@ explicitly reported. No source code is executed or imported.
 JSON formatting preserves exact number tokens, including long decimal values,
 large integers and exponents. Duplicate keys and nonstandard numeric constants
 are rejected to avoid silent data loss. Validation checks syntax, not an
-application schema. Text comparison preserves differences in line endings and
+application schema. The Tab key leaves the input fields, so text that contains
+tab characters has to be pasted. Text comparison preserves differences in line endings and
 marks missing final newlines. Neither operation writes back to a source file.
 
 Each input is limited to 128 KiB. JSON nesting is limited to 64 levels. Each diff

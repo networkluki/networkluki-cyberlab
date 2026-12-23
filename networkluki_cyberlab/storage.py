@@ -2,20 +2,25 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import stat
 import sys
 import tempfile
+import unicodedata
 from datetime import date, datetime, timedelta, timezone
 from . import __version__
 from . import intel as _intel
 
 MAX_RESULT_BYTES = 2 * 1024 * 1024
 MAX_HISTORY_BYTES = 16 * 1024 * 1024
+MAX_CASE_RESULTS = 1000
+CASE_MODULES = ("evidence", "disk_image", "memory", "metadata", "timeline", "assistant")
 MAX_TASKS_PER_PROJECT = 1000
 TASK_CATEGORIES = frozenset({"daily", "server", "development"})
 TASK_STATUSES = frozenset({"open", "done"})
@@ -33,6 +38,7 @@ PREFERENCE_NAMES = frozenset({"language", "theme"})
 MAX_PREFERENCE_CHARS = 32
 _CUSTODY_FIELDS = ("project", "sequence", "created_at", "action", "examiner", "evidence",
                    "evidence_sha256", "note", "record_id", "previous_hash")
+_LONE_SURROGATE = re.compile(r"[\ud800-\udfff]")
 
 
 def _invalid_constant(value: str) -> None:
@@ -72,6 +78,61 @@ def _positive_id(value: int, label: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 2**63 - 1:
         raise ValueError(f"{label} must be a positive integer")
     return value
+
+
+def _plain_name(value: str) -> str:
+    """Turn no-break and other special spaces into ordinary ones and drop invisible format characters."""
+    categories = ((char, unicodedata.category(char)) for char in value)
+    return "".join(" " if category.startswith("Z") else char for char, category in categories if category != "Cf")
+
+
+def _escape_surrogates(encoded_json: str) -> str:
+    """Write undecodable file-name bytes as a visible \\uXXXX, like the Forensics lab, so the JSON can be saved as UTF-8."""
+    return _LONE_SURROGATE.sub(lambda match: f"\\\\u{ord(match[0]):04x}", encoded_json)
+
+
+def _comparable_path(value: str) -> str:
+    """One spelling for a path, whether or not its unprintable characters were escaped when it was stored."""
+    return os.path.normcase("".join(char if char.isprintable() else f"\\u{ord(char):04x}" for char in value))
+
+
+def _file_identity(path: str | Path) -> tuple[int, int] | None:
+    try:
+        info = os.stat(path)
+    except (OSError, ValueError):
+        return None
+    return (info.st_dev, info.st_ino) if info.st_ino else None
+
+
+def _is_source(source: object, path: Path) -> bool:
+    """Tell whether path is the file a stored source_path refers to, by name or as the same file on disk."""
+    if not isinstance(source, str) or not source:
+        return False
+    stored = _comparable_path(source)
+    names = {_comparable_path(str(path)), _comparable_path(str(path.resolve()))}
+    if stored in names:
+        return True
+    if not path.exists():
+        return False
+    # The Forensics lab cuts stored paths at 1,024 characters.
+    start = stored.removesuffix(" [truncated]")
+    if start != stored and len(stored) >= 1024 and any(name.startswith(start) for name in names):
+        return True
+    identity = _file_identity(path)
+    unescaped = re.sub(r"\\u([0-9a-f]{4})", lambda match: chr(int(match[1], 16)), source)
+    return identity is not None and identity in (_file_identity(source), _file_identity(unescaped))
+
+
+def _is_sha256(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def _stored_text(value: bytes) -> str | bytes:
+    """Keep damaged text that is not UTF-8 as bytes, so that its row can still be listed and fails verification."""
+    try:
+        return value.decode("utf-8")
+    except UnicodeDecodeError:
+        return value
 
 
 def _custody_hash(event: dict) -> str:
@@ -276,6 +337,22 @@ class Store:
         connection.execute("PRAGMA foreign_keys = ON")
         return connection
 
+    def project_name(self, value: str, check: Callable[[str, str, int], str] = _task_text) -> str:
+        """Return the name a project is stored under, so every page reads and writes the same project.
+
+        A pasted no-break space or invisible character means the project with the plain name. Results that
+        0.3.0 or earlier saved under exactly the pasted name keep that name, so the project stays in one piece.
+        """
+        name = _text(value, "Project", 100)
+        if name.isprintable():
+            return name
+        connection = self._connect()
+        try:
+            stored = connection.execute("SELECT 1 FROM results WHERE project = ? LIMIT 1", (name,)).fetchone()
+        finally:
+            connection.close()
+        return name if stored is not None else check(_plain_name(name), "Project", 100)
+
     @staticmethod
     def _preference_name(name: str) -> str:
         if not isinstance(name, str) or name not in PREFERENCE_NAMES:
@@ -317,7 +394,7 @@ class Store:
     def add_task(self, project: str, title: str, category: str = "daily",
                  due_date: str | None = None, source_record_id: int | None = None) -> int:
         """Save a human-managed task; linking evidence never executes an action."""
-        project = _task_text(project, "Project", 100)
+        project = self.project_name(project)
         title = _task_text(title, "Task title", 200)
         if not isinstance(category, str) or category not in TASK_CATEGORIES:
             raise ValueError("Task category must be daily, server or development")
@@ -347,7 +424,7 @@ class Store:
             connection.close()
 
     def list_tasks(self, project: str, limit: int = 200) -> list[dict]:
-        project = _task_text(project, "Project", 100)
+        project = self.project_name(project)
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
             raise ValueError("Task limit must be between 1 and 1000")
         connection = self._connect()
@@ -372,7 +449,7 @@ class Store:
             connection.close()
 
     def set_task_status(self, project: str, task_id: int, status: str) -> None:
-        project = _task_text(project, "Project", 100)
+        project = self.project_name(project)
         task_id = _positive_id(task_id, "Task ID")
         if not isinstance(status, str) or status not in TASK_STATUSES:
             raise ValueError("Task status must be open or done")
@@ -388,7 +465,7 @@ class Store:
 
     def task_counts(self, project: str) -> dict[str, int]:
         """Count all project tasks; overdue means an open due date before local today."""
-        project = _task_text(project, "Project", 100)
+        project = self.project_name(project)
         connection = self._connect()
         try:
             row = connection.execute(
@@ -405,7 +482,7 @@ class Store:
                           evidence_sha256: str | None = None, note: str = "",
                           record_id: int | None = None) -> dict:
         """Append one hash-chained custody event; events are never updated or deleted."""
-        project = _task_text(project, "Project", 100)
+        project = self.project_name(project)
         if not isinstance(action, str) or action not in CUSTODY_ACTIONS:
             raise ValueError("Custody action must be acquired, verified, analyzed, transferred or note")
         examiner = _task_text(examiner, "Examiner", 100)
@@ -452,8 +529,10 @@ class Store:
             connection.close()
 
     def list_custody_events(self, project: str) -> list[dict]:
-        project = _task_text(project, "Project", 100)
+        """Return the log as it is stored; in a damaged database any value can have an unexpected type."""
+        project = self.project_name(project)
         connection = self._connect()
+        connection.text_factory = _stored_text
         try:
             rows = connection.execute(
                 "SELECT project, sequence, created_at, action, examiner, evidence, evidence_sha256, note, "
@@ -465,6 +544,7 @@ class Store:
 
     def verify_custody_chain(self, project: str) -> dict:
         """Recompute every entry hash and link. Tail truncation needs an external head hash."""
+        project = self.project_name(project)
         events = self.list_custody_events(project)
         problems: list[str] = []
         previous = CUSTODY_GENESIS
@@ -474,14 +554,15 @@ class Store:
                 break
             if event["sequence"] != expected:
                 problems.append(f"Sequence gap or reordering at event {expected} (found {event['sequence']}).")
-            if event["previous_hash"] != previous:
+            if event["previous_hash"] != previous or not _is_sha256(previous):
                 problems.append(f"Event {event['sequence']} does not link to the previous entry hash.")
+            if not _is_sha256(event["entry_hash"]):
+                problems.append(f"Event {event['sequence']} does not have a valid SHA-256 entry hash.")
             try:
-                recomputed = _custody_hash(event)
-            except (KeyError, TypeError, ValueError):
-                recomputed = ""
-            if recomputed != event["entry_hash"]:
-                problems.append(f"Event {event['sequence']} content does not match its entry hash.")
+                if _custody_hash(event) != event["entry_hash"]:
+                    problems.append(f"Event {event['sequence']} content does not match its entry hash.")
+            except Exception:  # stored content of an unexpected type is a finding, never a match
+                problems.append(f"Event {event['sequence']} content cannot be hashed; it was not written by CyberLab.")
             previous = event["entry_hash"]
         return {"project": project, "valid": not problems, "events": len(events),
                 "head_hash": events[-1]["entry_hash"] if events else None, "problems": problems,
@@ -512,13 +593,26 @@ class Store:
         return int(entity_id)
 
     @staticmethod
+    def _intel_payload(payload: dict) -> str:
+        canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        if len(canonical.encode("utf-8")) > MAX_INTEL_PAYLOAD_BYTES:
+            raise ValueError("An intelligence observation exceeds 256 KiB")
+        return canonical
+
+    @staticmethod
     def _intel_change(connection, project: str, now: str, entity_id: int, provenance: str, change: dict) -> None:
         connection.execute("INSERT INTO intel_changes(project, detected_at, entity_id, provenance, change) VALUES (?, ?, ?, ?, ?)",
                            (project, now, entity_id, provenance, json.dumps(change, ensure_ascii=False, sort_keys=True)))
 
     def ingest_intel(self, project: str, collection: dict) -> dict:
-        """Merge one validated collection into the graph and record what changed since the last run."""
-        project = _task_text(project, "Project", 100)
+        """Merge one validated collection into the graph and record what changed since the last run.
+
+        A value from a source that cannot be stored is skipped and listed in "skipped", so that one source cannot
+        discard what the others found. An unknown kind, relation or source name rejects the whole collection.
+        A coverage item with "relations" ends only those relations, and one with "ip_version" (4 or 6) only relations
+        to addresses of that family.
+        """
+        project = self.project_name(project)
         if not isinstance(collection, dict):
             raise ValueError("Collection must be an object")
         observations, edges = collection.get("observations"), collection.get("edges")
@@ -528,7 +622,15 @@ class Store:
             raise ValueError("Collection structure is invalid or exceeds limits")
         now = datetime.now(timezone.utc).isoformat()
         summary = {"run_at": now, "snapshots_new": 0, "snapshots_unchanged": 0, "edges_new": 0,
-                   "edges_restored": 0, "edges_ended": 0, "changes": 0}
+                   "edges_restored": 0, "edges_ended": 0, "changes": 0, "skipped": [], "skipped_total": 0}
+        unsure: set[tuple] = set()  # (kind, value, source) of entities with a relation that was skipped
+
+        def skip(source: str, subject: object, error: Exception) -> None:
+            summary["skipped_total"] += 1
+            if len(summary["skipped"]) < 100:
+                summary["skipped"].append({"source": source, "subject": _intel._clean(subject, 120),
+                                           "error": _intel._clean(error)})
+
         connection = self._connect()
         try:
             with connection:
@@ -537,39 +639,52 @@ class Store:
                 seed_id = self._intel_entity(connection, project, seed.get("kind"), seed.get("value"), now, cache)
                 for observation in observations:
                     provenance = observation.get("provenance")
-                    if provenance not in _intel.PROVENANCES or not isinstance(observation.get("payload"), dict):
+                    if provenance not in _intel.PROVENANCES or not isinstance(observation.get("payload"), dict) \
+                            or observation.get("kind") not in _intel.ENTITY_KINDS:
                         raise ValueError("Invalid intelligence observation")
-                    entity_id = self._intel_entity(connection, project, observation.get("kind"),
-                                                   observation.get("value"), now, cache)
-                    canonical = json.dumps(observation["payload"], ensure_ascii=False, sort_keys=True,
-                                           separators=(",", ":"), allow_nan=False)
-                    if len(canonical.encode("utf-8")) > MAX_INTEL_PAYLOAD_BYTES:
-                        raise ValueError("An intelligence observation exceeds 256 KiB")
+                    payload, kept = observation["payload"], []
+                    try:
+                        canonical = self._intel_payload(payload)
+                        entity_id = self._intel_entity(connection, project, observation["kind"],
+                                                       observation.get("value"), now, cache)
+                        previous = connection.execute(
+                            "SELECT id, digest, payload FROM intel_snapshots WHERE entity_id = ? AND provenance = ? "
+                            "ORDER BY id DESC LIMIT 1", (entity_id, provenance)).fetchone()
+                        if previous is not None and payload.get("unanswered"):
+                            payload, kept = _intel.keep_unanswered(json.loads(previous["payload"]), payload)
+                            canonical = self._intel_payload(payload)
+                    except (TypeError, ValueError) as exc:
+                        skip(provenance, observation.get("value"), exc)
+                        continue
                     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-                    previous = connection.execute(
-                        "SELECT id, digest, payload FROM intel_snapshots WHERE entity_id = ? AND provenance = ? "
-                        "ORDER BY id DESC LIMIT 1", (entity_id, provenance)).fetchone()
                     if previous is not None and previous["digest"] == digest:
-                        connection.execute("UPDATE intel_snapshots SET confirmed_at = ? WHERE id = ?", (now, previous["id"]))
+                        if not kept:  # a value that was kept from the last snapshot has not been confirmed
+                            connection.execute("UPDATE intel_snapshots SET confirmed_at = ? WHERE id = ?", (now, previous["id"]))
                         summary["snapshots_unchanged"] += 1
                         continue
                     connection.execute(
                         "INSERT INTO intel_snapshots(project, entity_id, provenance, collected_at, confirmed_at, digest, payload) "
                         "VALUES (?, ?, ?, ?, ?, ?, ?)", (project, entity_id, provenance, now, now, digest, canonical))
                     summary["snapshots_new"] += 1
-                    if previous is not None:
-                        change = {"type": "observation_changed",
-                                  **_intel.diff_payloads(json.loads(previous["payload"]), observation["payload"])}
+                    difference = _intel.snapshot_changes(json.loads(previous["payload"]), payload) if previous is not None else {}
+                    if any(difference.values()):  # a list in another order has no difference to report
+                        change = {"type": "observation_changed", **difference, **({"kept": kept} if kept else {})}
                         self._intel_change(connection, project, now, entity_id, provenance, change)
                         summary["changes"] += 1
                 for edge in edges:
                     relation, provenance = edge.get("relation"), edge.get("provenance")
                     source, target = edge.get("source"), edge.get("target")
                     if relation not in _intel.RELATIONS or provenance not in _intel.PROVENANCES \
-                            or not isinstance(source, list) or not isinstance(target, list) or len(source) != 2 or len(target) != 2:
+                            or not isinstance(source, list) or not isinstance(target, list) or len(source) != 2 or len(target) != 2 \
+                            or source[0] not in _intel.ENTITY_KINDS or target[0] not in _intel.ENTITY_KINDS:
                         raise ValueError("Invalid intelligence relation")
-                    source_id = self._intel_entity(connection, project, source[0], source[1], now, cache)
-                    target_id = self._intel_entity(connection, project, target[0], target[1], now, cache)
+                    try:
+                        source_id = self._intel_entity(connection, project, source[0], source[1], now, cache)
+                        target_id = self._intel_entity(connection, project, target[0], target[1], now, cache)
+                    except ValueError as exc:
+                        skip(provenance, f"{relation}: {source[1]} -> {target[1]}", exc)
+                        unsure.update({(source[0], str(source[1]), provenance), (target[0], str(target[1]), provenance)})
+                        continue
                     row = connection.execute(
                         "SELECT id, ended_at FROM intel_edges WHERE project = ? AND source_id = ? AND target_id = ? "
                         "AND relation = ? AND provenance = ?", (project, source_id, target_id, relation, provenance)).fetchone()
@@ -592,10 +707,20 @@ class Store:
                         self._intel_change(connection, project, now, source_id, provenance, {"type": "relation_added", **detail})
                         summary["changes"] += 1
                 for item in coverage:
+                    relations = item.get("relations") if isinstance(item, dict) else None
                     if not isinstance(item, dict) or item.get("provenance") not in _intel.PROVENANCES \
-                            or item.get("direction") not in ("out", "in"):
+                            or item.get("direction") not in ("out", "in") or item.get("kind") not in _intel.ENTITY_KINDS \
+                            or relations is not None and not (isinstance(relations, list) and all(r in _intel.RELATIONS for r in relations)) \
+                            or item.get("ip_version") not in (None, 4, 6):
                         raise ValueError("Invalid intelligence coverage")
-                    entity_id = self._intel_entity(connection, project, item.get("kind"), item.get("value"), now, cache)
+                    version = item.get("ip_version")
+                    if (item["kind"], str(item.get("value")), item["provenance"]) in unsure:
+                        continue  # the relation that was skipped may be one that is already stored
+                    try:
+                        entity_id = self._intel_entity(connection, project, item["kind"], item.get("value"), now, cache)
+                    except ValueError as exc:
+                        skip(item["provenance"], item.get("value"), exc)
+                        continue
                     column, other = ("source_id", "target_id") if item["direction"] == "out" else ("target_id", "source_id")
                     stale = connection.execute(
                         f"SELECT e.id, e.relation, e.source_id, o.kind, o.value FROM intel_edges e "
@@ -603,6 +728,10 @@ class Store:
                         "AND e.provenance = ? AND e.ended_at IS NULL AND e.last_seen < ?",
                         (project, entity_id, item["provenance"], now)).fetchall()
                     for edge in stale:
+                        if relations is not None and edge["relation"] not in relations:
+                            continue
+                        if version is not None and (edge["kind"] != "ip" or (6 if ":" in edge["value"] else 4) != version):
+                            continue
                         connection.execute("UPDATE intel_edges SET ended_at = ? WHERE id = ?", (now, edge["id"]))
                         self._intel_change(connection, project, now, entity_id, item["provenance"],
                                            {"type": "relation_ended", "relation": edge["relation"],
@@ -616,7 +745,7 @@ class Store:
                 stats = collection.get("stats") if isinstance(collection.get("stats"), dict) else {}
                 connection.execute("INSERT INTO intel_runs(project, seed_kind, seed_value, run_at, stats, errors) VALUES (?, ?, ?, ?, ?, ?)",
                                    (project, seed["kind"], seed["value"], now, json.dumps({**stats, **summary}),
-                                    json.dumps(errors[:100], ensure_ascii=False)))
+                                    json.dumps((errors + summary["skipped"])[:100], ensure_ascii=False)))
                 summary["seed_entity_id"] = seed_id
                 return summary
         finally:
@@ -624,7 +753,7 @@ class Store:
 
     def intel_graph(self, project: str, focus_id: int | None = None, depth: int = 2, limit: int = 200) -> dict:
         """Return a bounded neighbourhood: around one entity, or around the latest collected seeds."""
-        project = _task_text(project, "Project", 100)
+        project = self.project_name(project)
         if not isinstance(depth, int) or not 0 <= depth <= 4 or not isinstance(limit, int) or not 1 <= limit <= 1000:
             raise ValueError("Invalid graph bounds")
         connection = self._connect()
@@ -684,7 +813,7 @@ class Store:
 
     def intel_export(self, project: str) -> dict:
         """Every entity and relation of a project, for export; bounded by the project entity cap."""
-        project = _task_text(project, "Project", 100)
+        project = self.project_name(project)
         connection = self._connect()
         try:
             nodes = [dict(row) for row in connection.execute(
@@ -702,24 +831,26 @@ class Store:
             connection.close()
 
     def intel_find(self, project: str, text: str) -> int | None:
-        project = _task_text(project, "Project", 100)
+        project = self.project_name(project)
         if not isinstance(text, str) or not text.strip() or len(text) > 512:
             return None
-        needle = text.strip().lower().rstrip(".")
+        needle = text.strip().casefold().rstrip(".")
         connection = self._connect()
         try:
-            row = connection.execute("SELECT id FROM intel_entities WHERE project = ? AND lower(value) = ? ORDER BY id LIMIT 1",
+            # SQLite's lower() only changes ASCII letters, so names with Å, Ä or Ö would never match.
+            connection.create_function("casefold", 1, lambda value: str(value).casefold(), deterministic=True)
+            row = connection.execute("SELECT id FROM intel_entities WHERE project = ? AND casefold(value) = ? ORDER BY id LIMIT 1",
                                      (project, needle)).fetchone()
             if row is None:
                 escaped = needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-                row = connection.execute("SELECT id FROM intel_entities WHERE project = ? AND lower(value) LIKE ? ESCAPE '\\' "
+                row = connection.execute("SELECT id FROM intel_entities WHERE project = ? AND casefold(value) LIKE ? ESCAPE '\\' "
                                          "ORDER BY length(value), id LIMIT 1", (project, f"%{escaped}%")).fetchone()
             return None if row is None else int(row["id"])
         finally:
             connection.close()
 
     def intel_entity(self, project: str, entity_id: int) -> dict:
-        project = _task_text(project, "Project", 100)
+        project = self.project_name(project)
         entity_id = _positive_id(entity_id, "Entity ID")
         connection = self._connect()
         try:
@@ -747,7 +878,7 @@ class Store:
             connection.close()
 
     def intel_changes(self, project: str, entity_id: int | None = None, limit: int = 200) -> list[dict]:
-        project = _task_text(project, "Project", 100)
+        project = self.project_name(project)
         if not isinstance(limit, int) or not 1 <= limit <= 1000:
             raise ValueError("Invalid change limit")
         query = ("SELECT c.id, c.detected_at, c.provenance, c.change, e.kind, e.value, e.id AS entity_id FROM intel_changes c "
@@ -764,7 +895,7 @@ class Store:
             connection.close()
 
     def add_intel_watch(self, project: str, seed: str, interval_minutes: int, sources: list[str], resolver: str) -> int:
-        project = _task_text(project, "Project", 100)
+        project = self.project_name(project)
         kind, value = _intel.normalize_seed(seed)
         if isinstance(interval_minutes, bool) or not isinstance(interval_minutes, int) \
                 or not MIN_WATCH_MINUTES <= interval_minutes <= MAX_WATCH_MINUTES:
@@ -795,7 +926,7 @@ class Store:
         clauses, parameters = [], []
         if project is not None:
             clauses.append("project = ?")
-            parameters.append(_task_text(project, "Project", 100))
+            parameters.append(self.project_name(project))
         if due_before is not None:
             clauses.append("enabled = 1 AND next_run_at <= ?")
             parameters.append(due_before)
@@ -808,8 +939,9 @@ class Store:
             connection.close()
 
     def update_intel_watch(self, project: str, watch_id: int, *, enabled: bool | None = None,
-                           ran_at: datetime | None = None, remove: bool = False) -> None:
-        project = _task_text(project, "Project", 100)
+                           ran_at: datetime | None = None, next_run_at: datetime | None = None, remove: bool = False) -> None:
+        """Change one entry. After a run, the next one is due an interval after ran_at unless next_run_at is given."""
+        project = self.project_name(project)
         watch_id = _positive_id(watch_id, "Watch ID")
         connection = self._connect()
         try:
@@ -824,18 +956,18 @@ class Store:
                 if enabled is not None:
                     connection.execute("UPDATE intel_watchlist SET enabled = ? WHERE id = ?", (1 if enabled else 0, watch_id))
                 if ran_at is not None:
+                    due = next_run_at or ran_at + timedelta(minutes=row["interval_minutes"])
                     connection.execute("UPDATE intel_watchlist SET last_run_at = ?, next_run_at = ? WHERE id = ?",
-                                       (ran_at.isoformat(), (ran_at + timedelta(minutes=row["interval_minutes"])).isoformat(),
-                                        watch_id))
+                                       (ran_at.isoformat(), due.isoformat(), watch_id))
         finally:
             connection.close()
 
     def add_result(self, project: str, module: str, result: dict) -> int:
-        project = _text(project, "Project", 100)
+        project = self.project_name(project, check=_text)
         module = _text(module, "Module", 50)
         if not isinstance(result, dict):
             raise ValueError("Result must be an object")
-        payload = json.dumps(result, ensure_ascii=False, allow_nan=False)
+        payload = _escape_surrogates(json.dumps(result, ensure_ascii=False, allow_nan=False))
         if len(payload.encode("utf-8")) > MAX_RESULT_BYTES:
             raise ValueError("Result exceeds the 2 MiB storage limit")
         timestamp = datetime.now(timezone.utc).isoformat()
@@ -850,6 +982,43 @@ class Store:
         finally:
             connection.close()
 
+    def case_records(self, project: str) -> tuple[list[dict], dict[str, int]]:
+        """Load the saved results for a case report and count, per module, the older ones left out.
+
+        Evidence records are loaded first, against a size budget of their own, so that later analyses,
+        AI drafts or results of other modules can never push out a baseline or a hash mismatch.
+        """
+        project = self.project_name(project, check=_text)
+        records: list[dict] = []
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN")  # One consistent view for the counts and the records.
+            marks = ", ".join("?" * len(CASE_MODULES))
+            omitted = {row["module"]: row["total"] for row in connection.execute(
+                f"SELECT module, COUNT(*) AS total FROM results WHERE project = ? AND module IN ({marks}) GROUP BY module",
+                (project, *CASE_MODULES))}
+            for modules, limit in ((CASE_MODULES[:1], -1), (CASE_MODULES[1:], MAX_CASE_RESULTS)):  # -1: no row limit
+                marks = ", ".join("?" * len(modules))
+                total_bytes = 0
+                for row in connection.execute(
+                        "SELECT id, project, module, created_at, CASE WHEN length(CAST(payload AS BLOB)) <= ? THEN payload "
+                        f"ELSE NULL END AS payload FROM results WHERE project = ? AND module IN ({marks}) "
+                        "ORDER BY id DESC LIMIT ?", (MAX_RESULT_BYTES, project, *modules, limit)):
+                    if not isinstance(row["payload"], str):
+                        raise ValueError("Stored result is invalid or exceeds the size limit")
+                    total_bytes += len(row["payload"].encode("utf-8"))
+                    if total_bytes > MAX_HISTORY_BYTES:
+                        break
+                    result = json.loads(row["payload"], parse_constant=_invalid_constant)
+                    if not isinstance(result, dict):
+                        raise ValueError("Stored result must be a JSON object")
+                    records.append({"id": row["id"], "project": row["project"], "module": row["module"],
+                                    "created_at": row["created_at"], "result": result})
+                    omitted[row["module"]] -= 1
+        finally:
+            connection.close()
+        return records, {module: omitted[module] for module in CASE_MODULES if omitted.get(module)}
+
     def list_results(self, project: str | None = None, limit: int = 200) -> list[dict]:
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
             raise ValueError("Result limit must be between 1 and 1000")
@@ -859,7 +1028,7 @@ class Store:
             if project is None:
                 rows = connection.execute(selection + " ORDER BY id DESC LIMIT ?", (MAX_RESULT_BYTES, limit))
             else:
-                project = _text(project, "Project", 100)
+                project = self.project_name(project, check=_text)
                 rows = connection.execute(
                     selection + " WHERE project = ? ORDER BY id DESC LIMIT ?", (MAX_RESULT_BYTES, project, limit)
                 )
@@ -882,10 +1051,23 @@ class Store:
         finally:
             connection.close()
 
-    def _export_destination(self, path: Path) -> Path:
+    def source_paths(self, project: str) -> list[str]:
+        """List every analyzed source path in a project's saved results, for exports that must not replace evidence."""
+        project = self.project_name(project)
+        connection = self._connect()
+        try:
+            rows = connection.execute("SELECT DISTINCT json_extract(payload, '$.source_path') FROM results "
+                                      "WHERE project = ? AND json_valid(payload)", (project,))
+            return [row[0] for row in rows if isinstance(row[0], str)]
+        finally:
+            connection.close()
+
+    def _export_destination(self, path: Path, protected_sources: Iterable[object] = ()) -> Path:
         path = Path(path).absolute()
         if path.is_symlink() or path.resolve().is_relative_to(self.directory.resolve()):
             raise ValueError("Choose a report path outside the application data directory and symbolic links")
+        if any(_is_source(source, path) for source in protected_sources):
+            raise ValueError("An export cannot overwrite the analyzed source file")
         if path.exists() and not path.is_file():
             raise ValueError("Export destination must be a regular file")
         return path
@@ -903,9 +1085,10 @@ class Store:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
 
-    def export_text_report(self, text: str, path: Path, max_bytes: int = MAX_REPORT_BYTES) -> None:
-        """Atomically write a generated text export; GUI confirms overwrites."""
-        path = self._export_destination(path)
+    def export_text_report(self, text: str, path: Path, max_bytes: int = MAX_REPORT_BYTES,
+                           protected_sources: Iterable[object] = ()) -> None:
+        """Atomically write a generated text export; GUI confirms overwrites, except of a protected source file."""
+        path = self._export_destination(path, protected_sources)
         if not isinstance(text, str):
             raise ValueError("Report must be text")
         encoded = text.encode("utf-8")
@@ -913,17 +1096,9 @@ class Store:
             raise ValueError(f"Export exceeds the {max_bytes // (1024 * 1024)} MiB limit")
         self._atomic_write(path, encoded)
 
-    def export_result(self, record: dict, path: Path) -> None:
-        """Atomically replace a user-selected export; GUI confirms overwrites."""
-        path = Path(path).absolute()
-        resolved = path.resolve()
-        if path.is_symlink() or resolved.is_relative_to(self.directory.resolve()):
-            raise ValueError("Choose a report path outside the application data directory and symbolic links")
-        source = record.get("result", {}).get("source_path")
-        if source and resolved == Path(source).resolve():
-            raise ValueError("An export cannot overwrite the analyzed source file")
-        if path.exists() and not path.is_file():
-            raise ValueError("Export destination must be a regular file")
+    def export_result(self, record: dict, path: Path, protected_sources: Iterable[object] = ()) -> None:
+        """Atomically write a result; GUI confirms overwrites, except of its own or another protected source file."""
+        path = self._export_destination(path, [record.get("result", {}).get("source_path"), *protected_sources])
         report = {
             "schema_version": 1,
             "application": "NetworkLuki CyberLab",
@@ -932,7 +1107,7 @@ class Store:
             "evidence_note": "Local observation; not a signed or tamper-evident chain of custody.",
             "record": record,
         }
-        encoded = (json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+        encoded = (_escape_surrogates(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False)) + "\n").encode("utf-8")
         if len(encoded) > 4 * MAX_RESULT_BYTES:
             raise ValueError("Export exceeds size limit")
         temporary = None
