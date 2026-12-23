@@ -1157,8 +1157,11 @@ def _cert_id(serial: str, issuer: str) -> str:
 
 def _dn_value(value: str | bytes | None) -> str:
     if not isinstance(value, str):  # a bit string, for which the ssl module gives bytes, or None if it is empty
-        value = value or b""
-        return f"#03{len(value) + 1:02X}00{value.hex().upper()}"
+        content = b"\x00" + (value or b"")
+        length = f"{len(content):X}"
+        length = length.zfill(len(length) + len(length) % 2)
+        prefix = "" if len(content) < 128 else f"{0x80 + len(length) // 2:X}"
+        return f"#03{prefix}{length}{content.hex().upper()}"
     text = re.sub(r'(["\\])', r"\\\1", value)
     text = re.sub(r"[\x00-\x1f\x7f]", lambda match: f"\\{ord(match.group()):02X}", text)
     return f'"{text}"' if re.search(r"[,+<>;]|\A(?: |#(?!\Z))| \Z", value) else text

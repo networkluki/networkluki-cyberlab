@@ -41,6 +41,8 @@ NAMES = ((
     ((("organizationName", "a;b"),), (("organizationalUnitName", "a<b"),), (("commonName", "a>b"),)), 'O="a;b", OU="a<b", CN="a>b"'), (
     ((("organizationName", "A, B"),), (("x500UniqueIdentifier", b"EXA010101AB1"),), (("x500UniqueIdentifier", None),), (("1.2.3.4.5.6", "x, y"),)),
     'O="A, B", x500UniqueIdentifier=#030D00455841303130313031414231, x500UniqueIdentifier=#030100, 1.2.3.4.5.6="x, y"'), (
+    ((("x500UniqueIdentifier", b"a" * 126),), (("x500UniqueIdentifier", b"a" * 127),), (("x500UniqueIdentifier", b"a" * 255),)),
+    f"x500UniqueIdentifier=#037F00{'61' * 126}, x500UniqueIdentifier=#03818000{'61' * 127}, x500UniqueIdentifier=#0382010000{'61' * 255}"), (
     ((("domainComponent", "com"),), (("emailAddress", "a@b.example"),), (("streetAddress", "Gatan 1"),),
      (("organizationIdentifier", "VATES-1"),), (("givenName", "g"),), (("surname", "s"),), (("userId", "u"),),
      (("jurisdictionCountryName", "US"),), (("jurisdictionStateOrProvinceName", "DE"),), (("jurisdictionLocalityName", "W"),)),
@@ -83,18 +85,20 @@ class IssuerNameTests(unittest.TestCase):
         cut = '3ab@C=US, ST=x, O="A, B", CN=c [truncated]'
         self.assertEqual(intel.former_certificate(cut), (cut, {}, None))
 
-    def test_a_name_without_end_costs_little(self):
-        rows = [{"id": 2, "issuer_name": "CN=" + "a" * 3_000_000, "name_value": "example.com", "serial_number": "01"},
+    def test_a_long_name_costs_little_and_keeps_its_organization(self):
+        rows = [{"id": 3, "issuer_name": f"L={'x' * 400}, O=After a long one", "name_value": "example.com", "serial_number": "03"},
+                {"id": 2, "issuer_name": "CN=" + "a" * 3_000_000, "name_value": "example.com", "serial_number": "01"},
                 {"id": 1, "issuer_name": 'O="' + "a, " * 1_000_000, "name_value": "example.com", "serial_number": "02"},
                 {"id": 0, "issuer_name": WHOLE, "name_value": "example.com", "serial_number": SERIAL}]
         tracemalloc.start()
         self.addCleanup(tracemalloc.stop)
-        self.assertEqual([intel._issuer_org(row["issuer_name"]) for row in rows], [None, None, ISSUER])
+        self.assertEqual([intel._issuer_org(row["issuer_name"]) for row in rows], ["After a long one", None, None, ISSUER])
         self.assertLess(tracemalloc.get_traced_memory()[1], 1_000_000)
         state = intel._Collection("domain", "example.com")
         with mock.patch.object(intel, "https_json", return_value=rows):
             intel._collect_ct(state, "example.com", None, None)
-        self.assertEqual((state.errors, len([item for item in state.observations if item["kind"] == "certificate"])), ([], 3))
+        self.assertEqual((state.errors, len([item for item in state.observations if item["kind"] == "certificate"])), ([], 4))
+        self.assertEqual({edge["target"][1] for edge in state.edges if edge["relation"] == "issued_by"}, {"After a long one", ISSUER})
 
 
 def run(source, certificate, organization, *, names=("example.com",), address="93.184.216.34", observed=True):
@@ -197,11 +201,12 @@ class StoredCertificateTests(unittest.TestCase):
         for project in ("Case", "Second"):
             self.ingest_as_before("tls", '3ab@O=OOO "Foo", CN=x', 'OOO "Foo', project=project)
             self.ingest_as_before("ct", f"3ab@{name}", 'OOO \\"Foo\\', project=project)
-        before = self.store.intel_export("Second")
-        update = self.ingest("ct", "1@C=US, O=Other, CN=Other", "Other")
+        before = self.store.intel_export("Case")
+        update = self.ingest("ct", "1@C=US, O=Other, CN=Other", "Other", project="Second")
         self.assertEqual((update["certificates_joined"], update["changes"]), (1, 0))
-        self.assertEqual(self.graph()[0], {"certificate": ["1@C=US, O=Other, CN=Other", f"3ab@{name}"], "organization": ['OOO "Foo"', "Other"]})
-        self.assertEqual(self.store.intel_export("Second"), before)
+        self.assertEqual(self.graph("Second")[0],
+                         {"certificate": ["1@C=US, O=Other, CN=Other", f"3ab@{name}"], "organization": ['OOO "Foo"', "Other"]})
+        self.assertEqual(self.store.intel_export("Case"), before)
 
     def test_an_older_version_in_between_leaves_no_change(self):
         certificate, wrong, right = '3ab@O=OOO \\"Foo\\", CN=x', 'OOO \\"Foo\\', 'OOO "Foo"'
@@ -214,12 +219,15 @@ class StoredCertificateTests(unittest.TestCase):
 
     def test_a_value_that_cannot_be_an_id_is_skipped(self):
         self.ingest_as_before("tls", FORMER, CUT)
-        for value in (None, 7, CERTIFICATE + "\n", CERTIFICATE + "x" * 512):
-            collection = run("ct", CERTIFICATE, ISSUER)
-            collection["observations"][0]["value"] = value
-            collection["edges"], collection["coverage"] = [], []
-            update = self.store.ingest_intel("Case", collection)
-            self.assertEqual((update["certificates_joined"], update["skipped_total"]), (0, 1))
+        # The last three have the same former ID as the certificate, but one is no text line, one too long, and one no certificate.
+        for kind, value, skipped in (("certificate", None, 1), ("certificate", 7, 1), ("certificate", CERTIFICATE.replace("OU=", "OU=\n"), 1),
+                                     ("certificate", CERTIFICATE.replace("OU=", "OU=" + "x" * 512), 1), ("organization", CERTIFICATE, 0)):
+            with self.subTest(kind=kind, value=value):
+                collection = run("ct", CERTIFICATE, ISSUER)
+                collection["observations"][0].update(kind=kind, value=value)
+                collection["edges"], collection["coverage"] = [], []
+                update = self.store.ingest_intel("Case", collection)
+                self.assertEqual((update["certificates_joined"], update["skipped_total"]), (0, skipped))
         self.assertEqual(self.graph()[0]["certificate"], [FORMER])
 
     def test_a_certificate_without_a_twin_gets_its_whole_name(self):
@@ -267,6 +275,12 @@ class StoredCertificateTests(unittest.TestCase):
         self.ingest("tls", FORMER, CUT, project="Third")
         self.assertEqual(self.ingest("ct", CERTIFICATE, ISSUER, project="Second")["certificates_joined"], 0)
         self.assertEqual(self.graph("Third")[0], {"certificate": [FORMER], "organization": [CUT]})
+        # Two issuers that differ only in what the former ID left out: it belongs to one of them.
+        collection = run("ct", CERTIFICATE, ISSUER)
+        collection["observations"].append({**collection["observations"][0], "value": CERTIFICATE.replace("Scottsdale", "Phoenix")})
+        self.ingest_as_before("tls", FORMER, CUT, project="Fourth")
+        self.assertEqual(self.store.ingest_intel("Fourth", collection)["certificates_joined"], 1)
+        self.assertEqual(self.graph("Fourth")[0]["certificate"], sorted(item["value"] for item in collection["observations"]))
         # An ID that did not change is not joined, however often it is seen.
         for _ in range(2):
             self.assertEqual(self.ingest("tls", "3ab@C=US, O=Let's Encrypt, CN=R11", "Let's Encrypt", project="Third")["certificates_joined"], 0)

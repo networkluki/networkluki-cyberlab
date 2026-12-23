@@ -16,7 +16,7 @@ Documentation for this release: [README](https://github.com/networkluki/networkl
 
 ### Known limitations
 
-- If an issuer's name is longer than 200 characters, certificates that earlier versions stored from live TLS are not matched: they stay, or become, two entities. Other certificates are not affected.
+- If an issuer's name is longer than 200 characters, certificates that earlier versions stored from live TLS are not matched: they stay, or become, two entities. If the organization of such an issuer was read wrongly, replacing it is recorded as a change.
 - A URL password in a memory image that contains several unescaped separators can still be partly stored.
 
 ### Upgrading
