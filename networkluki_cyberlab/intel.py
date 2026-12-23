@@ -1139,13 +1139,62 @@ def _collect_rdap(state: _Collection, kind: str, value: str, budget: Budget, can
                 state.link(me, "nameserver", ("domain", target), "rdap")
 
 
+# OpenSSL's short names for the attributes that the ssl module names in full; other attributes have only one name.
+_DN_SHORT_NAMES = {
+    "commonName": "CN", "surname": "SN", "countryName": "C", "localityName": "L", "stateOrProvinceName": "ST",
+    "streetAddress": "street", "organizationName": "O", "organizationalUnitName": "OU", "givenName": "GN",
+    "domainComponent": "DC", "userId": "UID", "jurisdictionLocalityName": "jurisdictionL",
+    "jurisdictionStateOrProvinceName": "jurisdictionST", "jurisdictionCountryName": "jurisdictionC"}
+_DN_ATTRIBUTE = re.compile(r'(?:^|, | \+ )([^=,+"\\]+)=("(?:[^"\\]|\\.)*"|(?:[^"\\,+]|\\.)*?)(?=, | \+ |\Z)', re.DOTALL)
+
+
 def _cert_id(serial: str, issuer: str) -> str:
+    """The certificate's ID in the graph: RFC 5280 identifies a certificate by its issuer's whole name and its serial."""
     return f"{serial.lower().lstrip('0') or '0'}@{_clean(issuer, 200)}"
 
 
+def _dn_value(value: str) -> str:
+    text = re.sub(r'(["\\])', r"\\\1", value)
+    text = re.sub(r"[\x00-\x1f\x7f]", lambda match: f"\\{ord(match.group()):02X}", text)
+    return f'"{text}"' if re.search(r"[,+<>;]|^[ #]| $", value) else text
+
+
+def _issuer_name(parts) -> str:
+    """The issuer of an ssl certificate as crt.sh writes it, so that both sources give a certificate the same ID.
+
+    crt.sh prints every attribute with OpenSSL's short names and RFC 2253 escaping, but puts a value with a separator
+    in quotation marks and does not reverse the order.
+    """
+    return ", ".join(" + ".join(f"{_DN_SHORT_NAMES.get(key, key)}={_dn_value(value)}" for key, value in rdn)
+                     for rdn in parts or ())
+
+
+def _dn_attributes(name: str) -> list[tuple[str, str]]:
+    """The attributes of a name in the format of _issuer_name; reading ends at the first part that is not in it."""
+    found, position = [], 0
+    while (match := _DN_ATTRIBUTE.match(name, position)):
+        value = match.group(2)
+        found.append((match.group(1), re.sub(
+            r"\\([0-9A-F]{2}|.)", lambda escape: chr(int(escape.group(1), 16)) if len(escape.group(1)) == 2 else escape.group(1),
+            value[1:-1] if value.startswith('"') else value, flags=re.DOTALL)))
+        position = match.end()
+    return found
+
+
 def _issuer_org(issuer: str) -> str | None:
-    match = re.search(r"(?:^|,\s*)O=(\"[^\"]+\"|[^,]+)", issuer)
-    return match.group(1).strip('"') if match else None
+    return next((value for key, value in _dn_attributes(issuer) if key == "O"), None)
+
+
+def former_certificate(value: str) -> tuple[str, str | None, str | None]:
+    """The ID that live TLS gave this certificate up to 0.3.1, the organization it named then and the one it names now.
+
+    That ID had only the issuer's C, O and CN, without quotation marks, and the organization ended at the first comma.
+    """
+    serial, _, issuer = value.partition("@")
+    name = ", ".join(f"{key}={text}" for key, text in _dn_attributes(issuer) if key in ("C", "O", "CN"))
+    cut = re.search(r"(?:^|,\s*)O=(\"[^\"]+\"|[^,]+)", name)
+    organizations = (_organization(text) for text in (cut and cut.group(1).strip('"'), _issuer_org(issuer)))
+    return _cert_id(serial, name), *(found and found[1] for found in organizations)
 
 
 def _linked_names(names) -> list[str]:
@@ -1160,6 +1209,7 @@ def _collect_ct(state: _Collection, domain: str, budget: Budget, cancel, opener=
         if not isinstance(rows, list):
             raise SourceError("crt.sh returned an unexpected structure.")
         certificates: dict[str, dict] = {}
+        organizations: dict[str, str | None] = {}
         truncated = False
         for row in sorted((r for r in rows if isinstance(r, dict)), key=lambda r: -int(r.get("id") or 0)):
             serial, issuer = str(row.get("serial_number") or ""), str(row.get("issuer_name") or "")
@@ -1174,6 +1224,7 @@ def _collect_ct(state: _Collection, domain: str, budget: Budget, cancel, opener=
                                                   "not_before": _clean(row.get("not_before", ""), 40),
                                                   "not_after": _clean(row.get("not_after", ""), 40),
                                                   "serial": serial.lower()})
+            organizations.setdefault(key, _issuer_org(issuer))
             entry["crtsh_ids"].append(int(row.get("id") or 0))
             entry["names"].update(_clean(name.strip().lower(), 255) for name in names if name.strip())
         related = 0
@@ -1195,7 +1246,7 @@ def _collect_ct(state: _Collection, domain: str, budget: Budget, cancel, opener=
                     related += 1
             if complete:
                 state.cover("certificate", key, "ct", "out")
-            if (organization := _organization(_issuer_org(entry["issuer"]))):
+            if (organization := _organization(organizations[key])):
                 state.link(cert, "issued_by", organization, "ct")
         state.observe("domain", domain, "ct", {"certificates": len(certificates), "entries": len(rows),
                                                "truncated": truncated})
@@ -1224,6 +1275,7 @@ def _collect_ripestat(state: _Collection, asn: str, budget: Budget, cancel, open
 
 
 def _dn(parts) -> str:
+    """The C, O and CN of a name, for the certificate's record; another form would look like a changed certificate."""
     return ", ".join(f"{key}={value}" for rdn in parts or () for key, value in rdn
                      if key in ("countryName", "organizationName", "commonName")).replace(
         "countryName=", "C=").replace("organizationName=", "O=").replace("commonName=", "CN=")
@@ -1246,7 +1298,7 @@ def _collect_tls(state: _Collection, address: str, server_name: str | None, canc
             if time.monotonic() > deadline:
                 raise SourceError("The TLS handshake timed out.") from exc
             raise
-        issuer = _dn(certificate.get("issuer"))
+        issuer = _issuer_name(certificate.get("issuer"))
         serial = str(certificate.get("serialNumber", ""))
         key = _cert_id(serial, issuer)
         names = {value.lower() for kind, value in certificate.get("subjectAltName", ()) if kind == "DNS"}
@@ -1256,7 +1308,8 @@ def _collect_tls(state: _Collection, address: str, server_name: str | None, canc
         # The certificate's record holds only what every server presents alike. What belongs to this connection goes to
         # the run record; otherwise two addresses with one certificate would look like a change on every run.
         state.observe("certificate", key, "tls", {
-            "sha256": hashlib.sha256(der).hexdigest(), "subject": _dn(certificate.get("subject")), "issuer": issuer,
+            "sha256": hashlib.sha256(der).hexdigest(), "subject": _dn(certificate.get("subject")),
+            "issuer": _dn(certificate.get("issuer")),
             "serial": serial.lower(), "not_before": certificate.get("notBefore"), "not_after": certificate.get("notAfter"),
             "names": stored}, covered=len(stored) == len(names))
         state.tls.append({"address": address, "server_name": server_name, "tls_version": version, "certificate": key})

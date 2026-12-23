@@ -84,6 +84,8 @@ History is change-based:
 
 The graph has no wildcard entities. A certificate for `*.example.com` is linked to `example.com` with `covers`, so that link alone does not show that the certificate is valid for `example.com` itself. The `names` in the certificate's record show exactly which names it contains.
 
+A certificate is identified by its serial number and its issuer's whole name, written as crt.sh writes it, so live TLS and Certificate Transparency describe the same entity. Up to 0.3.1, live TLS used a shorter issuer name, so a certificate could be stored twice when the name has a state, city or unit, or a comma, as in `GoDaddy.com, Inc.`. The next collection in a project joins such pairs, whatever it collects. Snapshots, relations and changes keep their dates, the issuer's organization gets its whole name, and none of this is recorded as a change. The run's history record gives the number of renamed or joined certificates as `certificates_joined` under `graph_update`. Changes and results from before still name the former ID in their text; search for the serial number to find the certificate. Two entities can still arise if the issuer's name has an attribute that OpenSSL has no name for.
+
 `in_netblock` names the block of the RDAP network that contains the address. A network that is not aligned to one CIDR block has several; `cidrs` lists them.
 
 Organizations are matched by exact name. Different organizations can share a name, and one organization can appear under several names.

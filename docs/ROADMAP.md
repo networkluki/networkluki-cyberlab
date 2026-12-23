@@ -2,9 +2,9 @@
 
 ## Current release
 
-Version 0.3.1 corrects the defects that a code review of 0.3.0 confirmed; it adds no pages. Version 0.3.0 added an English or Swedish interface and a dark or light theme to the 0.2.0 workspace. Version 0.2.0 brought daily tasks, server observations, development review, bounded Python code review, local JSON/text utilities, a Digital Forensics Intelligence Lab, infrastructure intelligence, and an optional AI assistant into the existing desktop workbench. Network checks, web/TLS observations, file hashing, static binary inspection, project labels, and JSON history remain available. The intended targets are Windows, Linux, and macOS; intended support is distinct from verified behavior.
+Version 0.3.2 makes a certificate one entity in the infrastructure graph. Version 0.3.1 corrected the defects that a code review of 0.3.0 confirmed; neither adds pages. Version 0.3.0 added an English or Swedish interface and a dark or light theme to the 0.2.0 workspace. Version 0.2.0 brought daily tasks, server observations, development review, bounded Python code review, local JSON/text utilities, a Digital Forensics Intelligence Lab, infrastructure intelligence, and an optional AI assistant into the existing desktop workbench. Network checks, web/TLS observations, file hashing, static binary inspection, project labels, and JSON history remain available. The intended targets are Windows, Linux, and macOS; intended support is distinct from verified behavior.
 
-Version 0.3.1 is distributed as Windows x64 and Debian 13 amd64 installers that the release workflow tests, installs and smoke-tests before publishing. The earlier 0.2.0 release has no language or theme selectors, and 0.1.2 does not contain the workspace pages. macOS remains source-only and unverified. See [VERIFICATION.md](VERIFICATION.md) for evidence of actual checks and [BUILDING.md](BUILDING.md) for build mechanics.
+Releases are distributed as Windows x64 and Debian 13 amd64 installers that the release workflow tests, installs and smoke-tests before publishing. The earlier 0.2.0 release has no language or theme selectors, and 0.1.2 does not contain the workspace pages. macOS remains source-only and unverified. See [VERIFICATION.md](VERIFICATION.md) for evidence of actual checks and [BUILDING.md](BUILDING.md) for build mechanics.
 
 ## Architecture
 

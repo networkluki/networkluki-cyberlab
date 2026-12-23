@@ -604,6 +604,73 @@ class Store:
         connection.execute("INSERT INTO intel_changes(project, detected_at, entity_id, provenance, change) VALUES (?, ?, ?, ?, ?)",
                            (project, now, entity_id, provenance, json.dumps(change, ensure_ascii=False, sort_keys=True)))
 
+    def _join_former_certificates(self, connection, project: str, observed: list[str], now: str, cache: dict) -> int:
+        """Join certificates that live TLS stored under another ID than Certificate Transparency up to 0.3.1.
+
+        Snapshots, relations and changes keep their dates and move to the certificate's one ID. Text that is already
+        written in a change or a result still names the former ID. Returns how many certificates were joined.
+        """
+        # An ID that another source used as well is no former ID, but the whole name of an issuer.
+        former_ids = {row["value"]: row for row in connection.execute(
+            "SELECT id, value, first_seen, last_seen FROM intel_entities e WHERE project = ? AND kind = 'certificate' "
+            "AND NOT EXISTS (SELECT 1 FROM intel_snapshots WHERE entity_id = e.id AND provenance <> 'tls')", (project,))}
+        if not former_ids:
+            return 0
+        stored = {row["value"]: row["id"] for row in connection.execute(
+            "SELECT id, value FROM intel_entities WHERE project = ? AND kind = 'certificate' ORDER BY id", (project,))}
+        serials = {value.partition("@")[0] for value in former_ids}
+        joined, cut_ids = 0, set()
+        for value in dict.fromkeys([*stored, *observed]):
+            if value.partition("@")[0] not in serials:
+                continue
+            former, cut, organization = _intel.former_certificate(value)
+            if former == value or former not in former_ids:
+                continue
+            old = former_ids.pop(former)
+            entity_id = stored.get(value, old["id"])
+            if entity_id == old["id"]:
+                connection.execute("UPDATE intel_entities SET value = ? WHERE id = ?", (value, entity_id))
+            else:
+                connection.execute("UPDATE intel_entities SET first_seen = min(first_seen, ?), last_seen = max(last_seen, ?) "
+                                   "WHERE id = ?", (old["first_seen"], old["last_seen"], entity_id))
+                for table in ("intel_snapshots", "intel_changes"):
+                    connection.execute(f"UPDATE {table} SET entity_id = ? WHERE entity_id = ?", (entity_id, old["id"]))
+            for edge in connection.execute(
+                    "SELECT e.*, o.value AS target FROM intel_edges e JOIN intel_entities o ON o.id = e.target_id "
+                    "WHERE e.project = ? AND (e.source_id = ? OR e.target_id = ?) ORDER BY e.id",
+                    (project, old["id"], old["id"])).fetchall():
+                source_id, target_id = (entity_id if end == old["id"] else end for end in (edge["source_id"], edge["target_id"]))
+                if edge["relation"] == "issued_by" and edge["target"] == cut and organization not in (None, cut):
+                    cut_ids.add(target_id)
+                    target_id = self._intel_entity(connection, project, "organization", organization, now, cache)
+                    connection.execute("UPDATE intel_entities SET first_seen = min(first_seen, ?) WHERE id = ?",
+                                       (edge["first_seen"], target_id))
+                self._move_edge(connection, edge, source_id, target_id)
+            if entity_id != old["id"]:
+                connection.execute("DELETE FROM intel_entities WHERE id = ?", (old["id"],))
+            joined += 1
+        for cut_id in cut_ids:  # a cut name is no organization, unless something else refers to it
+            connection.execute(
+                "DELETE FROM intel_entities WHERE id = ? AND NOT EXISTS (SELECT 1 FROM intel_edges WHERE source_id = ? "
+                "OR target_id = ?) AND NOT EXISTS (SELECT 1 FROM intel_snapshots WHERE entity_id = ?) "
+                "AND NOT EXISTS (SELECT 1 FROM intel_changes WHERE entity_id = ?)", (cut_id,) * 5)
+        return joined
+
+    @staticmethod
+    def _move_edge(connection, edge: sqlite3.Row, source_id: int, target_id: int) -> None:
+        """Give a relation other ends; if that relation is stored already, the later observation decides if it ended."""
+        same = connection.execute(
+            "SELECT id, first_seen, last_seen, ended_at FROM intel_edges WHERE project = ? AND source_id = ? AND target_id = ? "
+            "AND relation = ? AND provenance = ?", (edge["project"], source_id, target_id, edge["relation"], edge["provenance"])).fetchone()
+        if same is None:
+            connection.execute("UPDATE intel_edges SET source_id = ?, target_id = ? WHERE id = ?", (source_id, target_id, edge["id"]))
+        elif same["id"] != edge["id"]:
+            latest = max(same, edge, key=lambda item: item["ended_at"] or item["last_seen"])
+            connection.execute("UPDATE intel_edges SET first_seen = ?, last_seen = ?, ended_at = ? WHERE id = ?",
+                               (min(same["first_seen"], edge["first_seen"]), max(same["last_seen"], edge["last_seen"]),
+                                latest["ended_at"], same["id"]))
+            connection.execute("DELETE FROM intel_edges WHERE id = ?", (edge["id"],))
+
     def ingest_intel(self, project: str, collection: dict) -> dict:
         """Merge one validated collection into the graph and record what changed since the last run.
 
@@ -622,7 +689,8 @@ class Store:
             raise ValueError("Collection structure is invalid or exceeds limits")
         now = datetime.now(timezone.utc).isoformat()
         summary = {"run_at": now, "snapshots_new": 0, "snapshots_unchanged": 0, "edges_new": 0,
-                   "edges_restored": 0, "edges_ended": 0, "changes": 0, "skipped": [], "skipped_total": 0}
+                   "edges_restored": 0, "edges_ended": 0, "changes": 0, "certificates_joined": 0, "skipped": [],
+                   "skipped_total": 0}
         unsure: set[tuple] = set()  # (kind, value, source) of entities with a relation that was skipped
 
         def skip(source: str, subject: object, error: Exception) -> None:
@@ -637,6 +705,9 @@ class Store:
                 connection.execute("BEGIN IMMEDIATE")
                 cache: dict = {}
                 seed_id = self._intel_entity(connection, project, seed.get("kind"), seed.get("value"), now, cache)
+                summary["certificates_joined"] = self._join_former_certificates(connection, project, [
+                    item["value"] for item in observations if item.get("kind") == "certificate" and isinstance(item.get("value"), str)],
+                    now, cache)
                 for observation in observations:
                     provenance = observation.get("provenance")
                     if provenance not in _intel.PROVENANCES or not isinstance(observation.get("payload"), dict) \
@@ -752,15 +823,19 @@ class Store:
             connection.close()
 
     def intel_graph(self, project: str, focus_id: int | None = None, depth: int = 2, limit: int = 200) -> dict:
-        """Return a bounded neighbourhood: around one entity, or around the latest collected seeds."""
+        """Return a bounded neighbourhood: around one entity, or around the latest collected seeds.
+
+        An entity that no longer exists, because another window or a scheduled run joined it with its duplicate, gives
+        the view around the seeds.
+        """
         project = self.project_name(project)
         if not isinstance(depth, int) or not 0 <= depth <= 4 or not isinstance(limit, int) or not 1 <= limit <= 1000:
             raise ValueError("Invalid graph bounds")
         connection = self._connect()
         try:
-            if focus_id is not None:
-                start = [_positive_id(focus_id, "Entity ID")]
-            else:
+            start = [] if focus_id is None else [row["id"] for row in connection.execute(
+                "SELECT id FROM intel_entities WHERE project = ? AND id = ?", (project, _positive_id(focus_id, "Entity ID")))]
+            if not start:
                 start = [row["id"] for row in connection.execute(
                     "SELECT DISTINCT e.id FROM intel_runs r JOIN intel_entities e ON e.project = r.project "
                     "AND e.kind = r.seed_kind AND e.value = r.seed_value WHERE r.project = ? ORDER BY r.id DESC LIMIT 5",

@@ -748,7 +748,8 @@ class TlsServerTests(ReliabilityTestCase):
         directory = tempfile.TemporaryDirectory()
         cls.addClassCleanup(directory.cleanup)
         cls.cert, key = Path(directory.name) / "cert.pem", Path(directory.name) / "key.pem"
-        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/O=Test CA/CN=example.com",
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj",
+                        "/C=US/ST=Arizona/O=Test CA, Inc./CN=example.com",
                         "-addext", "subjectAltName=DNS:example.com,DNS:*.example.com", "-keyout", str(key), "-out", str(cls.cert)],
                        check=True, capture_output=True, timeout=60)
         cls.server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -894,6 +895,33 @@ class TlsServerTests(ReliabilityTestCase):
         runs = intel.run_summary(collection, update)["tls"]
         self.assertEqual([(run["address"], run["server_name"]) for run in runs], [(IP, "example.com"), (second, "example.com")])
         self.assertTrue(all(run["tls_version"].startswith("TLS") for run in runs))
+
+    def test_live_tls_and_certificate_transparency_give_one_certificate(self):
+        def close_after_handshake(connection, stop):
+            connection.unwrap()
+
+        def printed(*options):
+            result = subprocess.run(["openssl", "x509", "-in", str(self.cert), "-noout", *options],
+                                    check=True, capture_output=True, text=True, timeout=60)
+            return result.stdout.strip().partition("=")[2]
+        # The print flags of crt.sh's libx509pq: RFC 2253 escaping with quotation marks, short names, not reversed.
+        issuer = printed("-issuer", "-nameopt",
+                         "esc_2253,esc_ctrl,utf8,dump_unknown,dump_der,use_quote,sep_comma_plus_space,sname")
+        self.assertEqual(issuer, 'C=US, ST=Arizona, O="Test CA, Inc.", CN=example.com')
+        rows = [{**CRTSH[0], "issuer_name": issuer, "serial_number": "00" + printed("-serial").lower()}]
+        routes = {**standard_routes(), ("crt.sh", "/?q=example.com"): (200, {}, rows)}
+        with self.connected_to(self.serve(close_after_handshake)):
+            tls = self.collect(sources=["dns", "tls"])
+        self.assertEqual(tls["errors"], [])
+        self.store.ingest_intel("Case", tls)
+        self.run_once(sources=["ct"], routes=routes)
+        nodes = self.store.intel_export("Case")["nodes"]
+        certificates = [node["value"] for node in nodes if node["kind"] == "certificate"]
+        self.assertEqual([value.partition("@")[2] for value in certificates], [issuer])
+        self.assertEqual(set(self.store.intel_entity("Case", self.store.intel_find("Case", certificates[0]))["snapshots"]), {"ct", "tls"})
+        self.assertEqual([node["value"] for node in nodes if node["kind"] == "organization"], ["Test CA, Inc."])
+        # The record keeps its form, so that an update of the program is no change of the certificate.
+        self.assertEqual(payload_of(tls, "certificate", "tls")["issuer"], "C=US, O=Test CA, Inc., CN=example.com")
 
 
 class BlockedCallTests(unittest.TestCase):
